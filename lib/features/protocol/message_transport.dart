@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -10,7 +11,10 @@ import 'package:onebit/data/database/app_database.dart';
 import 'package:onebit/features/ble/ble_service.dart';
 import 'package:onebit/features/ble/ble_state.dart';
 import 'package:onebit/features/crypto/e2ee_frame.dart';
+import 'package:onebit/features/identity/identity_export.dart';
+import 'package:onebit/features/identity/identity_models.dart';
 import 'package:onebit/features/identity/identity_repository.dart';
+import 'package:onebit/features/identity/identity_service.dart';
 import 'package:onebit/features/message/application/message_relay_service.dart';
 import 'package:onebit/features/message/application/message_transmission_service.dart';
 import 'package:onebit/features/message/models/message_envelope.dart';
@@ -166,6 +170,8 @@ class MessageTransport {
     this._maxReceiptAttempts = defaultMaxReceiptAttempts,
     this._maxHeldReceipts = defaultMaxHeldReceipts,
     this._maxQueuedMessages = defaultMaxQueuedMessages,
+    this.identityService,
+    this.onPeerIdentityLearned,
   });
 
   final BleService _bleService;
@@ -196,6 +202,16 @@ class MessageTransport {
   /// Whether receipts may leave the device. Null sends them always.
   final ReceiptsAllowed? _receiptsAllowed;
 
+  /// The identity service, when the transport should own the exchange
+  /// bookkeeping — persisting a learned peer's key and notifying the
+  /// app that an unknown neighbour just became a known one.
+  final IdentityService? identityService;
+
+  /// Called when a peer's full public identity has been learned over
+  /// the link. Wired in the app to record the device→peer association
+  /// and nudge the mesh; purely observational in tests.
+  final void Function(String deviceId, String peerIdentityIdHex)?
+      onPeerIdentityLearned;
   /// Our X25519 pair once loaded. Stable per identity, so one load
   /// serves the life of the transport.
   SimpleKeyPair? _keyAgreementPair;
@@ -337,6 +353,69 @@ class MessageTransport {
   }
 
   // ── Sending ───────────────────────────────────────────────
+
+  /// Send our own public identity to a connected peer.
+  ///
+  /// The frame is a legacy message packet whose content is the canonical
+  /// identity JSON, so no new packet type or framing version is needed and
+  /// the existing chunker carries it (an identity is a few hundred bytes,
+  /// well inside one packet — but the path is the same either way).
+  ///
+  /// Returns the reliable transfer outcome; [TransferResult.failed] simply
+  /// means "no identity tonight", never a corrupted one.
+  Future<TransferResult> sendIdentity({required String peerDeviceId}) async {
+    final json = await _localIdentityJson();
+    if (json == null || json.isEmpty) {
+      AppLogger.info('MessageTransport: no local identity to exchange');
+      return TransferResult.failed;
+    }
+
+    final frame = MessageCodec.encode(
+      externalMessageId:
+          'identity_${DateTime.now().toUtc().millisecondsSinceEpoch}',
+      content: json,
+      timestampMs: DateTime.now().toUtc().millisecondsSinceEpoch,
+    );
+
+    return sendInPackets(
+      frame,
+      type: PacketType.message,
+      packetId: _nextPacketId(),
+      send: (bytes) => _bleService.sendReliable(peerDeviceId, bytes),
+    );
+  }
+
+  /// Build our own public identity JSON for the wire.
+  ///
+  /// Public material only — the private seed never leaves this service
+  /// except through the X25519 derivation it already exposes. Null when
+  /// no local identity is loaded.
+  Future<String?> _localIdentityJson() async {
+    final local = await _database.getLocalIdentity();
+    final ed25519Hex = local?.identityId ?? local?.publicKey;
+    if (ed25519Hex == null || ed25519Hex.length != 64) return null;
+
+    final publicKeyBytes = IdentityRepository.hexToBytes(ed25519Hex);
+    final agreement = await _loadKeyAgreement();
+    String? keyAgreementHex;
+    if (agreement != null) {
+      final public = await agreement.extractPublicKey();
+      keyAgreementHex = IdentityRepository.bytesToHex(
+        Uint8List.fromList(public.bytes),
+      );
+    }
+
+    return exportPublicIdentity(
+      IdentityInfo(
+        id: local?.id ?? 0,
+        identityId: ed25519Hex,
+        displayName: local?.displayName ?? '',
+        createdAt: local?.createdAt ?? DateTime.now(),
+        publicKeyBytes: publicKeyBytes,
+      ),
+      keyAgreementPublicKeyHex: keyAgreementHex,
+    );
+  }
 
   /// Send a message to a peer.
   ///
@@ -1186,6 +1265,14 @@ class MessageTransport {
       return;
     }
 
+    // The identity exchange rides the ordinary message frame: its content
+    // is the canonical identity JSON. Check before the segment and message
+    // branches so an identity is never mistaken for mail or file machinery.
+    if (_isIdentityContent(decoded.content)) {
+      await _handleIdentityFrame(deviceId: deviceId, content: decoded.content);
+      return;
+    }
+
     final legacySegment = SegTag.parse(decoded.content);
     if (legacySegment != null) {
       await _handleSegment(
@@ -1209,6 +1296,98 @@ class MessageTransport {
       decoded: decoded,
       isEncrypted: opened != null,
     );
+  }
+
+  /// Whether a decoded message frame's content is an identity payload.
+  ///
+  /// Identity frames are canonical identity JSON (see
+  /// [exportPublicIdentity]); anything else that happens to parse as
+  /// JSON is still just mail content and stays a message.
+  bool _isIdentityContent(String content) {
+    final trimmed = content.trim();
+    if (!trimmed.startsWith('{')) return false;
+    try {
+      final json = jsonDecode(trimmed);
+      if (json is! Map<String, dynamic>) return false;
+      return json['formatVersion'] == identityFormatVersion &&
+          json['publicKey'] is String;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Handle an incoming identity frame from a peer.
+  ///
+  /// The frame carries the sender's full public identity — Ed25519 key
+  /// plus the X25519 key-agreement half we will encrypt to — so the
+  /// recipient can stop treating the neighbour as an anonymous device and
+  /// key the conversation by cryptographic identity instead of address.
+  ///
+  /// Persists the peer, records the association, and hands the identity
+  /// up so the app can wire the connection record and mesh edge.
+  Future<void> _handleIdentityFrame({
+    required String deviceId,
+    required String content,
+  }) async {
+    try {
+      final result = await importAndResolvePublicIdentity(
+        content,
+        localPublicKeyHex: _localPeerId,
+      );
+
+      final identity = result.identity;
+      if (result.isLocalIdentity) {
+        AppLogger.info('MessageTransport: identity exchange with self — dropped');
+        return;
+      }
+
+      final peerId = identity.publicKeyHex;
+      AppLogger.info(
+        'MessageTransport: learned peer identity from $deviceId — '
+        'publicKey=${peerId.substring(0, 8)}...',
+      );
+
+      // The exchange also teaches us how to encrypt to this peer, so the
+      // next message can go out sealed instead of stapling an announcement.
+      await _database.storePeerKeyAgreementPublicKey(
+        identityId: peerId,
+        keyAgreementPublicKey:
+            identity.keyAgreementPublicKeyHex ?? '',
+      );
+
+      await identityService?.associatePeer(identity);
+
+      // The exchange is the moment a peer stops being an anonymous
+      // device: open its thread now so a conversation can be started
+      // without waiting for the first message to teach us the key.
+      try {
+        final existingConversation =
+            await _database.getConversationByPeerDevice(peerId);
+        if (existingConversation == null) {
+          final convId = await _database.createConversationWithPeer(
+            RoutingValidators.isValidPeerId(peerId)
+                ? 'OneBit (${peerId.substring(0, 6)})'
+                : _shortAddress(peerId),
+            peerId,
+          );
+          final created = await _database.getConversation(convId);
+          AppLogger.info(
+            'MessageTransport: opened conversation ${created?.id} with '
+            'learned peer $peerId',
+          );
+        }
+      } catch (e) {
+        AppLogger.warning('MessageTransport: could not open conversation: $e');
+      }
+
+      // The address→key learning only ever belonged to an unresolved
+      // neighbour; a real identity retires it.
+      _transientKeys.remove(deviceId);
+
+      onPeerIdentityLearned?.call(deviceId, peerId);
+    } catch (e) {
+      AppLogger.error('MessageTransport: identity exchange failed', e);
+    }
   }
 
   /// Peel the encryption layer off [payload], or null when there is

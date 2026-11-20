@@ -12,6 +12,7 @@ import 'package:onebit/core/version/app_version.dart';
 import 'package:onebit/data/database/app_database.dart';
 import 'package:onebit/data/preferences/onboarding_repository.dart';
 import 'package:onebit/features/ble/advertising_supervisor.dart';
+import 'package:onebit/features/ble/auto_connect.dart';
 import 'package:onebit/features/ble/ble_lifecycle_observer.dart';
 import 'package:onebit/features/ble/ble_providers.dart';
 import 'package:onebit/features/identity/identity_providers.dart';
@@ -81,6 +82,18 @@ final routerProvider = FutureProvider<GoRouter>(
   },
 );
 
+final bleAutoConnectProvider = Provider<AutoConnectCoordinator>((ref) {
+  final coordinator = AutoConnectCoordinator(
+    bleService: ref.watch(bleServiceProvider),
+    resolver: ref.watch(bleIdentityResolverProvider),
+    manager: ref.watch(peerConnectionManagerProvider),
+    transport: ref.watch(messageTransportProvider),
+  );
+  coordinator.start();
+  ref.onDispose(coordinator.stop);
+  return coordinator;
+});
+
 /// App-scoped relay service for multi-hop message forwarding.
 final messageRelayServiceProvider = Provider<MessageRelayService?>((ref) {
   final transmissionService = ref.watch(messageTransmissionServiceProvider);
@@ -139,6 +152,17 @@ final messageTransportProvider = Provider<MessageTransport>((ref) {
     connectionEvents: connectionManager.connectionStream,
     localKeyAgreement: identityService.keyAgreementKeyPair,
     localSign: identityService.signBytes,
+    // First-contact identity exchange: when a peer's full public identity
+    // lands on the link, persist it and bind the address to the peer key.
+    identityService: identityService,
+    onPeerIdentityLearned: (deviceId, peerIdentityIdHex) {
+      final learned = resolver.trackAssociation(deviceId, peerIdentityIdHex);
+      if (learned != null) {
+        // Promote the provisional device-keyed connection record to the
+        // real identity-keyed one so the mesh sees the new neighbour.
+        connectionManager.refresh();
+      }
+    },
     // Receipts leak activity, so stealth mode and the receipts switch
     // both silence them. Read lazily and guarded for settings-less tests.
     receiptsAllowed: () {
@@ -274,6 +298,9 @@ class _OneBitAppBodyState extends ConsumerState<_OneBitAppBody> {
     // Lazy providers are never built until something watches them.
     // The mesh only routes if this is held alive for the app's life.
     ref.watch(meshRouterProvider);
+    // Auto-connects to discovered OneBit peers and runs the first-contact
+    // identity exchange. Must be held app-scoped for the life of the app.
+    ref.watch(bleAutoConnectProvider);
 
     return AppUpdateWatcher(
       scaffoldMessengerKey: _scaffoldMessengerKey,

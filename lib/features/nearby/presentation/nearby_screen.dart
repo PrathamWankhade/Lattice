@@ -10,6 +10,7 @@ import 'package:onebit/features/ble/ble_state.dart';
 import 'package:onebit/features/identity/identity_association_resolver.dart';
 import 'package:onebit/features/identity/identity_providers.dart';
 import 'package:onebit/features/nearby/presentation/peer_card.dart';
+import 'package:onebit/features/peer_registry/peer_connection_providers.dart';
 import 'package:onebit/features/settings/data/settings_providers.dart';
 import 'package:onebit/features/ui/components/one_bit_components.dart';
 
@@ -179,9 +180,12 @@ class _NearbyScreenState extends ConsumerState<NearbyScreen>
   }
 
   Future<void> _connectDevice(String deviceId) async {
-    final notifier = ref.read(bleStateProvider.notifier);
+    // Route through the peer connection manager so the lifecycle, the
+    // peer registry and the neighbor table all see the same connection —
+    // the same path the automatic connect takes.
+    final manager = ref.read(peerConnectionManagerProvider);
     try {
-      await notifier.connect(deviceId);
+      await manager.connectDevice(deviceId);
     } on BleConnectionException {
       // Error state is reflected via bleStateProvider.
     }

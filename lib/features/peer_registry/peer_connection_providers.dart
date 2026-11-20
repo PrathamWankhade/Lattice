@@ -23,6 +23,11 @@ final peerConnectionManagerProvider = Provider<PeerConnectionManager>(
       registry: registry,
     );
 
+    // Subscribe to the BLE state stream so connection records flow into
+    // the neighbor table / mesh router. Without this the mesh has nothing
+    // to route on.
+    manager.initialize();
+
     ref.onDispose(manager.dispose);
 
     return manager;

@@ -303,9 +303,16 @@ class IdentityAssociationResolver {
 
   /// Track a BLE device → peer identity association.
   ///
-  /// Updates the device-to-peer mapping and creates a PeerAssociation
+  /// Updates the device-to-peer mapping and creates a [PeerAssociation]
   /// record. Emits on the association stream if the association changed.
-  void _trackAssociation(String deviceId, String identityIdHex) {
+  ///
+  /// I7.5: public — the connection manager (and the identity exchange
+  /// that learns a peer's key) call in to bind a resolved identity to
+  /// the address it arrived on.
+  ///
+  /// Returns the (possibly freshly created) association so callers can
+  /// tell a first contact from a repeat sighting.
+  PeerAssociation? trackAssociation(String deviceId, String identityIdHex) {
     final lowerId = identityIdHex.toLowerCase();
 
     // Update device-to-peer mapping.
@@ -314,18 +321,20 @@ class IdentityAssociationResolver {
     // Check if existing association is the same.
     final existing = _associations[deviceId];
     if (existing != null && existing.peerIdentityId == lowerId) {
-      return; // No change — same association.
+      return existing; // No change — same association.
     }
 
     // Create new association.
     final gen = _incrementGeneration(deviceId);
-    _associations[deviceId] = PeerAssociation(
+    final association = PeerAssociation(
       bleDeviceId: deviceId,
       peerIdentityId: lowerId,
       generation: gen,
       createdAt: DateTime.now(),
     );
+    _associations[deviceId] = association;
     _emitAssociations();
+    return association;
   }
 
   void _onPeerUpdate(List<PeerInfo> peers) {
@@ -364,7 +373,7 @@ class IdentityAssociationResolver {
     final identityId = resolved.peer?.identityId ??
         resolved.peer?.publicKeyHex;
     if (identityId != null) {
-      // I7.4: Track association (handled by resolve() via _trackAssociation).
+        // I7.4: Track association (handled by resolve() via trackAssociation).
       // This also updates _deviceIdToPeerId.
     }
 
@@ -401,7 +410,7 @@ class IdentityAssociationResolver {
       if (_localPublicKeyHex != null &&
           publicKeyHex.toLowerCase() == _localPublicKeyHex!.toLowerCase()) {
         // I7.4: Track association for self identity.
-        _trackAssociation(device.deviceId, publicKeyHex);
+        trackAssociation(device.deviceId, publicKeyHex);
 
         return ResolvedBleDevice(
           device: device,
@@ -425,7 +434,7 @@ class IdentityAssociationResolver {
         // Identity change detected — this BLE address previously
         // presented a different identity. Track the new association
         // and report the change.
-        _trackAssociation(device.deviceId, publicKeyHex);
+        trackAssociation(device.deviceId, publicKeyHex);
 
         return ResolvedBleDevice(
           device: device,
@@ -448,7 +457,7 @@ class IdentityAssociationResolver {
       final trackedId =
           publicKeyHex ?? peer.identityId ?? peer.publicKeyHex;
       if (trackedId != null) {
-        _trackAssociation(device.deviceId, trackedId);
+        trackAssociation(device.deviceId, trackedId);
       }
 
       return ResolvedBleDevice(

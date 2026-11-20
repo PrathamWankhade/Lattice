@@ -292,6 +292,56 @@ void main() {
       expect(manager.lifecycleStateFor('peer1'), PeerLifecycleState.connected);
     });
 
+    // ── Test 4b: Device-keyed connect (auto-connect path) ───────
+
+    test('connectDevice transitions to connected on success', () async {
+      when(bleService.connect('AA:BB:CC:DD')).thenAnswer(
+        (_) async => const BleConnectionInfo(
+          deviceId: 'AA:BB:CC:DD',
+          state: BleConnectionState.connected,
+        ),
+      );
+
+      final deviceId = await manager.connectDevice('AA:BB:CC:DD');
+
+      expect(deviceId, 'AA:BB:CC:DD');
+      expect(
+        manager.lifecycleStateFor('AA:BB:CC:DD'),
+        PeerLifecycleState.connected,
+      );
+      verify(bleService.connect('AA:BB:CC:DD')).called(1);
+    });
+
+    test('connectDevice is idempotent while connecting', () async {
+      final completer = Completer<BleConnectionInfo>();
+      when(bleService.connect('AA:BB:CC:DD')).thenAnswer((_) => completer.future);
+
+      final first = manager.connectDevice('AA:BB:CC:DD');
+      final second = await manager.connectDevice('AA:BB:CC:DD');
+      expect(second, 'AA:BB:CC:DD');
+      verify(bleService.connect('AA:BB:CC:DD')).called(1);
+
+      completer.complete(
+        const BleConnectionInfo(deviceId: 'AA:BB:CC:DD', state: BleConnectionState.connected),
+      );
+      expect(await first, 'AA:BB:CC:DD');
+    });
+
+    test('connectDevice transitions to disconnected on failure', () async {
+      when(bleService.connect('AA:BB:CC:DD')).thenThrow(
+        const BleConnectionException('link lost'),
+      );
+
+      expect(
+        () => manager.connectDevice('AA:BB:CC:DD'),
+        throwsA(isA<BleConnectionException>()),
+      );
+      expect(
+        manager.lifecycleStateFor('AA:BB:CC:DD'),
+        PeerLifecycleState.disconnected,
+      );
+    });
+
     test('connectToPeer returns null when no device resolved', () async {
       when(resolver.deviceToPeerId).thenReturn({});
 

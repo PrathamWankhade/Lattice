@@ -28,6 +28,7 @@ import 'package:onebit/features/routing/neighbor_entry.dart';
 import 'package:onebit/features/routing/routing_limits.dart';
 import 'package:onebit/features/routing/routing_neighbor.dart';
 import 'package:onebit/features/routing/routing_node.dart';
+import 'package:onebit/features/routing/routing_validators.dart';
 import 'package:onebit/features/routing/topology.dart';
 
 /// Runtime neighbor table for the routing layer.
@@ -236,6 +237,13 @@ class NeighborTable {
     final connectedPeers = <String>{};
 
     for (final record in connections) {
+      // A provisional device-keyed record — an auto-connect that fired
+      // before the peer's identity exchange landed — is keyed by BLE
+      // address. Only a cryptographic PeerId may ever become a neighbor;
+      // anything else is bookkeeping for the link, not routing state.
+      if (!RoutingValidators.isValidPeerId(record.peerIdentityId)) {
+        continue;
+      }
       if (record.isConnected) {
         connectedPeers.add(record.peerIdentityId);
         _ensureActiveNeighbor(

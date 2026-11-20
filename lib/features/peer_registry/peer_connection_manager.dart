@@ -119,6 +119,53 @@ class PeerConnectionManager {
     _syncFromBleState(_bleService.current);
   }
 
+  /// Re-sync lifecycle state from a fresh BLE snapshot.
+  ///
+  /// Called after associations are learned (or on demand) so a peer that
+  /// just resolved an identity gets its connection record without waiting
+  /// for the next native state event to land.
+  void refresh() => _syncFromBleState(_bleService.current);
+
+  /// Connect to a BLE device by address.
+  ///
+  /// Unlike [connectToPeer] this does not require a known peer identity
+  /// first: it is the entry point for auto-connect, where a freshly
+  /// discovered neighbour may still be an unknown OneBit device whose
+  /// whole identity is exactly what the first exchange is for.
+  ///
+  /// Lifecycle is tracked under the device address until the peer's
+  /// identity arrives and the association is learned — at which point
+  /// [refresh] promotes the entry to the real peer key.
+  ///
+  /// Returns the BLE device ID if the connect was initiated, or null if
+  /// there was nothing to connect to / already handled.
+  Future<String?> connectDevice(String deviceId) async {
+    final current = _lifecycleState[deviceId];
+    if (current == PeerLifecycleState.connecting ||
+        current == PeerLifecycleState.connected) {
+      return _peerToDevice[deviceId];
+    }
+    if (current == PeerLifecycleState.disconnecting) return null;
+
+    final gen = _incrementGeneration(deviceId);
+    _intentionallyDisconnected.remove(deviceId);
+    _peerToDevice[deviceId] = deviceId;
+    _setLifecycle(deviceId, PeerLifecycleState.connecting);
+    try {
+      await _bleService.connect(deviceId);
+      if (_generation[deviceId] == gen) {
+        _setLifecycle(deviceId, PeerLifecycleState.connected);
+      }
+      return deviceId;
+    } catch (e) {
+      if (_generation[deviceId] == gen) {
+        _setLifecycle(deviceId, PeerLifecycleState.disconnected);
+        _peerToDevice.remove(deviceId);
+      }
+      rethrow;
+    }
+  }
+
   /// Connect to a peer by identity ID.
   ///
   /// Transitions the peer to [PeerLifecycleState.connecting] immediately.
@@ -316,6 +363,14 @@ class PeerConnectionManager {
     for (final deviceId in bleState.connections.keys) {
       final peerId = deviceToPeer[deviceId];
       if (peerId != null && !_peerToDevice.containsKey(peerId)) {
+        // A device-keyed provisional entry (auto-connect before the
+        // identity exchange landed) is superseded by the resolved
+        // identity — retire the provisional lifecycle before adopting
+        // the real peer key.
+        _peerToDevice.remove(deviceId);
+        _lifecycleState.remove(deviceId);
+        _generation.remove(deviceId);
+        _intentionallyDisconnected.remove(deviceId);
         _peerToDevice[peerId] = deviceId;
         // Set initial lifecycle from BLE state.
         final bleInfo = bleState.connectionFor(deviceId);
