@@ -139,6 +139,12 @@ class PeerConnectionManager {
   ///
   /// Returns the BLE device ID if the connect was initiated, or null if
   /// there was nothing to connect to / already handled.
+  ///
+  /// [PeerLifecycleState.connected] here means *transport* connectivity,
+  /// as [PeerConnectionRecord] documents — never "ready to exchange
+  /// identity". Callers that need to actually read or write attributes
+  /// must consult [BleConnectionInfo.isConnected] on the BLE record
+  /// instead; [isPeerConnected] is deliberately not that predicate.
   Future<String?> connectDevice(String deviceId) async {
     final current = _lifecycleState[deviceId];
     if (current == PeerLifecycleState.connecting ||
@@ -203,7 +209,9 @@ class PeerConnectionManager {
     try {
       await _bleService.connect(deviceId);
 
-      // Check generation: only apply if this is still the current attempt.
+      // Transport connectivity only. A caller that wants to exchange
+      // identity must check `isConnected` on the BLE record, which also
+      // requires services to have been discovered.
       if (_generation[peerIdentityId] == gen) {
         _setLifecycle(peerIdentityId, PeerLifecycleState.connected);
       }

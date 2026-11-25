@@ -5,7 +5,6 @@ import 'package:onebit/features/ble/ble_service.dart';
 import 'package:onebit/features/ble/ble_state.dart';
 import 'package:onebit/features/identity/identity_association_resolver.dart';
 import 'package:onebit/features/peer_registry/peer_connection_manager.dart';
-import 'package:onebit/features/peer_registry/peer_lifecycle_state.dart';
 import 'package:onebit/features/protocol/message_transport.dart';
 
 /// Automatically connects to discovered OneBit peers and runs the
@@ -79,7 +78,7 @@ class AutoConnectCoordinator {
     _lastAttemptAt[deviceId] = now;
 
     final existing = _bleService.current.connectionFor(deviceId);
-    if (existing?.state == BleConnectionState.connected ||
+    if (existing?.isConnected == true ||
         existing?.state == BleConnectionState.connecting) {
       return;
     }
@@ -88,8 +87,8 @@ class AutoConnectCoordinator {
       final delivered = await _manager.connectDevice(deviceId);
       if (delivered == null) return;
 
-      final connected = await _waitForConnection(_manager, deviceId);
-      if (!connected) {
+      final ready = await _waitForReadyLink(deviceId);
+      if (!ready) {
         AppLogger.info('AutoConnect: gave up on $deviceId (timeout)');
         return;
       }
@@ -103,19 +102,54 @@ class AutoConnectCoordinator {
     }
   }
 
-  Future<bool> _waitForConnection(
-    PeerConnectionManager manager,
-    String deviceId,
-  ) async {
-    final deadline = DateTime.now().add(connectTimeout);
-    while (DateTime.now().isBefore(deadline)) {
-      if (manager.lifecycleStateFor(deviceId) ==
-          PeerLifecycleState.connected) {
-        return true;
-      }
-      await Future.delayed(const Duration(milliseconds: 100));
+  /// Wait for [deviceId]'s link to carry attributes a write can actually
+  /// be dispatched against.
+  ///
+  /// Watches the BLE state stream so a link that comes up in a few
+  /// milliseconds is not held back by a polling cadence, and returns as
+  /// soon as the readiness predicate holds. Bounded by [connectTimeout]:
+  /// when it expires the caller drops the neighbour instead of holding a
+  /// slot on a link that never became usable.
+  Future<bool> _waitForReadyLink(String deviceId) async {
+    if (_bleService.current.connectionFor(deviceId)?.isConnected ?? false) {
+      return true;
     }
-    return false;
+
+    final completer = Completer<bool>();
+    final subscription = _bleService.stateStream.listen(
+      (state) {
+        if (completer.isCompleted) return;
+        if (state.connectionFor(deviceId)?.isConnected ?? false) {
+          completer.complete(true);
+        }
+      },
+      onError: (Object _) {
+        if (!completer.isCompleted) completer.complete(false);
+      },
+    );
+
+    // Safety net: the BLE state stream only re-emits when something
+    // actually changes, and a snapshot taken before a mid-flight event
+    // would otherwise never be rechecked once the listener is attached.
+    final timer = Timer.periodic(
+      const Duration(milliseconds: 50),
+      (_) {
+        if (completer.isCompleted) return;
+        if (_bleService.current.connectionFor(deviceId)?.isConnected ?? false) {
+          completer.complete(true);
+        }
+      },
+    );
+    await Future.any<void>([
+      completer.future,
+      Future<void>.delayed(connectTimeout),
+    ]);
+    timer.cancel();
+    await subscription.cancel();
+    if (!completer.isCompleted) {
+      completer.complete(false);
+    }
+    return completer.future;
   }
 
   @override
