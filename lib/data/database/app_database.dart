@@ -155,6 +155,14 @@ class AppDatabase extends _$AppDatabase {
         onCreate: (m) async {
           AppLogger.info('Creating database schema v$schemaVersion');
           await m.createAll();
+          // A database created at this schema never stores the Ed25519
+          // private seed, so the migration marker is true from birth:
+          // every 64-hex value written here is a public key. Without
+          // this, a fresh install would look identical to a pre-v13 one
+          // in the settings table, and any later code gated on the
+          // marker would treat a public key as a seed and derive from it
+          // — silently replacing an identity with one nobody holds.
+          await markIdentityKeyShapePublicFrom(this);
         },
         onUpgrade: (m, from, to) async {
           AppLogger.info('Upgrading database from v$from to v$to');

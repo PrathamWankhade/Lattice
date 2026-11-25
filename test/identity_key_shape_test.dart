@@ -212,6 +212,14 @@ void main() {
         'AA:BB:CC:DD:EE:FF',
       );
 
+      // onCreate now records the marker, because a database created at v15
+      // never stores a seed. To exercise the migration itself, take the
+      // marker away first — this is the state a pre-v13 database is in.
+      await db.delete(db.settings).go();
+      await db.into(db.settings).insert(
+            SettingsCompanion.insert(key: 'unrelated', value: 'kept'),
+          );
+
       await migrateIdentityIdsToPublicKeys(db);
 
       final local = await db.getLocalIdentity();
@@ -240,6 +248,45 @@ void main() {
       expect(marker, isNotNull);
       await migrateIdentityIdsToPublicKeys(db);
       expect((await db.getLocalIdentity())!.identityId, expected);
+    });
+  });
+
+  group('fresh install', () {
+    test('records the public-key marker without an upgrade', () async {
+      // The marker used to be written only from the `from < 13` branch of
+      // onUpgrade, so a database created at the current schema shipped with
+      // an empty settings table — indistinguishable from a pre-v13 one to
+      // anything reading the marker.
+      final db = AppDatabase.test(DatabaseConnection(NativeDatabase.memory()));
+      addTearDown(db.close);
+
+      // Nothing reads the marker back except this path, but a first frame
+      // is enough to prove onCreate ran.
+      await (db.select(db.settings)).get();
+
+      final marker = await (db.select(db.settings)
+            ..where((t) => t.key.equals(identityKeyShapeSetting)))
+          .getSingleOrNull();
+
+      expect(marker, isNotNull);
+      expect(marker!.value, 'public');
+
+      // The migration must now be a no-op rather than a rewrite: there is
+      // nothing to derive, and treating a public key as a seed is the exact
+      // hazard the marker exists to rule out.
+      await db.into(db.localIdentity).insert(
+            LocalIdentityCompanion.insert(
+              identityId: Value('a' * 64),
+              publicKey: Value('a' * 64),
+              displayName: 'Fresh',
+              createdAt: DateTime.utc(2026),
+            ),
+          );
+      await migrateIdentityIdsToPublicKeys(db);
+
+      final local = await db.getLocalIdentity();
+      expect(local!.identityId, 'a' * 64);
+      expect(local.publicKey, 'a' * 64);
     });
   });
 

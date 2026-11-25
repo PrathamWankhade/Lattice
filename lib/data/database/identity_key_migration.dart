@@ -115,6 +115,17 @@ Future<void> migrateIdentityIdsToPublicKeys(AppDatabase db) async {
     }
   }
 
+  await markIdentityKeyShapePublicFrom(db);
+}
+
+/// Records that stored identity ids are public keys, never seeds.
+///
+/// Shared by the v13 migration and by `onCreate`, because both end with a
+/// database whose 64-hex values are public keys — the migration rewrites
+/// them, and a fresh schema never wrote a seed in the first place. Keeping
+/// one write behind one function means the two paths cannot drift into
+/// disagreeing about what a database means.
+Future<void> markIdentityKeyShapePublicFrom(AppDatabase db) async {
   await db
       .into(db.settings)
       .insertOnConflictUpdate(
