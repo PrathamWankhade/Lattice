@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:onebit/core/theme/app_theme.dart';
+import 'package:onebit/core/version/app_version.dart';
 import 'package:onebit/features/identity/identity_providers.dart';
 
 /// Lightweight blinking cursor that manages its own timer.
@@ -173,8 +174,13 @@ class _WelcomePageState extends State<_WelcomePage>
   }
 
   void _startBootSequence() async {
-    const lines = [
-      '> initializing onebit v1.0.0...',
+    // The version comes from the running build, stripped of its build
+    // number exactly as the About screen does — a hardcoded string here
+    // claimed v1.0.0 on a v1.1.5 install, and any future release would
+    // have made the same lie again.
+    final version = AppVersion.current.split('+').first;
+    final lines = [
+      '> initializing onebit v$version...',
       '> loading cryptographic modules...',
       '> scanning bluetooth interface...',
       '> mesh network: ready',
