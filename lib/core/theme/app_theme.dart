@@ -7,43 +7,55 @@ import 'package:flutter/material.dart';
 class AppTheme {
   AppTheme._();
 
-  // ── IBM 5153 Palette ─────────────────────────────────────────────
+
+  // ── Light kit palette ───────────────────────────────────────────
+  //
+  // The app shipped as an IBM-5153 "terminal on black" theme. The design
+  // direction changed to the WhatsApp kit, so these tokens now carry the
+  // light palette while keeping the names every screen already imports.
+  // Values follow the kit: pure white surfaces, near-black text on warm
+  // greys, and the brand green #25D366 for actions and selection.
 
   // Backgrounds
-  static const bgBase = Color(0xFF000000);
-  static const bgSurface = Color(0xFF0A0A0A);
-  static const bgElevated = Color(0xFF141414);
-  static const bgOverlay = Color(0xFF1E1E1E);
-  static const bgMuted = Color(0xFF282828);
+  static const bgBase = Color(0xFFFFFFFF);
+  static const bgSurface = Color(0xFFFFFFFF);
+  static const bgElevated = Color(0xFFFFFFFF);
+  static const bgOverlay = Color(0xFFF2F4F5);
+  static const bgMuted = Color(0xFFE9E9EB);
 
-  // Text
-  static const textPrimary = Color(0xFFAAAAAA);
-  static const textSecondary = Color(0xFF555555);
-  static const textTertiary = Color(0xFF444444);
-  static const textDisabled = Color(0xFF333333);
+  // Text — near-black on white, the three WhatsApp greys as you soften
+  static const textPrimary = Color(0xFF0B141A);
+  static const textSecondary = Color(0xFF667781);
+  static const textTertiary = Color(0xFF8696A0);
+  static const textDisabled = Color(0xFFB4BBC0);
 
-  // IBM 5153 — Standard
-  static const red = Color(0xFFAA0000);
-  static const green = Color(0xFF00AA00);
-  static const yellow = Color(0xFFAA5500);
-  static const blue = Color(0xFF0000AA);
-  static const purple = Color(0xFFAA00AA);
-  static const cyan = Color(0xFF00AAAA);
-  static const white = Color(0xFFAAAAAA);
+  // Semantic hues — retuned for white, where the old dark-background
+  // values (#00AA00, #AA0000) had no contrast to stand on
+  static const red = Color(0xFFD32F2F);
+  static const green = Color(0xFF00875A);
+  static const yellow = Color(0xFFB26A00);
+  static const blue = Color(0xFF1E56C0);
+  static const purple = Color(0xFF7B2FBE);
+  static const cyan = Color(0xFF0E7C86);
+  static const white = Color(0xFF667781);
 
-  // IBM 5153 — Bright
-  static const brightRed = Color(0xFFFF5555);
-  static const brightGreen = Color(0xFF55FF55);
-  static const brightYellow = Color(0xFFFFFF55);
-  static const brightBlue = Color(0xFF5555FF);
-  static const brightPurple = Color(0xFFFF55FF);
-  static const brightCyan = Color(0xFF55FFFF);
-  static const brightWhite = Color(0xFFFFFFFF);
+  // Bright variants — no longer needed as "on-black accent", kept as
+  // the deeper end of the same hue so anything using them stays legible
+  static const brightRed = Color(0xFFE53935);
+  static const brightGreen = Color(0xFF00A97C);
+  static const brightYellow = Color(0xFFC8861A);
+  static const brightBlue = Color(0xFF2E6BD6);
+  static const brightPurple = Color(0xFF9B4BD8);
+  static const brightCyan = Color(0xFF0E7C86);
+  static const brightWhite = Color(0xFF0B141A);
 
-  // Accent — Cyan (IBM 5153 primary highlight)
-  static const accent = Color(0xFF00AAAA);
-  static const accentMuted = Color(0xFF005555);
-  static const accentStrong = Color(0xFF55FFFF);
+  // Accent — the brand green. accent is for fills and icons; a green
+  // label at 12-14px on white does not carry enough contrast, so
+  // accentText is the deeper teal-green the kit uses for text.
+  static const accent = Color(0xFF25D366);
+  static const aaccentText = Color(0xFF128C7E);
+  static const accentMuted = Color(0xFFDCF8C6);
+  static const accentStrong = Color(0xFF075E54);
 
   // Semantic aliases — Meaning-based palette
   static const amber = yellow;
@@ -53,33 +65,39 @@ class AppTheme {
 
   /// Trust / verification
   static const trust = green;
-  static const trustMuted = Color(0xFF005500);
+  static const trustMuted = Color(0xFFDCF8C6);
 
   /// Danger / destructive
-  static const danger = brightRed;
-  static const dangerMuted = Color(0xFF550000);
+  static const danger = red;
+  static const dangerMuted = Color(0xFFFFE5E2);
 
   /// Warning
   static const warning = amber;
-  static const warningMuted = Color(0xFF553300);
+  static const warningMuted = Color(0xFFFFF1DC);
 
   /// Mesh / network
   static const mesh = green;
-  static const meshMuted = Color(0xFF003300);
+  static const meshMuted = Color(0xFFDCF8C6);
 
   /// Biometric / QR
-  static const biometric = brightPurple;
-  static const biometricMuted = Color(0xFF330033);
+  static const biometric = purple;
+  static const biometricMuted = Color(0xFFF3E8FF);
 
   /// Secondary / muted
-  static const secondary = Color(0xFF666666);
+  static const secondary = textSecondary;
 
   // Border
-  static const borderSubtle = Color(0xFF1E1E1E);
-  static const borderDefault = Color(0xFF282828);
-  static const divider = Color(0xFF1A1A1A);
+  static const borderSubtle = Color(0xFFE9EDEF);
+  static const borderDefault = Color(0xFFD1D7DB);
+  static const divider = Color(0xFFEBEDF0);
 
-  // Overlay
+  // Overlay — a scrim; unchanged, it goes over content not surfaces
+  /// Content on the green app bar. Deliberately true white: the
+  /// token used for foreground elsewhere resolves to near-black on a
+  /// light surface, and that on #25D366 is unreadable.
+  static const whiteAppBarContent = Color(0xFFFFFFFF);
+
+  // Overlay — a scrim; unchanged, it goes over content not surfaces
   static const overlayDark = Color(0xCC000000);
 
   // ── Spacing ──────────────────────────────────────────────────────
@@ -120,13 +138,19 @@ class AppTheme {
 
   // ── Theme Builder ─────────────────────────────────────────────────
 
-  static ThemeData dark() => ThemeData(
+  /// The light kit theme.
+  ///
+  /// Named for what it is rather than for a brightness the palette decides.
+  /// Every screen paints from this class's own constants, so the ColorScheme
+  /// below is what Material components fall back to — the palette is the
+  /// single source of truth, and this keeps the two in agreement.
+  static ThemeData light() => ThemeData(
         useMaterial3: true,
-        brightness: Brightness.dark,
+        brightness: Brightness.light,
         fontFamily: _fontProportional,
         scaffoldBackgroundColor: bgBase,
         colorScheme: const ColorScheme(
-          brightness: Brightness.dark,
+          brightness: Brightness.light,
           primary: accent,
           onPrimary: bgBase,
           primaryContainer: accentMuted,
@@ -151,15 +175,15 @@ class AppTheme {
           scrim: Colors.black,
         ),
         appBarTheme: const AppBarTheme(
-          backgroundColor: bgSurface,
-          foregroundColor: brightWhite,
+          backgroundColor: accent,
+          foregroundColor: whiteAppBarContent,
           elevation: 0,
           centerTitle: false,
           titleTextStyle: TextStyle(
             fontFamily: _fontProportional,
             fontSize: 18,
             fontWeight: FontWeight.w600,
-            color: brightWhite,
+            color: whiteAppBarContent,
           ),
         ),
         cardTheme: CardThemeData(
@@ -174,7 +198,7 @@ class AppTheme {
         listTileTheme: const ListTileThemeData(
           contentPadding: EdgeInsets.symmetric(horizontal: 16),
           tileColor: Colors.transparent,
-          selectedTileColor: Color(0xFF003333),
+          selectedTileColor: accentMuted,
         ),
         dividerTheme: const DividerThemeData(
           color: divider,
@@ -260,7 +284,7 @@ class AppTheme {
         ),
         textButtonTheme: TextButtonThemeData(
           style: TextButton.styleFrom(
-            foregroundColor: accent,
+            foregroundColor: aaccentText,
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(radiusXl),
@@ -274,33 +298,33 @@ class AppTheme {
         ),
         iconButtonTheme: IconButtonThemeData(
           style: IconButton.styleFrom(
-            foregroundColor: white,
+            foregroundColor: brightWhite,
           ),
         ),
         navigationBarTheme: NavigationBarThemeData(
           backgroundColor: bgSurface,
-          indicatorColor: const Color(0xFF003333),
+          indicatorColor: accentMuted,
           labelTextStyle: WidgetStateProperty.resolveWith((states) {
             final selected = states.contains(WidgetState.selected);
             return TextStyle(
               fontFamily: _fontProportional,
               fontSize: 12,
               fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-              color: selected ? brightCyan : white,
+              color: selected ? aaccentText : white,
             );
           }),
           iconTheme: WidgetStateProperty.resolveWith((states) {
             final selected = states.contains(WidgetState.selected);
             return IconThemeData(
               size: 24,
-              color: selected ? brightCyan : white,
+              color: selected ? aaccentText : white,
             );
           }),
         ),
         tabBarTheme: const TabBarThemeData(
-          labelColor: brightCyan,
+          labelColor: aaccentText,
           unselectedLabelColor: white,
-          indicatorColor: brightCyan,
+          indicatorColor: aaccentText,
           labelStyle: TextStyle(
             fontFamily: _fontProportional,
             fontSize: 14,
@@ -314,7 +338,7 @@ class AppTheme {
         ),
         chipTheme: ChipThemeData(
           backgroundColor: bgMuted,
-          selectedColor: const Color(0xFF003333),
+          selectedColor: accentMuted,
           disabledColor: bgOverlay,
           labelStyle: const TextStyle(
             fontFamily: _fontProportional,

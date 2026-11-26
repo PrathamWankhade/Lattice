@@ -309,9 +309,13 @@ class _OneBitAppBodyState extends ConsumerState<_OneBitAppBody> {
         title: 'OneBit',
         debugShowCheckedModeBanner: false,
         scaffoldMessengerKey: _scaffoldMessengerKey,
-        theme: AppTheme.dark(),
-        darkTheme: AppTheme.dark(),
-        themeMode: ThemeMode.dark,
+        theme: AppTheme.light(),
+        darkTheme: AppTheme.light(),
+        // One theme, one brightness: every screen paints from the
+        // AppTheme palette rather than from the ColorScheme, so a dark
+        // MaterialApp above light-painted screens would put dark text on
+        // a dark surface. The palette is the theme now.
+        themeMode: ThemeMode.light,
         routerConfig: widget.router,
       ),
     );
