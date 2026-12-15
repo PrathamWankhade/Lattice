@@ -656,6 +656,23 @@ impl BundleStore for SqliteStore {
         rssi: i32,
         now: u64,
     ) -> Result<f32, StoreError> {
+        // If the signed presence beacon has already revealed the real identity
+        // under this hint, record the encounter against that row instead of
+        // recreating a placeholder keyed by the raw hint. Otherwise every scan
+        // after a presence upsert would re-add the synthetic neighbour.
+        let known_peer: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT peer_id FROM peers
+                 WHERE dest_hint = ?1
+                   AND x25519_pub != x'0000000000000000000000000000000000000000000000000000000000000000'
+                 LIMIT 1",
+                params![&dest_hint[..]],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let row_peer_id: &[u8] = known_peer.as_deref().unwrap_or(peer_id);
+
         let zero_key = [0u8; 32];
         self.conn.execute(
             "INSERT INTO peers
@@ -673,7 +690,7 @@ impl BundleStore for SqliteStore {
                         + (1.0 - peers.delivery_predictability) * 0.75
                 )",
             params![
-                &peer_id[..],
+                row_peer_id,
                 &dest_hint[..],
                 &zero_key[..],
                 now as i64,
@@ -684,7 +701,7 @@ impl BundleStore for SqliteStore {
             .conn
             .query_row(
                 "SELECT delivery_predictability FROM peers WHERE peer_id = ?1",
-                params![&peer_id[..]],
+                params![row_peer_id],
                 |row| row.get::<_, f64>(0),
             )
             .unwrap_or(0.0);
@@ -1117,6 +1134,29 @@ mod tests {
         assert_eq!(store.due(2_000, 10).len(), 0);
         assert_eq!(store.prune_expired(2_000), 1);
         assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn encounter_reuses_presence_peer_instead_of_adding_placeholder() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let hint = [7u8; 8];
+        let real_id = [0x11u8; 32];
+        let real_key = [0x22u8; 32];
+        store
+            .upsert_peer(&real_id, &hint, &real_key, "peer", 1, 100)
+            .unwrap();
+
+        // Scans key a passive encounter by the hint repeated to 32 bytes.
+        let placeholder_id = [7u8; 32];
+        store
+            .record_encounter(&placeholder_id, &hint, -60, 200)
+            .unwrap();
+
+        let neighbors = store.neighbors();
+        assert_eq!(neighbors.len(), 1);
+        assert_eq!(neighbors[0].peer_id, real_id);
+        assert_eq!(neighbors[0].last_seen_at, 200);
+        assert_eq!(neighbors[0].encounter_count, 1);
     }
 
     #[test]
