@@ -1,315 +1,437 @@
-# Running Lattice (offline messaging) on Android Studio (M3.2)
+# Android setup and installation
 
-This guide assumes Windows and the project at `D:\OneBIt2`.
+> Build the Rust native library, assemble Lattice with Gradle, and run it on
+> physical Android devices.
 
-> **Lattice** is the official product name — the internal package (`mesh.app`),
-> Kotlin classes and BLE service UUID stay unchanged for compatibility, but the
-> app label, notification, UI and QR format all use "Lattice".
+This guide uses **Windows and PowerShell** examples. Paths are relative to the
+repository root unless noted otherwise. The same build stages apply on macOS and
+Linux with the corresponding shell and SDK paths.
 
-> **M3.2 adds:** Direct messaging with ACK receipts, 3-phone store-and-forward
-> relay, Doze survival (wake lock + BLE restart), and persistent Ed25519/X25519
-> identity across app restarts.
+## Contents
 
----
+- [Build overview](#build-overview)
+- [Prerequisites](#prerequisites)
+- [1. Configure JDK 17](#1-configure-jdk-17)
+- [2. Configure the Android SDK and NDK](#2-configure-the-android-sdk-and-ndk)
+- [3. Build the Rust native libraries](#3-build-the-rust-native-libraries)
+- [4. Assemble the Android app](#4-assemble-the-android-app)
+- [5. Install and launch](#5-install-and-launch)
+- [6. First-run permissions](#6-first-run-permissions)
+- [7. Use the app](#7-use-the-app)
+- [8. Command-line tools](#8-command-line-tools)
+- [Troubleshooting](#troubleshooting)
+- [Next steps](#next-steps)
 
-## TL;DR (fastest path)
+## Build overview
+
+Android Studio does not compile the Rust core automatically. A complete build has
+two stages:
+
+```text
+Rust workspace                         Android project
+──────────────                         ───────────────
+mesh-ffi                               Compose + Kotlin + BLE
+    │                                       │
+    ▼                                       ▼
+libonebit_ffi.so  ────────────────▶  app-debug.apk
+arm64-v8a / armeabi-v7a / x86_64       JNA loads the native library
+```
+
+Build the native libraries first, then run Gradle.
+
+For an experienced setup with the SDK, NDK, and JDK already configured:
 
 ```powershell
-cd D:\OneBIt2
-.\build-android.ps1 -Apk
-```
-
-Then install one of these ways:
-
-```powershell
-# If "Install via USB" is enabled in Developer options:
-adb install -r android\app\build\outputs\apk\debug\app-debug.apk
-```
-
-or copy it to the phone and tap it:
-
-```powershell
-adb push android\app\build\outputs\apk\debug\app-debug.apk /sdcard/Download/onebit-mesh-debug.apk
-```
-
-The finished APK is already at:
-
-```
-D:\OneBIt2\android\app\build\outputs\apk\debug\app-debug.apk
-```
-
----
-
-## 0. One-time prerequisites
-
-| Tool | Version | Where |
-|------|---------|-------|
-| Android Studio | latest | installed |
-| Android SDK Platform | **35** | SDK Manager → SDK Platforms |
-| Android SDK Build-Tools | 35.x | SDK Manager → SDK Tools |
-| NDK | 30.0.16138531 (or 27+) | SDK Manager → SDK Tools → NDK |
-| Rust | stable | `rustup` |
-| cargo-ndk | latest | `cargo install cargo-ndk` |
-| Rust Android targets | aarch64 + x86_64 | see below |
-
-```powershell
-rustup target add aarch64-linux-android x86_64-linux-android
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 cargo install cargo-ndk
+
+cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 `
+  -o android/app/src/main/jniLibs `
+  build --release -p mesh-ffi
+
+Set-Location android
+.\gradlew.bat :app:assembleDebug
+adb install -r app\build\outputs\apk\debug\app-debug.apk
 ```
 
----
+## Prerequisites
 
-## 1. Build the Rust native library (must be done first)
+| Tool | Required version or configuration | Purpose |
+| --- | --- | --- |
+| Rust | Stable toolchain; workspace minimum **1.89** | Build the protocol, crypto, DTN, store, and FFI crates |
+| `rustup` targets | `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android` | Cross-compile for phones and emulators |
+| `cargo-ndk` | Current stable release | Produce Android JNI shared libraries |
+| JDK | **17** | Run Gradle 8.9 and compile Java/Kotlin sources |
+| Android Studio | Current stable version recommended | SDK management, Gradle sync, device selection, and debugging |
+| Android SDK Platform | **35** | `compileSdk` and `targetSdk` |
+| Android SDK Build-Tools | 35.x recommended | APK packaging and build tools |
+| Android NDK | r27 or newer | Rust Android cross-compilation |
+| Gradle wrapper | **8.9**, included in the repository | Reproducible Gradle version; no separate installation needed |
+| ADB | Android SDK Platform-Tools | Installation, launch, debug intents, and logs |
+| Test hardware | Android **7.0 / API 24** or newer with Bluetooth LE | Real discovery, connection, and DTN testing |
 
-Android Studio does **not** compile Rust. Build `libonebit_ffi.so` before
-opening/syncing the Android project.
+The first build needs internet access to download Rust crates, Gradle, and Android
+dependencies. Once installed, **Lattice itself does not require internet access to
+exchange messages**.
 
-Open **PowerShell** and run:
+> A physical Bluetooth LE device is required for meaningful transport testing.
+> Emulator-only verification is limited to build and user-interface checks.
 
-```powershell
-cd D:\OneBIt2
-$env:Path = "C:\Users\prath\.cargo\bin;$env:Path"
-$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
-$env:ANDROID_NDK_HOME = "$env:LOCALAPPDATA\Android\Sdk\ndk\30.0.16138531"
+## 1. Configure JDK 17
 
-cargo ndk -t arm64-v8a -t x86_64 -o android/app/src/main/jniLibs build --release -p mesh-ffi
-```
+The project uses Java/Kotlin target 17 and Gradle 8.9. Newer Java runtimes,
+including Java 25, are not a drop-in replacement for this configuration.
 
-Verify these two files exist:
+### Android Studio
 
-```
-android\app\src\main\jniLibs\arm64-v8a\libonebit_ffi.so
-android\app\src\main\jniLibs\x86_64\libonebit_ffi.so
-```
+Open:
 
-> `cargo ndk` sometimes exits with code 1 in PowerShell even when the build
-> succeeded. Trust the files in `jniLibs\`, not the exit code.
+**File → Settings → Build, Execution, Deployment → Build Tools → Gradle**
 
----
+Set **Gradle JDK** to a local JDK 17 installation, then sync the project.
 
-## 2. Open the correct folder in Android Studio
+### PowerShell
 
-**Important:** open `D:\OneBIt2\android`, not `D:\OneBIt2`.
-
-1. Android Studio → **File → Close Project**
-2. Welcome screen → **Open**
-3. Navigate to `D:\OneBIt2\android` and select that folder
-4. Click **OK / Open**
-5. Wait for **Gradle sync** to finish
-
-The project uses the Gradle wrapper (`gradlew.bat`, Gradle 8.9) that is
-checked into `android/`. Do not create a new project.
-
----
-
-## 3. Set the Gradle JDK (only if Android Studio complains)
-
-`File → Settings → Build, Execution, Deployment → Build Tools → Gradle`
-
-Set **Gradle JDK** to **17**:
-
-```
-C:\Program Files\Eclipse Adoptium\jdk-17.0.20.8-hotspot
-```
-
-> Gradle 8.9 does **not** run on Java 25. The Android Studio bundled JBR on
-> this machine is Java 25, so the project pins JDK 17 in
-> `android/gradle.properties` (`org.gradle.java.home`).
-
-Then `File → Sync Project with Gradle Files`.
-
-If sync still fails because of a stale JDK path, close Android Studio and
-delete:
-
-```
-D:\OneBIt2\android\.gradle\config.properties
-```
-
----
-
-## 4. Prepare the phone (Xiaomi / MIUI needs two extra toggles)
-
-1. Settings → About phone → tap **Build number** 7 times
-2. Settings → System → Developer options → **USB debugging = ON**
-3. Settings → System → Developer options → **Install via USB = ON**  ← required on MIUI
-4. Settings → System → Developer options → **USB debugging (Security settings) = ON**  ← required on MIUI
-5. Plug the phone into USB and tap **Allow** on the phone
-6. Turn **Airplane mode ON**, then manually turn **Bluetooth ON**
-7. Settings → Location → **Location = ON** (Android 11 still needs this for BLE scans)
-8. (Recommended) keep the screen unlocked during the first test
-
-> Without step 3/4 MIUI rejects `adb install` with
-> `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`.
-> On MIUI 12.5 "Install via USB" may require being signed into a Xiaomi
-> account and having a SIM card inserted.
->
-> If you cannot enable it, copy the APK to the phone and tap it in the
-> **File Manager** instead:
->
-> ```powershell
-> adb push D:\OneBIt2\android\app\build\outputs\apk\debug\app-debug.apk /sdcard/Download/onebit-mesh-debug.apk
-> ```
->
-> then open **Files → Downloads → onebit-mesh-debug.apk → Install** and allow
-> "Install unknown apps" for the file manager.
-
-For the full mesh test you need **two phones**.
-
----
-
-## 5. Run the app
-
-1. In Android Studio's device dropdown (top toolbar) select your phone
-2. Click the green **Run ▶** button (or `Shift+F10`)
-
-On first launch Android asks for:
-
-- **Nearby devices** (Bluetooth scan/connect/advertise) → Allow
-- **Camera** → Allow (needed for QR verification)
-- **Notifications** → Allow
-
-The app opens the **Lattice - offline messaging** screen.
-
----
-
-## 6. What you should see
-
-```
-Lattice - offline messaging
-Service: Connected
-Our Ed25519: 3f9a... 
-Nearby peers (0)
-```
-
-Within ~30 seconds of a second phone running the app nearby:
-
-```
-Nearby peers (1)
-Pixel-7   Trust: TOFU (unverified)   Safety number: A1B2C3
-[QR code]  [Scan their QR]  [Verify]
-```
-
----
-
-## 7. Verify a peer (QR + safety number)
-
-1. On phone A, look at the peer card for phone B. It shows a 6-character
-   safety number and a QR code labelled **"Your QR for B"**.
-2. On phone B, tap **Scan their QR** and point the camera at phone A's screen.
-3. Both phones derive the same 60-bit safety number
-   (`BLAKE3(sorted(edA, edB))` truncated).
-4. If the numbers match, confirm **Mark verified**. The peer's trust level
-   changes from TOFU (1) to Verified (2).
-
-You can also compare the 6-character codes verbally and tap **Verify**.
-
----
-
-## 8. Command-line alternative
-
-From `D:\OneBIt2\android`:
+Example for an Eclipse Temurin installation:
 
 ```powershell
 $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-17.0.20.8-hotspot"
 $env:Path = "$env:JAVA_HOME\bin;$env:Path"
+java -version
+```
 
-.\gradlew.bat assembleDebug
-.\gradlew.bat installDebug
+The version output should begin with `17`.
+
+> **Portable setup note:** `android/gradle.properties` currently contains an
+> `org.gradle.java.home` entry for the original development machine. If that path
+> does not exist on your computer, update it to your JDK 17 path or remove the
+> property and use `JAVA_HOME`. Keep machine-local path changes out of commits.
+
+## 2. Configure the Android SDK and NDK
+
+Install these components through **Android Studio → SDK Manager**:
+
+- Android SDK Platform 35
+- Android SDK Build-Tools 35.x
+- Android SDK Platform-Tools
+- Android NDK (r27 or newer)
+
+Set `ANDROID_HOME` if it is not already defined. The standard Windows location is:
+
+```powershell
+$env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+$env:Path = "$env:ANDROID_HOME\platform-tools;$env:Path"
+```
+
+Point `ANDROID_NDK_HOME` at the installed NDK version, for example:
+
+```powershell
+$env:ANDROID_NDK_HOME = "$env:ANDROID_HOME\ndk\30.0.16138531"
+```
+
+Your installed version may differ. To list available NDK versions:
+
+```powershell
+Get-ChildItem "$env:ANDROID_HOME\ndk" -Directory
+```
+
+Confirm the tools are visible:
+
+```powershell
+adb version
+Test-Path $env:ANDROID_NDK_HOME
+```
+
+## 3. Build the Rust native libraries
+
+Run all commands in this section from the **repository root**, not from `android/`.
+
+### Install the cross-compilation tools
+
+```powershell
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+cargo install cargo-ndk
+```
+
+If Cargo is not on `PATH`, add its bin directory for the current shell:
+
+```powershell
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+```
+
+### Compile the FFI library
+
+```powershell
+cargo ndk `
+  -t arm64-v8a `
+  -t armeabi-v7a `
+  -t x86_64 `
+  -o android/app/src/main/jniLibs `
+  build --release -p mesh-ffi
+```
+
+The expected outputs are:
+
+| ABI | Typical target | Expected file |
+| --- | --- | --- |
+| `arm64-v8a` | Most current physical phones | `android/app/src/main/jniLibs/arm64-v8a/libonebit_ffi.so` |
+| `armeabi-v7a` | Older 32-bit Android devices | `android/app/src/main/jniLibs/armeabi-v7a/libonebit_ffi.so` |
+| `x86_64` | 64-bit emulators | `android/app/src/main/jniLibs/x86_64/libonebit_ffi.so` |
+
+Verify the artifacts:
+
+```powershell
+Get-ChildItem android\app\src\main\jniLibs -Recurse -Filter libonebit_ffi.so
+```
+
+> Some `cargo-ndk` versions can emit warnings to stderr and return a non-zero exit
+> code after producing the libraries. Verify every expected `.so` file before
+> continuing. A missing `arm64-v8a` library is not a successful phone build.
+
+### Optional helper script
+
+From the repository root, the included Windows helper can build Rust and the APK:
+
+```powershell
+.\build-android.ps1 -Apk
+```
+
+The script auto-selects an NDK when `ANDROID_NDK_HOME` is unset and verifies the
+ARM64 output. It also contains development-machine Cargo and JDK paths; review and
+adjust those entries for your machine before relying on it. The manual commands in
+this guide are the portable reference.
+
+## 4. Assemble the Android app
+
+### Option A: Android Studio
+
+1. Open **the `android/` directory**, not the repository root.
+2. Allow Gradle sync to finish.
+3. Confirm that Gradle uses JDK 17.
+4. Select a connected device.
+5. Choose **Run → Run 'app'** or press **Shift+F10**.
+
+Use the checked-in Gradle wrapper. Do not create a new Android project or replace
+the wrapper with a locally installed Gradle version.
+
+### Option B: Command line
+
+```powershell
+Set-Location android
+.\gradlew.bat :app:assembleDebug
+```
+
+Expected result:
+
+```text
+BUILD SUCCESSFUL
 ```
 
 APK output:
 
-```
-android\app\build\outputs\apk\debug\app-debug.apk
+```text
+android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Launch it:
+To build and install in one step with an authorized device connected:
+
+```powershell
+.\gradlew.bat :app:installDebug
+```
+
+## 5. Install and launch
+
+### Prepare the device
+
+1. Enable **Developer options** on the phone.
+2. Enable **USB debugging**.
+3. Connect the phone and accept the computer's debugging authorization.
+4. Verify the connection:
+
+   ```powershell
+   adb devices
+   ```
+
+   The device state should be `device`, not `unauthorized` or `offline`.
+
+### Install the APK
+
+From `android/`:
+
+```powershell
+adb install -r app\build\outputs\apk\debug\app-debug.apk
+```
+
+Alternatively, copy the APK for manual installation:
+
+```powershell
+adb push app\build\outputs\apk\debug\app-debug.apk /sdcard/Download/lattice-debug.apk
+```
+
+On the phone, open **Files → Downloads → lattice-debug.apk** and allow installation
+from the file manager when prompted.
+
+### Xiaomi / MIUI installation
+
+MIUI may require additional Developer options:
+
+- **Install via USB**
+- **USB debugging (Security settings)**
+
+If ADB reports `INSTALL_FAILED_USER_RESTRICTED`, enable those options or use the
+manual APK-copy method. Some MIUI versions require a Xiaomi account or SIM for the
+security setting.
+
+## 6. First-run permissions
+
+Permission requests depend on the Android version.
+
+| Permission | Android version | Why Lattice uses it |
+| --- | --- | --- |
+| Nearby devices: scan, connect, advertise | Android 12 / API 31 and later | BLE discovery, GATT connections, and advertising |
+| Location | Android 11 / API 30 and earlier | Legacy BLE scanning requirement |
+| Camera | All supported versions | Scan identity QR codes for verification |
+| Notifications | Android 13 / API 33 and later | Display foreground mesh-service status |
+
+On Android 11 and earlier, system Location services may also need to be enabled for
+BLE scanning even though Lattice does not use internet location services.
+
+Camera access is only needed for QR scanning. Notification denial does not replace
+the need to keep the foreground service healthy, but vendor-specific battery and
+background restrictions can still affect long-running behavior.
+
+For an offline test:
+
+1. Enable **Airplane mode**.
+2. Manually turn **Bluetooth back on**.
+3. Keep Lattice open during initial discovery.
+4. Wait approximately 30 seconds for advertising, scanning, and presence exchange.
+
+## 7. Use the app
+
+### Navigate
+
+| Destination | Purpose |
+| --- | --- |
+| **Chats** | Conversation list, previews, connectivity, and delivery state |
+| **People** | Nearby and cached contacts, search, trust filters, and QR scanning |
+| **Network** | Radar, peer selection, link/identity inspection, and Message action |
+| **Groups** | Mesh broadcast overview and observed group delivery progress |
+| **Settings** | Identity, verification, provisioning, routing, power, custody, and logs |
+
+### Verify a contact
+
+Complete peer discovery before verification.
+
+1. On phone A, open **Settings → Identity & keys** and display the identity QR.
+2. On phone B, use the QR action in **People**, or open **Settings → Verify with QR**.
+3. Scan phone A's code.
+4. Compare the displayed peer and safety number using an authentic channel.
+5. Tap **Mark verified**.
+6. Confirm that the contact displays the verified indicator.
+
+A QR code for an identity that has never been seen over BLE cannot be verified yet.
+If the safety number does not match, do not approve the contact.
+
+### Send a direct message
+
+1. Open a contact from Chats, People, or the Network inspector.
+2. Enter text and tap Send.
+3. Observe the transport state rather than assuming instantaneous delivery.
+
+| State | Interpretation |
+| --- | --- |
+| **Sent · awaiting receipt** | Sent on a direct link; acknowledgement not yet received |
+| **Waiting for connection** | Stored locally for a later contact or relay opportunity |
+| **Delivered** | Recipient acknowledgement received; this is not a read receipt |
+| **Expired before delivery** | Age or hop budget exhausted before delivery |
+
+Message details contains the packet and custody diagnostics. It is collapsed by
+default so normal conversations remain readable.
+
+Media attachments are not enabled in this build. The attachment action reports the
+limitation; it does not simulate an upload.
+
+## 8. Command-line tools
+
+Run these commands with the Android SDK Platform-Tools on `PATH`.
+
+### Launch Lattice
 
 ```powershell
 adb shell am start -n mesh.app/mesh.ui.MeshDiagnosticActivity
 ```
 
-Logs:
+### Send a debug-only test message
 
 ```powershell
-adb logcat -s OneBitMeshBLE MeshNodeWrapper AndroidRuntime
+# First eligible connected peer.
+adb shell am start -n mesh.app/mesh.ui.MeshDiagnosticActivity `
+  --es send_body "hello from ADB"
+
+# Specific recipient Ed25519 identity.
+adb shell am start -n mesh.app/mesh.ui.MeshDiagnosticActivity `
+  --es send_to "<ed25519-hex>" --es send_body "hello from ADB"
 ```
+
+The debug driver waits up to 30 seconds for an eligible peer with the required
+identity keys.
+
+### Capture logs
+
+```powershell
+adb logcat -s OneBitMeshBLE:V MeshNodeWrapper:V AndroidRuntime:E
+```
+
+Useful log lines include:
+
+```text
+BLE Advertising started
+BLE Scanner started
+[Central] Negotiated MTU=...
+[Central] Link ready ...
+[Peripheral] Central subscribed to TX notifications
+Delivery receipt for ...
+Delivered message from ...
+WakeLock acquired
+BLE liveness: ... restarting
+```
+
+Development logs can contain raw Bluetooth addresses, identity prefixes, and message
+fragments. Review them before sharing publicly.
+
+## Troubleshooting
+
+| Symptom | Resolution |
+| --- | --- |
+| `org.gradle.java.home` points to an invalid path | Edit `android/gradle.properties` to reference your JDK 17 installation, or remove the property and configure `JAVA_HOME` |
+| Gradle fails on a newer Java runtime | Select JDK 17 in Android Studio and in `JAVA_HOME`; Gradle 8.9 is not configured for Java 25 here |
+| `gradlew.bat` is not recognized | Run the command from `android/`, or use `android\gradlew.bat` from the repository root with the appropriate project directory |
+| `cargo ndk` is not recognized | Run `cargo install cargo-ndk` and add `$env:USERPROFILE\.cargo\bin` to `PATH` |
+| Rust target is missing | Run the `rustup target add ...` command in step 3 |
+| NDK cannot be found | Install NDK r27+ and set `ANDROID_NDK_HOME` to the versioned NDK directory |
+| `libonebit_ffi.so` missing or `UnsatisfiedLinkError` | Rebuild the native libraries, confirm the device ABI artifact exists, then clean/rebuild the Android app |
+| App crashes immediately | Capture `adb logcat -s AndroidRuntime:E OneBitMeshBLE:V MeshNodeWrapper:V` and check native-library loading and permissions |
+| No peers appear | Enable Bluetooth, grant Nearby devices, keep both apps open, and wait about 30 seconds. On Android 11 and earlier, also grant Location and enable Location services |
+| Service remains disconnected | Check Bluetooth state and runtime permissions, then inspect `OneBitMeshBLE` logs for permission or adapter failures |
+| Links form but messages remain pending | Wait for the next sync/acknowledgement cycle, confirm the recipient identity, and inspect link/custody logs. Pending is not proof of loss |
+| QR verification says the peer has not been seen | Complete BLE discovery first, then scan again |
+| QR scanner closes or cannot open | Enable Camera under Android Settings → Apps → Lattice → Permissions |
+| `INSTALL_FAILED_USER_RESTRICTED` on MIUI | Enable Install via USB and USB debugging (Security settings), or copy and install the APK manually |
+| Gradle sync downloads for a long time | Initial setup requires internet for Gradle and Compose dependencies. Later builds can reuse the local caches |
+| ADB shows `unauthorized` | Unlock the phone and accept the USB-debugging authorization prompt |
+| Relay test does not use a relay | Increase A–C separation so they cannot form a direct link, then repeat the controlled A–B–C contact sequence |
+
+## Next steps
+
+- Run the complete [two-phone and three-phone acceptance tests](../docs/TESTING.md).
+- Review the [system architecture](../docs/ARCHITECTURE.md) before changing transport
+  or protocol code.
+- Review the [security model](../docs/SECURITY.md) before using Lattice for sensitive
+  communication.
+- Record the commit, device models, Android versions, permissions, and logs with any
+  transport defect report.
 
 ---
 
-## 9. Troubleshooting
-
-| Symptom | Cause / fix |
-|---------|-------------|
-| `Could not find org.jetbrains.kotlin:kotlin-gradle-plugin:1.10.0` | Old build files. This repo now uses Kotlin 1.9.24 declared in `settings.gradle`. Sync again. |
-| `Invalid Gradle JDK configuration` | Delete `android\.gradle\config.properties`, then pick the bundled JetBrains Runtime in Settings → Gradle. |
-| `gradlew.bat is not recognized` | Run it from `D:\OneBIt2\android`, not from the repo root. |
-| `libonebit_ffi.so not found` / `UnsatisfiedLinkError` | Rebuild step 1, then **Build → Clean Project** and Run again. |
-| `No peers discovered` | Both phones need Bluetooth ON, **Location ON** (Android 11), and the app in the foreground. Wait 30 s; presence beacons are periodic. |
-| `Service: Disconnected` | Bluetooth permission denied or Bluetooth off. Re-open the app and allow **Nearby devices**. |
-| App crashes on launch | Check `adb logcat -s AndroidRuntime` and confirm the `.so` matches the phone ABI (arm64 for real phones). |
-| `Scan QR` opens then closes | Camera permission denied. Re-enable it in Android Settings → Apps → Lattice → Permissions. |
-| `INSTALL_FAILED_USER_RESTRICTED` on `adb install` | MIUI. Enable Developer options → **Install via USB** and **USB debugging (Security settings)**, or install by tapping the APK in the phone's Files app. |
-| Gradle sync downloads forever | First sync downloads Gradle 8.9 + Compose; needs internet. Later builds are offline-capable. |
-
----
-
-## 10. Two-phone test checklist (M2 + M3.1)
-
-Phone **A** and phone **B**, both with the app installed and open.
-
-1. **Service starts** — both screens show `Service: Connected`.
-2. **Advertising/scanning** — Logcat (`adb logcat -s OneBitMeshBLE`) shows
-   `BLE Advertising started` and `BLE Scanner started` on both.
-3. **Dual-role connect** — within ~30 s one log line appears:
-   `[Central] Won tie-breaker (...) connecting to ...` or
-   `[Central] Fallback connecting to ... after Peripheral wait`.
-   The other phone logs `[Peripheral] Peer connected: ...`.
-4. **MTU** — `Negotiated MTU=...` (typically 247 or 517).
-5. **CCCD gate** — `[Central] Link ready` and
-   `[Peripheral] Central subscribed to TX notifications`.
-6. **Presence beacon** — the peer list changes from
-   `Nearby peers (0)` to `Nearby peers (1)` and shows the other phone's
-   model name with `Trust: TOFU (unverified)`.
-7. **Safety number** — both phones show the *same* 6-character code for the
-   other peer (this proves the symmetric BLAKE3 safety number).
-8. **QR verify** — on phone B tap **Scan their QR**, point at phone A's
-   `Your QR for ...` code. The dialog shows the same safety number. Tap
-   **Mark verified**. The peer card changes to `Verified` (trust level 2).
-9. **Persistence** — force-stop and reopen the app on B; the verified peer is
-   still listed as `Verified`.
-
-If step 6 never happens, check that both phones have Bluetooth **and**
-Location enabled and that the app was granted **Nearby devices**.
-
-### New in M3.2: messaging + ACK
-
-10. **Send a DM** — in the **Messenger** section, select a peer, type a
-    message and tap **Send**. The message appears with `⏳ pending`.
-11. **Delivery receipt** — within ~30 s (next Bloom sync) the status changes
-    to `✓ delivered` and the other phone shows the message with `received`.
-12. **Relay** — with three phones A–B–C: A and B connect, B and C connect,
-    then send from A to C. B stores-and-forwards the bundle without internet.
-13. **Identity persistence** — force-stop and reopen; the Ed25519 prefix at
-    the top and the safety numbers stay the same.
-
-Logcat for the new paths:
-```
-adb logcat -s OneBitMeshBLE:V MeshNodeWrapper:V
-```
-Look for `Delivered message from`, `Delivery receipt for`, `WakeLock
-acquired`, `BLE restart tick`.
-
----
-
-## 11. Architecture reminder
-
-- **Kotlin** owns permissions, BLE GATT server/client, advertising/scanning,
-  MTU negotiation, the per-peer single-flight write queue, and the UI.
-- **Rust** (`libonebit_ffi.so`) owns the codec, Ed25519 presence signatures,
-  DTN router/store, and safety-number hashing. It is reached through JNA
-  (`MeshNodeWrapper.kt`), which binds the plain C ABI exported by
-  `crates/ffi/src/lib.rs`.
-- **Advertising layout**: primary packet = 128-bit service UUID; scan response
-  = 12-byte service data (`dest_hint[8] + nonce[4]`), which fits the 31-byte
-  legacy limit.
+[← Return to the project overview](../README.md)
