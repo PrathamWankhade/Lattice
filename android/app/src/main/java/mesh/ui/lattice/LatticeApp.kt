@@ -7,15 +7,9 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
-import androidx.compose.animation.core.spring
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,7 +24,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -43,10 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -70,10 +63,10 @@ import mesh.transport.UiMessage
 import mesh.ui.bytesToHex
 
 /**
- * The Lattice shell: system bar, inbox feed, radar drawer and thread routing.
+ * The Lattice shell: primary destinations, message threads and system screens.
  *
- * The three screens share one address-book metaphor — a physical relay, a DTN
- * cached peer and a human contact are all just rows.
+ * Messaging stays separate from People, Groups and the Network explorer, while
+ * administrative controls remain in the Settings drawer.
  */
 @Composable
 fun LatticeApp(
@@ -323,7 +316,7 @@ fun LatticeApp(
     }
 
     var search by remember { mutableStateOf("") }
-    var radarOpen by remember { mutableStateOf(false) }
+    var tab by remember { mutableStateOf(LatticeTab.CHATS) }
     var settingsOpen by remember { mutableStateOf(false) }
     var logsOpen by remember { mutableStateOf(false) }
     var custodyOpen by remember { mutableStateOf(false) }
@@ -332,7 +325,6 @@ fun LatticeApp(
     var provisionOpen by remember { mutableStateOf(false) }
     var selectedNode by remember { mutableStateOf<LiveNode?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
-    var radarDragAccum by remember { mutableStateOf(0f) }
     var demoNextId by remember { mutableStateOf(100) }
 
     val haptics = rememberLatticeHaptics()
@@ -344,20 +336,23 @@ fun LatticeApp(
     // activity, finishing it — the standard messenger contract. Without
     // this, back inside a conversation finished the whole activity.
     BackHandler(
-        enabled = settingsOpen || radarOpen || logsOpen || custodyOpen ||
+        enabled = settingsOpen || logsOpen || custodyOpen ||
             identityOpen || provisionOpen || groupOpen ||
-            selectedNode != null || search.isNotBlank()
+            selectedNode != null || search.isNotBlank() || tab != LatticeTab.CHATS
     ) {
         when {
             custodyOpen -> custodyOpen = false
             logsOpen -> logsOpen = false
             identityOpen -> identityOpen = false
             provisionOpen -> provisionOpen = false
-            settingsOpen -> settingsOpen = false
-            radarOpen -> radarOpen = false
+            settingsOpen -> {
+                settingsOpen = false
+                if (tab == LatticeTab.SETTINGS) tab = LatticeTab.CHATS
+            }
             groupOpen -> groupOpen = false
             selectedNode != null -> selectedNode = null
             search.isNotBlank() -> search = ""
+            tab != LatticeTab.CHATS -> tab = LatticeTab.CHATS
         }
     }
 
@@ -368,10 +363,6 @@ fun LatticeApp(
             it.peerEd.isNotEmpty() && it.peerEd.contentEquals(current.peerEd)
         }
         if (fresh != null) selectedNode = fresh
-    }
-
-    LaunchedEffect(radarOpen) {
-        if (radarOpen) haptics.canvasVibration()
     }
 
     LaunchedEffect(notice) {
@@ -388,7 +379,12 @@ fun LatticeApp(
         provisionOpen -> "provision"
         groupOpen -> "group"
         selectedNode != null -> "node"
-        else -> "inbox"
+        else -> when (tab) {
+            LatticeTab.CHATS, LatticeTab.SETTINGS -> "inbox"
+            LatticeTab.PEOPLE -> "people"
+            LatticeTab.NETWORK -> "network"
+            LatticeTab.GROUPS -> "groups"
+        }
     }
 
     val threadNode = selectedNode
@@ -562,11 +558,8 @@ fun LatticeApp(
     val groupMembers = remember(nodes) {
         if (demo) 9 else nodes.size + 1
     }
-
-    /** How many hops the group has to cross, from the live relay queue. */
-    val groupHops = remember(queuedBundles) {
-        if (demo) 3 else queuedBundles.maxOfOrNull { it.hopCount }?.coerceAtLeast(1) ?: 1
-    }
+    val animationsEnabled = rememberLatticeAnimationsEnabled()
+    val showsPrimaryNavigation = screenKey in setOf("inbox", "people", "network", "groups")
 
     Box(
         modifier = Modifier
@@ -578,15 +571,19 @@ fun LatticeApp(
         AnimatedContent(
             targetState = screenKey,
             transitionSpec = {
-                (
-                    fadeIn(tween(LatticeMotion.CARD_OPEN_MS, easing = LatticeMotion.FluidEase)) +
-                        slideInVertically(
-                            animationSpec = tween(
-                                LatticeMotion.CARD_OPEN_MS,
-                                easing = LatticeMotion.FluidEase
-                            )
-                        ) { it / 16 }
-                    ).togetherWith(fadeOut(tween(140)))
+                if (animationsEnabled) {
+                    (
+                        fadeIn(tween(LatticeMotion.CARD_OPEN_MS, easing = LatticeMotion.FluidEase)) +
+                            slideInVertically(
+                                animationSpec = tween(
+                                    LatticeMotion.CARD_OPEN_MS,
+                                    easing = LatticeMotion.FluidEase
+                                )
+                            ) { it / 16 }
+                        ).togetherWith(fadeOut(tween(140)))
+                } else {
+                    fadeIn(tween(0)).togetherWith(fadeOut(tween(0)))
+                }
             },
             label = "screen"
         ) { key ->
@@ -625,44 +622,13 @@ fun LatticeApp(
                             if (!demo) service?.isolateNode(node)
                             notice = "NODE ISOLATED • ${node.nickname}"
                         },
-                        onOpenIdentity = {
-                            identityOpen = true
-                            groupOpen = false
-                            provisionOpen = false
-                            selectedNode = null
-                        },
-                        onOpenProvisioning = {
-                            provisionOpen = true
-                            identityOpen = false
-                            groupOpen = false
-                            selectedNode = null
-                            service?.refreshProvisioning()
-                        },
-                        onScanQr = onScanQr,
-                        onRefresh = {
-                            service?.refreshNodes()
-                            onRefreshRequest()
-                            notice = "NODE FEED REFRESHED"
-                        },
-                        onRunGc = {
-                            service?.runGc()
-                            notice = "EXPIRED BUNDLES CLEARED"
-                        },
                         onOpenRadar = {
                             haptics.softTap()
-                            radarOpen = true
+                            tab = LatticeTab.NETWORK
+                            service?.refreshNodes()
                         },
-                        strategy = health.strategy,
-                        powerLabel = duty?.label ?: "—",
-                        emergency = duty?.mode == 2,
-                        onCycleStrategy = { cycleStrategy() },
-                        onToggleEmergency = { toggleEmergency() },
-                        onOpenLogs = { openTransmissionLog() },
-                        onOpenCustody = { openCustodyQueue() },
-                        onOpenSettings = { settingsOpen = true },
                         groupMembers = groupMembers,
-                        groupCarriers = groupCarriers,
-                        groupHops = groupHops
+                        groupCarriers = groupCarriers
                     )
                 }
 
@@ -783,6 +749,38 @@ fun LatticeApp(
                     onNotice = { notice = it }
                 )
 
+                "people" -> PeopleScreen(
+                    nodes = nodes,
+                    messages = messages,
+                    onOpenNode = { openNode(it) },
+                    onScanQr = onScanQr
+                )
+
+                "network" -> RadarScreen(
+                    nodes = nodes,
+                    onOpenNode = { node ->
+                        tab = LatticeTab.CHATS
+                        openNode(node)
+                    },
+                    onClose = { tab = LatticeTab.CHATS },
+                    onRefresh = {
+                        service?.refreshNodes()
+                        onRefreshRequest()
+                        notice = "SCAN • checking for nearby devices"
+                    },
+                    health = health,
+                    duty = duty,
+                    convergence = convergence,
+                    fragments = fragments
+                )
+
+                "groups" -> GroupsScreen(
+                    messages = messages,
+                    memberCount = groupMembers,
+                    carriers = groupCarriers,
+                    onOpenGroup = { groupOpen = true }
+                )
+
                 else -> ThreadScreen(
                     title = if (key == "group") "Mesh Broadcast" else (threadNode?.nickname ?: "Node"),
                     node = if (key == "group") null else threadNode,
@@ -820,75 +818,65 @@ fun LatticeApp(
                             0
                         }
                     },
-                    fragment = fragments.firstOrNull()
+                    fragment = fragments.firstOrNull(),
+                    onAttach = {
+                        notice = "ATTACHMENTS • not enabled in this build"
+                    }
                 )
             }
         }
 
         AnimatedVisibility(
-            visible = screenKey == "inbox" && !radarOpen && !settingsOpen,
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 22.dp),
+            visible = screenKey == "inbox" && !settingsOpen,
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 82.dp),
             enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 },
             exit = fadeOut(tween(140))
         ) {
-            DiscoveryFab(
+            NewMessageFab(
                 onClick = {
                     haptics.lightImpact()
-                    service?.refreshNodes()
-                    onRefreshRequest()
-                    radarOpen = true
+                    tab = LatticeTab.PEOPLE
                 }
             )
         }
 
-        // Radar drawer drops from the top edge.
+        // Five primary destinations, with Settings still using the existing
+        // drawer so the administrative controls stay out of the message flow.
         AnimatedVisibility(
-            visible = radarOpen,
-            enter = slideInVertically(
-                animationSpec = spring(dampingRatio = 0.62f, stiffness = 420f)
-            ) { -it } + fadeIn(tween(180)),
-            exit = slideOutVertically(
-                animationSpec = tween(220, easing = LatticeMotion.FluidEase)
-            ) { -it } + fadeOut(tween(160))
+            visible = showsPrimaryNavigation,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 },
+            exit = fadeOut(tween(140))
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(LatticeColors.Canvas)
-                    .pointerInput(Unit) {
-                        detectVerticalDragGestures(
-                            onDragStart = { radarDragAccum = 0f },
-                            onDragEnd = {
-                                if (radarDragAccum > 72.dp.toPx()) radarOpen = false
-                                radarDragAccum = 0f
-                            },
-                            onVerticalDrag = { change, dragAmount ->
-                                change.consume()
-                                radarDragAccum = (radarDragAccum + dragAmount).coerceAtLeast(0f)
-                            }
-                        )
+            LatticeBottomBar(
+                selected = tab,
+                onSelect = { destination ->
+                    haptics.softTap()
+                    when (destination) {
+                        LatticeTab.SETTINGS -> {
+                            tab = LatticeTab.SETTINGS
+                            settingsOpen = true
+                        }
+                        LatticeTab.NETWORK -> {
+                            tab = destination
+                            service?.refreshNodes()
+                            onRefreshRequest()
+                        }
+                        else -> tab = destination
                     }
-            ) {
-                RadarScreen(
-                    nodes = nodes,
-                    onSelectNode = { node ->
-                        radarOpen = false
-                        openNode(node)
-                    },
-                    onClose = { radarOpen = false },
-                    health = health,
-                    duty = duty,
-                    convergence = convergence,
-                    fragments = fragments
-                )
-            }
+                }
+            )
         }
 
         SettingsDrawer(
             visible = settingsOpen,
-            onDismiss = { settingsOpen = false },
+            onDismiss = {
+                settingsOpen = false
+                if (tab == LatticeTab.SETTINGS) tab = LatticeTab.CHATS
+            },
             onOpenIdentity = {
                 settingsOpen = false
+                tab = LatticeTab.CHATS
                 identityOpen = true
                 groupOpen = false
                 provisionOpen = false
@@ -896,6 +884,7 @@ fun LatticeApp(
             },
             onOpenProvisioning = {
                 settingsOpen = false
+                tab = LatticeTab.CHATS
                 provisionOpen = true
                 identityOpen = false
                 groupOpen = false
@@ -904,16 +893,19 @@ fun LatticeApp(
             },
             onScanQr = {
                 settingsOpen = false
+                tab = LatticeTab.CHATS
                 onScanQr()
             },
             onRefresh = {
                 settingsOpen = false
+                tab = LatticeTab.CHATS
                 service?.refreshNodes()
                 onRefreshRequest()
                 notice = "NODE FEED REFRESHED"
             },
             onRunGc = {
                 settingsOpen = false
+                tab = LatticeTab.CHATS
                 service?.runGc()
                 notice = "Expired bundles cleared"
             },
@@ -924,10 +916,12 @@ fun LatticeApp(
             onToggleEmergency = { toggleEmergency() },
             onOpenLogs = {
                 settingsOpen = false
+                tab = LatticeTab.CHATS
                 openTransmissionLog()
             },
             onOpenCustody = {
                 settingsOpen = false
+                tab = LatticeTab.CHATS
                 openCustodyQueue()
             },
             convergence = convergence,
@@ -941,7 +935,7 @@ fun LatticeApp(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .imePadding()
-                    .padding(bottom = if (screenKey == "inbox") 94.dp else 26.dp)
+                    .padding(bottom = if (showsPrimaryNavigation) 94.dp else 26.dp)
                     .latticeSurface(shape = LatticeShapes.Chip, color = LatticeColors.SurfaceHigh)
                     .padding(horizontal = 14.dp, vertical = 9.dp)
             ) {
@@ -959,7 +953,7 @@ fun LatticeApp(
 
 
 @Composable
-private fun DiscoveryFab(onClick: () -> Unit) {
+private fun NewMessageFab(onClick: () -> Unit) {
     Box(
         modifier = Modifier
             // The only shadow in the interface: the FAB glow.
@@ -969,40 +963,18 @@ private fun DiscoveryFab(onClick: () -> Unit) {
                 ambientColor = LatticeColors.Cyan.copy(alpha = 0.50f),
                 spotColor = LatticeColors.Cyan.copy(alpha = 0.30f)
             )
-            .size(58.dp)
+            .size(56.dp)
             .clip(CircleShape)
             .background(LatticeColors.Cyan)
             .clickable { onClick() },
         contentAlignment = Alignment.Center
     ) {
-        Canvas(modifier = Modifier.size(26.dp)) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-            val ink = Color.Black
-            drawCircle(
-                color = ink.copy(alpha = 0.42f),
-                radius = size.minDimension / 2f - 1f,
-                center = center,
-                style = Stroke(width = 1.4f)
-            )
-            drawCircle(
-                color = ink.copy(alpha = 0.25f),
-                radius = size.minDimension / 3.2f,
-                center = center,
-                style = Stroke(width = 1.2f)
-            )
-            drawLine(
-                color = ink,
-                start = center,
-                end = Offset(size.width * 0.82f, size.height * 0.22f),
-                strokeWidth = 1.8f
-            )
-            drawCircle(color = ink, radius = 2.4f, center = center)
-            drawCircle(
-                color = ink,
-                radius = 2.4f,
-                center = Offset(size.width * 0.82f, size.height * 0.22f)
-            )
-        }
+        Icon(
+            imageVector = Icons.Default.Edit,
+            contentDescription = "New message",
+            tint = Color.Black,
+            modifier = Modifier.size(22.dp)
+        )
     }
 }
 

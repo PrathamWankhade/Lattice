@@ -1,5 +1,6 @@
 package mesh.ui.lattice
 
+import android.animation.ValueAnimator
 import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.View
@@ -52,46 +53,47 @@ import mesh.app.R
  * drop shadows.
  */
 object LatticeColors {
-    val Canvas = Color(0xFF000000)
+    /** Deep ink rather than pure black: softer contrast, still OLED-friendly. */
+    val Canvas = Color(0xFF080A0D)
 
-    val SurfaceLow = Color(0xFF0B0D10)
-    val SurfaceMid = Color(0xFF12161C)
-    val SurfaceHigh = Color(0xFF161A22)
+    val SurfaceLow = Color(0xFF11151B)
+    val SurfaceMid = Color(0xFF171C24)
+    val SurfaceHigh = Color(0xFF1A2028)
 
-    /** rgba(255,255,255,0.06) — the 1 px structural hairline. */
-    val Border = Color(0x0FFFFFFF)
-    val BorderStrong = Color(0x1FFFFFFF)
+    /** rgba(255,255,255,0.07) — the 1 px structural hairline. */
+    val Border = Color(0x12FFFFFF)
+    val BorderStrong = Color(0x24FFFFFF)
 
-    val TextPrimary = Color(0xFFF2F5F8)
-    val TextSecondary = Color(0xFF8A93A3)
-    val TextTertiary = Color(0xFF5A6473)
+    val TextPrimary = Color(0xFFE8EDF3)
+    val TextSecondary = Color(0xFF8994A3)
+    val TextTertiary = Color(0xFF5F6B7A)
 
-    /** Electric Cyan: active Bluetooth / direct p2p links. */
-    val Cyan = Color(0xFF00E5FF)
-    val CyanDim = Color(0x3300E5FF)
-    val CyanGhost = Color(0x1400E5FF)
+    /** Electric Cyan: primary actions and active Bluetooth / direct links. */
+    val Cyan = Color(0xFF00D5E8)
+    val CyanDim = Color(0x3300D5E8)
+    val CyanGhost = Color(0x1400D5E8)
 
-    /** Phosphor Amber: DTN mode, cached store-and-forward payloads. */
-    val Amber = Color(0xFFFFB300)
-    val AmberDim = Color(0x33FFB300)
-    val AmberGhost = Color(0x14FFB300)
+    /** Amber: queued, relaying and waiting for a nearby contact. */
+    val Amber = Color(0xFFF5B942)
+    val AmberDim = Color(0x33F5B942)
+    val AmberGhost = Color(0x14F5B942)
 
-    /** Proximity Purple: multi-hop mesh, bridges, discovery. */
-    val Purple = Color(0xFF7C4DFF)
-    val PurpleDim = Color(0x337C4DFF)
-    val PurpleGhost = Color(0x147C4DFF)
+    /** Purple: multi-hop mesh, groups and discovery. */
+    val Purple = Color(0xFF8B7BFF)
+    val PurpleDim = Color(0x338B7BFF)
+    val PurpleGhost = Color(0x148B7BFF)
 
-    val Danger = Color(0xFFFF4D4F)
-    val DangerDim = Color(0x33FF4D4F)
+    val Danger = Color(0xFFF16D6D)
+    val DangerDim = Color(0x33F16D6D)
 
-    /** Presence green: the active-peer dot, as in every established messenger. */
-    val Presence = Color(0xFF34D17A)
+    /** Presence green: verified, connected and delivered. */
+    val Presence = Color(0xFF32D583)
 
     /**
-     * Outgoing bubble fill: a deep cyan-tinted surface so sent messages read as
-     * "mine" at a glance, the way WhatsApp dark uses a green tint.
+     * Outgoing bubble fill: a restrained cyan-tinted surface so sent messages
+     * read as "mine" without turning the whole thread into neon.
      */
-    val BubbleOutgoing = Color(0xFF0C2831)
+    val BubbleOutgoing = Color(0xFF102A31)
 }
 
 /** Typography: Inter for copy, monospace for hardware metrics only. */
@@ -370,11 +372,21 @@ fun rememberLatticeHaptics(): LatticeHaptics {
     return remember(view) { LatticeHaptics(view) }
 }
 
+/**
+ * Honors Android's "Remove animations" accessibility setting for decorative
+ * motion. State changes and delivery information never depend on animation.
+ */
+@Composable
+fun rememberLatticeAnimationsEnabled(): Boolean {
+    val view = LocalView.current
+    return remember(view) { ValueAnimator.areAnimatorsEnabled() }
+}
+
 // ============================================================================
 //  PRIMITIVES
 // ============================================================================
 
-/** True-black surface with the 1 px inner border and no shadow. */
+/** Deep-ink surface with the 1 px inner border and no shadow. */
 fun Modifier.latticeSurface(
     shape: Shape = LatticeShapes.Card,
     color: Color = LatticeColors.SurfaceLow,
@@ -429,8 +441,9 @@ fun AccentChip(
 /** Pulsing status dot. */
 @Composable
 fun StatusDot(color: Color, modifier: Modifier = Modifier, pulse: Boolean = true) {
+    val animationsEnabled = rememberLatticeAnimationsEnabled()
     val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "dot")
-    val alpha by transition.animateFloat(
+    val animatedAlpha by transition.animateFloat(
         initialValue = if (pulse) 0.35f else 1f,
         targetValue = 1f,
         animationSpec = androidx.compose.animation.core.infiniteRepeatable(
@@ -439,6 +452,7 @@ fun StatusDot(color: Color, modifier: Modifier = Modifier, pulse: Boolean = true
         ),
         label = "dotAlpha"
     )
+    val alpha = if (pulse && animationsEnabled) animatedAlpha else 1f
     Box(
         modifier = modifier
             .size(7.dp)
@@ -455,8 +469,9 @@ fun ShimmerLine(
     color: Color = LatticeColors.Cyan
 ) {
     if (!active) return
+    val animationsEnabled = rememberLatticeAnimationsEnabled()
     val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "shimmer")
-    val progress by transition.animateFloat(
+    val animatedProgress by transition.animateFloat(
         initialValue = -1f,
         targetValue = 2f,
         animationSpec = androidx.compose.animation.core.infiniteRepeatable(
@@ -464,6 +479,7 @@ fun ShimmerLine(
         ),
         label = "shimmerProgress"
     )
+    val progress = if (animationsEnabled) animatedProgress else 0.5f
     androidx.compose.foundation.Canvas(modifier = modifier.height(1.dp)) {
         val w = size.width
         val center = progress * w

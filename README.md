@@ -1,13 +1,15 @@
-# Lattice — offline messaging (core, M0)
+# Lattice — offline-first mesh messaging
 
-**Lattice** is an offline messaging app: Bluetooth mesh + store-and-forward DTN,
-end-to-end sealed messages, signed presence beacons and QR safety numbers.
-This repository is the Rust core and Android shell.
+**Lattice** is a private messaging app for places where the internet is unavailable
+or unreliable. Nearby Android devices exchange messages over Bluetooth; sealed
+store-and-forward bundles keep moving when a recipient is temporarily out of range.
+End-to-end encrypted messages, signed presence beacons and QR safety numbers are
+provided by the Rust core. This repository contains that core, the multi-node
+simulator and the production Android shell.
 
-A Rust core for an offline Bluetooth mesh messenger built on store-and-forward
-Delay-Tolerant Networking. This repository currently contains the **protocol,
-crypto, persistence and routing layers plus a multi-node simulator**. The BLE
-transport and mobile shells come next.
+Lattice is not an internet messenger with an offline toggle. Its interface makes
+nearby links, delayed delivery and custody visible without turning every chat into
+a network diagnostics console.
 
 The design deliberately departs from the original spec in four places where the
 spec contradicted itself or the platforms:
@@ -34,7 +36,41 @@ crates/
   store/      BundleStore trait, in-memory backend, SQLCipher schema + repository
   dtn/        router, dedup, priority aging, per-link rate limit, eviction
   sim/        discrete-time multi-node simulator with delivery/latency metrics
+android/      Kotlin/Compose app, BLE transport and foreground mesh service
+showcase/     static UI preview and generated showcase image
 ```
+
+## Android app and UI architecture
+
+The Android app uses Jetpack Compose and Material 3 with a Lattice-specific dark
+theme (`#080A0D` canvas, `#11151B` surfaces and `#00D5E8` primary actions). Its five
+primary destinations are **Chats, People, Network, Groups and Settings**.
+
+- **Chats first.** Conversation rows lead with identity, message preview, time and
+  availability. RSSI, MTU, TTL, packet IDs and routing metadata no longer compete
+  with the message list.
+- **Plain-language delivery.** A confirmed acknowledgement is shown as
+  **Delivered**. A direct message still awaiting its acknowledgement is **Sent ·
+  awaiting receipt**; a stored bundle is **Waiting for connection**; an aged-out
+  bundle is **Expired before delivery**. These are delivery states, not read
+  receipts, and every state has an icon and text in addition to colour.
+- **Progressive technical detail.** The thread includes date separators, verified
+  identity, a compact privacy explanation and a familiar composer. Packet and
+  custody information is available under the collapsed **Message details** card.
+- **An explorable network.** The radar distinguishes connected, nearby and cached
+  peers. Selecting a node opens a readable inspector with connection, identity,
+  last-seen information and an explicit Message action; no raw MAC address is
+  shown.
+- **Accessible by default.** Primary actions use 44–48 dp touch targets, statuses
+  do not rely on colour alone, and decorative radar/status motion follows
+  Android's **Remove animations** setting.
+
+The attachment button is intentionally honest in this build: it reports that media
+attachments are not enabled rather than pretending to send a file. Emoji insertion
+and text messaging work locally. See [`android/HOW_TO_RUN.md`](android/HOW_TO_RUN.md)
+for native-library, SDK and device setup.
+
+![Lattice Chats, conversation and Network screens](showcase/lattice_showcase.png)
 
 ## Quick start
 
@@ -49,6 +85,14 @@ cargo run -p mesh-sim -- --offline-rate 0.02 --nodes 40 --rounds 800
 
 # SQLCipher persistence tests (builds vendored OpenSSL; slow first time)
 cargo test -p mesh-store --features sqlcipher
+```
+
+For the Android debug APK, build the Rust JNI library as described in the Android
+guide, then run:
+
+```powershell
+cd android
+.\gradlew.bat :app:assembleDebug
 ```
 
 On Windows the vendored OpenSSL build needs a **native** Perl. Git's Cygwin Perl
@@ -177,21 +221,21 @@ and contact schedule are synthetic.
 
 ## What is intentionally not here yet
 
-- BLE dual-role transport (Central + Peripheral), MTU negotiation, fragmentation
-  on the wire.
 - Destination-aware forwarding (the current router is epidemic).
-- `uniffi` bindings and the Android/iOS service shells.
 - MLS groups. MLS assumes a Delivery Service that orders commits; a partitioned
   mesh has no such thing. Use sender-keys groups first, or add an explicit
   ordering layer.
 - Wi-Fi Direct / Aware / Multipeer bulk transfer.
-- Media key wrapping.
+- Encrypted media attachments and media key wrapping. The Android composer makes
+  this limitation explicit.
+- An iOS transport and background-restoration shell.
 
 ## Next milestones
 
-- **M1** — prekey bundles in presence beacons; TOFU → QR verification.
-- **M2** — Android dual-role GATT, 185/247/517 MTU matrix.
-- **M3** — 3-phone airplane-mode DTN test with ACKs.
-- **M4** — iOS transport + background restoration; measure the real duty cycle.
-- **M5** — Wi-Fi bulk path.
-- **M6** — groups.
+- Repeat the three-phone airplane-mode DTN test with ACKs and publish battery and
+  delivery-latency measurements.
+- Add destination-aware forwarding to reduce epidemic replication cost.
+- Add a Wi-Fi bulk path and encrypted media attachments.
+- Evolve the current mesh broadcast into sender-key groups with explicit
+  membership semantics.
+- Bring up iOS transport and measure its real background duty cycle.
