@@ -1,222 +1,197 @@
-<div align="center">
+# Lattice — offline messaging (core, M0)
 
-  <img src="assets/icons/OneBitLogo.png" alt="OneBit Logo" width="100" />
+**Lattice** is an offline messaging app: Bluetooth mesh + store-and-forward DTN,
+end-to-end sealed messages, signed presence beacons and QR safety numbers.
+This repository is the Rust core and Android shell.
 
-  # OneBit
+A Rust core for an offline Bluetooth mesh messenger built on store-and-forward
+Delay-Tolerant Networking. This repository currently contains the **protocol,
+crypto, persistence and routing layers plus a multi-node simulator**. The BLE
+transport and mobile shells come next.
 
-  **Decentralized mesh messenger**
+The design deliberately departs from the original spec in four places where the
+spec contradicted itself or the platforms:
 
-  No internet · No cloud · No servers · No accounts
+1. **No per-frame Ed25519 signature.** Relays mutate `ttl`/`hop_count`, so a
+   signature over the routing header breaks at the first hop, and 64 bytes of
+   signature on a ~142-byte BLE payload is untenable. Signatures live inside the
+   sealed inner message, where only the recipient verifies them.
+2. **Sealed sender, two layers.** The outer header is relay-visible and
+   mutable; the inner envelope is opaque, signed and encrypted. Relays never
+   learn the sender.
+3. **Layered Bloom filter.** One 256-byte filter holds only ~214 IDs at 1% FP.
+   The filter appends layers and never drops them, so there are no false
+   negatives and the FP rate stays bounded.
+4. **Age-based expiry alongside the hop budget.** A DTN bundle can sit for
+   hours; hop count alone cannot expire it.
 
-  [![Flutter](https://img.shields.io/badge/Flutter-3.47+-02569B?logo=flutter)](https://flutter.dev)
-  [![Dart](https://img.shields.io/badge/Dart-3.13+-0175C4?logo=dart)](https://dart.dev)
-  [![CI](https://github.com/PrathamWankhade/OneBit/actions/workflows/ci.yml/badge.svg)](https://github.com/PrathamWankhade/OneBit/actions/workflows/ci.yml)
-  [![License: MIT](https://img.shields.io/badge/License-MIT-00AAAA.svg)](LICENSE)
-
-  ---
-
-</div>
-
-## What is OneBit?
-
-OneBit is a peer-to-peer communication platform that lets nearby devices talk directly over **Bluetooth Low Energy (BLE)**. Every device is simultaneously a node, router, and secure endpoint. No infrastructure. No single point of failure.
-
-Messages hop between devices using a custom mesh routing protocol. If two people aren't in range, the network finds a path through other OneBit users nearby. The mesh self-heals, routes adapt, and your data never touches a server.
-
-## Key Features
-
-| Feature | Description |
-|---------|-------------|
-| **Mesh Networking** | Multi-hop BLE routing with automatic topology discovery and route recovery |
-| **Offline Outbox** | Messages queue while a peer is out of range and send themselves once the mesh finds a way |
-| **Delivery Receipts** | Sent, delivered and read states, with receipts that travel home through relays |
-| **End-to-End Encryption** | AES-256-GCM session encryption, with X25519 key agreement derived from your Ed25519 identity key |
-| **Zero Infrastructure** | No servers, no accounts, no phone number required |
-| **Terminal Aesthetic** | IBM 5153 palette on a Material 3 layout, with Consolas for hashes and identifiers |
-| **Media Sharing** | Send images, files, and voice messages over the mesh |
-| **QR Code Exchange** | Share and scan identity QR codes for in-person verification |
-| **Relay Participation** | Optionally help route messages for other peers |
-| **Update Checks** | Settings → App update checks GitHub for a newer build and offers to install it |
-
-## Tech Stack
-
-| Layer | Technology |
-|-------|------------|
-| Framework | Flutter 3.47 · Dart 3.13 |
-| State Management | Riverpod 2.6 |
-| Navigation | GoRouter 14.8 |
-| Database | Drift 2.22 · SQLite |
-| Preferences | shared_preferences |
-| Security | cryptography · flutter_secure_storage |
-| QR Codes | qr · mobile_scanner |
-| Media | image_picker · flutter_svg · shimmer |
-| Design System | Material 3 · IBM 5153 terminal palette |
-| Typography | Platform system font, with bundled Consolas for code |
-
-## Getting Started
-
-### Prerequisites
-
-- Flutter SDK 3.47+
-- Dart SDK 3.13+
-- Android Studio / Xcode
-- A physical device (BLE does not work on emulators)
-
-### Setup
-
-```bash
-# Clone the repository
-git clone https://github.com/PrathamWankhade/OneBit.git
-cd OneBit
-
-# Install dependencies
-flutter pub get
-
-# Generate Drift code (after schema changes)
-dart run build_runner build --delete-conflicting-outputs
-
-# Run on a connected device
-flutter run -d <device>
-```
-
-### Commands
-
-| Command | Description |
-|---------|-------------|
-| `flutter run -d <device>` | Run the app on a connected device |
-| `flutter test` | Run the full test suite |
-| `flutter analyze` | Static analysis (CI requires zero issues) |
-| `dart run build_runner build --delete-conflicting-outputs` | Regenerate Drift/database code |
-| `flutter build apk --debug` | Build a debug APK |
-| `flutter build apk --release` | Build a release APK |
-
-### Install a build
-
-Every push to `main` runs CI and uploads versioned APKs to that run:
-
-1. Open the [Actions tab](https://github.com/PrathamWankhade/OneBit/actions)
-2. Open the latest green **ci** run
-3. Download `onebit-release-<version>` and install `OneBit-<version>-release.apk`
-
-Tagged versions are also published on the [Releases page](https://github.com/PrathamWankhade/OneBit/releases). The file name carries the version and build number from `pubspec.yaml`, so it always matches what the app reports in Settings → App update.
-
-How a version is cut — and what the pipeline does and does not guarantee — is in [docs/release.md](docs/release.md).
-
-## Architecture
+## Layout
 
 ```
-+-------------------+     +------------------+     +-------------------+
-|   Data Layer      |     |   State Layer    |     |  Presentation     |
-|                   |     |                  |     |                   |
-|  Drift (SQLite)   | --> |  Riverpod        | --> |  Flutter Widgets  |
-|  SharedPreferences|     |  (Reactive)      |     |  (Material 3)     |
-+-------------------+     +------------------+     +-------------------+
+crates/
+  protocol/   outer frame codec, UUIDv7 IDs, fragmentation, layered Bloom, sync summary
+  crypto/     Ed25519 + X25519 identity, sealed-sender envelope (ChaCha20-Poly1305)
+  store/      BundleStore trait, in-memory backend, SQLCipher schema + repository
+  dtn/        router, dedup, priority aging, per-link rate limit, eviction
+  sim/        discrete-time multi-node simulator with delivery/latency metrics
 ```
 
-- **Data Layer**: Drift provides type-safe SQL with reactive streams. SharedPreferences for settings persistence.
-- **State Layer**: Riverpod providers expose database data to the UI with automatic reactivity.
-- **Presentation Layer**: Flutter widgets consume providers reactively. IBM 5153 terminal design system.
+## Quick start
 
-## Project Structure
+```powershell
+# default build: no OpenSSL, no SQLCipher, fast tests
+cargo test --workspace
 
-```
-lib/
-├── main.dart                     Entry point + global ProviderContainer
-├── app/
-│   ├── app.dart                  OneBitApp + dark-only theme
-│   ├── router.dart               GoRouter with slide/fade transitions
-│   └── router_notifier.dart      Onboarding redirect logic
-├── core/
-│   ├── logging/app_logger.dart   Centralized logger
-│   ├── theme/app_motion.dart     Shared motion tokens + transitions
-│   ├── theme/app_theme.dart      IBM 5153 terminal color scheme
-│   └── version/app_version.dart  Version the update check compares against
-├── data/
-│   ├── database/app_database.dart             Drift database (schema v15)
-│   └── preferences/onboarding_repository.dart Onboarding completion flag
-└── features/
-    ├── ble/              BLE service + state management
-    ├── conversations/    Chat UI + message bubbles
-    ├── crypto/           AEAD cipher + key derivation
-    ├── identity/         Profile, QR, fingerprint, trust
-    ├── message/          Message relay + delivery
-    ├── navigation/       3-tab floating nav bar
-    ├── nearby/           BLE discovery + peer cards
-    ├── onboarding/       Terminal boot sequence
-    ├── peer_registry/    Connection + peer management
-    ├── protocol/         Packet codec + transport
-    ├── reliable/         Reliable transfer manager
-    ├── routing/          Mesh routing + topology
-    ├── settings/         All settings screens + toggles
-    ├── trust/            Trust + verification logic
-    └── ui/               Shared components library
+# routing simulation
+cargo run -p mesh-sim -- --nodes 50 --rounds 600 --seed 42
+cargo run -p mesh-sim -- --scenario chain --nodes 6 --rounds 400 --msg-rate 0.3
+cargo run -p mesh-sim -- --offline-rate 0.02 --nodes 40 --rounds 800
+
+# SQLCipher persistence tests (builds vendored OpenSSL; slow first time)
+cargo test -p mesh-store --features sqlcipher
 ```
 
-Drift's generated sources (`*.g.dart`) are gitignored — `dart run build_runner build` recreates them, and CI runs that command before analyzing. The Mockito mocks under `test/` are the exception: they are committed to the repo, and the same build refreshes them whenever a mocked service's signature changes.
+On Windows the vendored OpenSSL build needs a **native** Perl. Git's Cygwin Perl
+is missing `Locale::Maketext::Simple`, so install Strawberry Perl:
 
-## Design System
-
-### IBM 5153 Terminal Theme
-
-| Token | Color | Usage |
-|-------|-------|-------|
-| `bgBase` | `#000000` | Pure black background |
-| `bgSurface` | `#0A0A0A` | Elevated surfaces |
-| `accent` | `#00AAAA` | Primary actions, links |
-| `trust` | `#00AA00` | Success, online, verified |
-| `danger` | `#FF5555` | Errors, danger, blocked |
-| `warning` | `#AA5500` | Warnings, caution |
-| `mesh` | `#00AA00` | Mesh network indicators |
-| `textPrimary` | `#AAAAAA` | Primary text |
-| `textSecondary` | `#555555` | Secondary text |
-| `textTertiary` | `#444444` | Disabled, placeholder |
-
-### Typography
-
-Headings and body text use the platform system font — SF Pro on iOS, Roboto on Android. The `technical` style is the one that uses the bundled **Consolas** face, reserved for hashes, keys and identifiers.
-
-| Style | Size | Font | Usage |
-|-------|------|------|-------|
-| `titleLarge` | 18px | System | Screen titles |
-| `titleMedium` | 16px | System | Section headers |
-| `bodyMedium` | 14px | System | Body text |
-| `bodySmall` | 13px | System | Secondary text |
-| `technical` | 13px | Consolas | Hashes, keys, identifiers |
-| `caption` | 11px | System | Labels, hints |
-
-## Testing
-
-```bash
-# Run the full test suite
-flutter test
-
-# Run a specific test file
-flutter test test/features/nearby/nearby_screen_test.dart
-
-# Run with coverage
-flutter test --coverage
+```powershell
+winget install -e --id StrawberryPerl.StrawberryPerl
+$env:Path = "C:\Strawberry\perl\bin;C:\Strawberry\c\bin;$env:Path"
 ```
 
-**Current status**: the suite is green on every push, and CI fails the build if `flutter analyze` reports a single issue. Live results are on the [Actions page](https://github.com/PrathamWankhade/OneBit/actions).
+The build passes `no-asm`, so NASM is not required. First SQLCipher build takes
+about 10 minutes because OpenSSL is compiled from source.
 
-Bluetooth behaviour differs per phone in ways a desktop test runner cannot see. [docs/device-matrix.md](docs/device-matrix.md) is the script for running the app on hardware, with the automated test behind each row; [docs/device-evidence.md](docs/device-evidence.md) records what has actually been run, on which build and device, and what is still blocked on a second phone.
+## Wire format
 
-## Contributing
+40-byte outer header, then an opaque payload:
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines on how to contribute to OneBit.
+```
+| magic 0xB7 | version | type | flags | ttl | hop | payload_len (u16) |
+| packet_id (16, UUIDv7) | dest_hint (8, BLAKE3) | created_at (u64) |
+| payload ... |
+```
 
-## Security
+Packet types: `0x01` presence, `0x02` Bloom sync, `0x03` direct, `0x04` group,
+`0x05` receipt, `0x06` Wi-Fi handshake.
 
-If you discover a security vulnerability, please report it responsibly. Do not open a public GitHub issue. Instead, [contact the maintainer](https://github.com/PrathamWankhade) directly.
+At a typical iOS MTU of 185 the frame budget is `185 - 3 - 40 = 142` payload
+bytes. A 1 KB message is therefore ~8 fragments, not "MTU - 32".
 
-## License
+## Sealed envelope
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+```
+ciphertext = AEAD(
+  signature(64) || version || sender_ed(32) || sender_x(32) ||
+  recipient_x(32) || created_at(8) || content_type(1) || body_len(4) || body,
+  aad = packet_id || dest_hint || packet_type
+)
+```
 
----
+- Key: X25519(ephemeral, recipient static) → BLAKE3 derive-key.
+- Signature scope includes `packet_id`, `dest_hint` and `packet_type`, so a
+  relay cannot rebind the ciphertext to another routing header.
+- Recipient is checked inside the ciphertext, so a valid envelope cannot be
+  replayed to a different device.
 
-<div align="center">
+## Persistence
 
-  Built with Flutter · Designed for the mesh
+`crates/store/schema.sql` is the production schema. `SqliteStore`:
 
-</div>
+- applies `PRAGMA key` before any read,
+- sets `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON` on every
+  connection (they are per-connection, not persistent),
+- keeps `relay_bundles` under a byte cap by evicting low-priority, oldest
+  bundles,
+- prunes `seen_packets` on the same TTL as bundles.
+
+The 256-bit key is expected to be wrapped by a non-exportable AES key in
+Android Keystore / iOS Secure Enclave. **Neither platform can hold an Ed25519 or
+X25519 key in hardware**: the Secure Enclave is P-256 only, and Android
+Keystore/StrongBox exposes EC P-256, RSA, AES and HMAC. The hardware key wraps
+the software seed; it does not own it.
+
+## Router
+
+The relay is epidemic (no destination awareness yet) with these controls:
+
+- **Anti-entropy, not flooding.** Two nodes exchange a Bloom summary of held
+  IDs and transfer only the difference. There is no broadcast storm and no
+  per-packet flood lifetime.
+- **Fresh-traffic quota.** 25% of each contact budget is reserved for the newest
+  bundles, so a node with a large backlog cannot starve messages it just
+  originated.
+- **Per-link token bucket.** A sealed-sender relay cannot rate-limit by source
+  identity, so airtime is capped per peer connection (240 frames/minute by
+  default). Buckets are kept per `dest_hint` and pruned after an hour idle.
+- **Priority aging.** One priority point per 10 minutes, capped at 255, so a
+  low-priority bundle eventually outranks newer low-priority traffic.
+- **Deterministic receipts.** A receipt ID is derived from the acked packet ID
+  and the acking node's hint, so the same packet cannot generate duplicate
+  receipts and simulation is reproducible.
+- **Age and hop expiry.** A bundle expires after 24 hours or when `ttl` hits
+  zero, whichever comes first.
+- **Bloom false-positive probe.** A Bloom hit can be wrong, and because layers
+  are never dropped the error would be permanent for that peer. Each contact
+  re-sends one blocked bundle, rotating every 5 minutes, so no message can be
+  hidden forever by a false positive.
+
+`mesh-sim --seed N` is fully reproducible: packet IDs, contacts, mobility and
+traffic all come from the seeded RNG.
+
+## Simulator metrics
+
+`mesh-sim` reports delivery ratio, latency percentiles, duplicate frames,
+bytes/node/day and average store size. Baseline run (50 nodes, 600 rounds,
+30 s/round, 150 m radius, 64 frames per contact):
+
+| metric | value |
+| --- | --- |
+| delivery ratio | **96.4%** (809 / 839) |
+| latency p50 / p95 / max | 150 s / 1,200 s / 2,880 s |
+| duplicate frames | 0 |
+| bytes per node per day | 2.6 MB |
+| average relay queue | 1,564 bundles / 530 KiB |
+| average Bloom layers | 8.6 (~2.2 KB summary) |
+
+Two findings from the first runs:
+
+1. **The per-contact budget dominated, and exposed a starvation bug.** With a
+   naive oldest-first candidate window, delivery was only 34%: once a node held
+   more than 512 bundles, newly generated messages were never in the candidate
+   window. Reserving 25% of each contact budget for the newest bundles raised
+   delivery to 96.4% at the *same* 64-frame cap. `--max-frames 256` also reached
+   96.5%, but at four times the airtime.
+2. **Epidemic replication is expensive.** Every node stores most messages
+   (~1.5k bundles, 530 KiB) because there is no destination-aware forwarding
+   yet. The next router iteration should gate forwarding on "has this peer seen
+   the destination recently", which also keeps the 100 MB cap comfortable.
+
+A 2.2 KB Bloom summary is ~16 BLE frames at a 142-byte payload budget. That is
+workable for a handshake, but a production BLE path should cap the summary at
+~4 layers and accept a few resends, or negotiate an IBLT over Wi-Fi for bulk
+reconciliation.
+
+The simulator uses the real codec, envelope, router and store. Only the radio
+and contact schedule are synthetic.
+
+## What is intentionally not here yet
+
+- BLE dual-role transport (Central + Peripheral), MTU negotiation, fragmentation
+  on the wire.
+- Destination-aware forwarding (the current router is epidemic).
+- `uniffi` bindings and the Android/iOS service shells.
+- MLS groups. MLS assumes a Delivery Service that orders commits; a partitioned
+  mesh has no such thing. Use sender-keys groups first, or add an explicit
+  ordering layer.
+- Wi-Fi Direct / Aware / Multipeer bulk transfer.
+- Media key wrapping.
+
+## Next milestones
+
+- **M1** — prekey bundles in presence beacons; TOFU → QR verification.
+- **M2** — Android dual-role GATT, 185/247/517 MTU matrix.
+- **M3** — 3-phone airplane-mode DTN test with ACKs.
+- **M4** — iOS transport + background restoration; measure the real duty cycle.
+- **M5** — Wi-Fi bulk path.
+- **M6** — groups.

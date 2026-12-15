@@ -1,0 +1,20 @@
+[package]
+name = "mesh-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "onebit_ffi"
+crate-type = ["cdylib", "staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+mesh-protocol = { workspace = true }
+mesh-crypto = { workspace = true }
+mesh-dtn = { workspace = true }
+mesh-store = { workspace = true }
+blake3 = { workspace = true }
+thiserror = { workspace = true }
+rand = { workspace = true }

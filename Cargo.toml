@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/crypto",
+    "crates/store",
+    "crates/dtn",
+    "crates/sim",
+    "crates/ffi",
+]
+default-members = [
+    "crates/protocol",
+    "crates/crypto",
+    "crates/store",
+    "crates/dtn",
+    "crates/sim",
+    "crates/ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.89"
+
+[workspace.dependencies]
+mesh-protocol = { path = "crates/protocol", version = "0.1.0" }
+mesh-crypto = { path = "crates/crypto", version = "0.1.0" }
+mesh-store = { path = "crates/store", version = "0.1.0" }
+mesh-dtn = { path = "crates/dtn", version = "0.1.0" }
+
+blake3 = "1"
+chacha20poly1305 = "0.10"
+crc32fast = "1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+rand_chacha = "0.3"
+rusqlite = { version = "0.43", default-features = false }
+thiserror = "2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }

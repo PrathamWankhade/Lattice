@@ -1,88 +1,24 @@
-# ──────────────────────────────────────────────
-# OneBit — .gitignore
-# ──────────────────────────────────────────────
+# Rust build output
+/target
+/target-sim
 
-# Miscellaneous
-*.class
-*.log
-*.pyc
-*.swp
-.DS_Store
-.atom/
-.build/
-.buildlog/
-.history
-.svn/
-.swiftpm/
-migrate_working_dir/
+# Local databases and WAL files
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite
 
-# IntelliJ / Android Studio
-*.iml
-*.ipr
-*.iws
-.idea/
-
-# VS Code
-.vscode/
-
-# Flutter / Dart / Pub
-**/doc/api/
-**/ios/Flutter/.last_build_id
-.dart_tool/
-.flutter-plugins
-.flutter-plugins-dependencies
-.pub-cache/
-.pub/
-/build/
-/coverage/
-
-# Drift generated files (regenerate with build_runner)
-*.g.dart
-*.drift.dart
-
-# Android heap dumps / profiling
-*.hprof
-
-# Android
+# Android build output and local configuration
 /android/.gradle/
-/android/.kotlin/
+/android/.idea/
 /android/build/
 /android/app/build/
-/android/app/debug/
-/android/app/profile/
-/android/app/release/
 /android/local.properties
-/android/key.properties
-/android/*.jks
-/android/*.keystore
-
-# Symbolication / Obfuscation
-app.*.symbols
-app.*.map.json
-
-# Coverage
-coverage/lcov.info
-
-# Environment
-.env
-.env.local
-
-# Widget Preview
-.widget_preview/
-
-# Build artifacts (do not commit APKs/IPAs to the repo)
+/android/app/src/main/jniLibs/
 *.apk
 *.aab
-*.ipa
-*.app
 
-# Fastlane
-/android/fastlane/report.xml
-/android/fastlane/Preview.html
-/android/fastlane/screenshots
-/android/fastlane/test_output
-
-# Temporary files
-*.tmp
-*.bak
-*.orig
+# IDE / OS noise
+.idea/
+.DS_Store
+Thumbs.db

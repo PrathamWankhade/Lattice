@@ -1,0 +1,12 @@
+[package]
+name = "mesh-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mesh-crypto.workspace = true
+mesh-protocol.workspace = true
+thiserror.workspace = true
+rusqlite = { workspace = true, features = ["bundled"] }

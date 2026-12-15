@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lattice — Three Screen Showcase</title>
+<style>
+@font-face{font-family:'Inter';src:url('InterVariable.ttf');font-weight:100 900;}
+@font-face{font-family:'JetBrains Mono';src:url('JetBrainsMono-Regular.ttf');}
+*{box-sizing:border-box}
+html,body{margin:0;width:1440px;height:760px;background:#000;color:#fff;overflow:hidden}
+body{font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;display:flex;align-items:center;justify-content:center;gap:40px}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+.phone{width:380px;height:700px;border:1px solid #1b1e24;border-radius:24px;background:#050505;position:relative;overflow:hidden}
+.dim{color:#818b99;font-weight:400}
+.green{color:#34d17a}
+
+/* ---------- Screen 1 ---------- */
+.h1{padding:30px 24px 20px;display:flex;justify-content:space-between;align-items:center}
+.brand{font-size:26px;font-weight:750;letter-spacing:-.6px}
+.hicons{display:flex;gap:14px;align-items:center;color:#727c8a}
+.search{margin:0 24px;height:40px;border-radius:12px;background:#0c0f12;border:1px solid rgba(255,255,255,.05);display:flex;align-items:center;padding:0 14px;color:#6c7482;font-size:13px}
+.feed{margin-top:18px}
+.row{padding:19px 24px 20px;border-top:1px solid rgba(255,255,255,.06)}
+.row:first-child{border-top:0}
+.rtitle{font-size:15.5px;font-weight:650;color:#fff;display:flex;align-items:baseline;gap:6px}
+.rtitle .tag{font-size:12.5px;color:#7f8896;font-weight:400}
+.statusline{display:flex;justify-content:space-between;align-items:center}
+.status{display:flex;align-items:center;gap:6px;font-size:12px;color:#34d17a}
+.dot{width:6px;height:6px;border-radius:50%;background:#34d17a;box-shadow:0 0 8px #34d17a}
+.offline{font-size:12px;color:#6f7886}
+.preview{font-size:13.5px;color:#aeb5c1;line-height:1.4;margin-top:8px;max-width:310px}
+.track{height:3px;background:#1e2229;border-radius:2px;margin-top:13px;overflow:hidden}
+.fill{height:100%;width:78%;background:#00e5ff;border-radius:2px;box-shadow:0 0 9px rgba(0,229,255,.8)}
+.sync{font-family:'JetBrains Mono',monospace;font-size:10px;color:#7d8593;margin-top:6px}
+.hw{font-family:'JetBrains Mono',monospace;font-size:10px;color:#737c8a;margin-top:9px;letter-spacing:.1px}
+.amberline{font-family:'JetBrains Mono',monospace;font-size:10px;color:#ffb300;margin-top:9px}
+.fab{position:absolute;right:24px;bottom:24px;width:64px;height:64px;border-radius:50%;background:#00e5ff;display:flex;align-items:center;justify-content:center;box-shadow:0 0 22px rgba(0,229,255,.55),0 0 60px rgba(0,229,255,.22)}
+
+/* ---------- Screen 2 ---------- */
+.h2{height:92px;border-bottom:1px solid rgba(255,255,255,.06);display:flex;align-items:center;justify-content:center;position:relative}
+.back{position:absolute;left:22px;top:34px;color:#aeb5c1}
+.h2title{text-align:center}
+.h2title .name{font-size:16px;font-weight:650}
+.h2title .sub{font-size:11px;color:#7d8593;margin-top:3px}
+.chat{padding:20px 20px 20px;display:flex;flex-direction:column;gap:18px}
+.bubble{max-width:265px;padding:10px 14px;border-radius:14px;font-size:13.5px;line-height:1.35;color:#eef1f5}
+.bubble.recv{background:#171a20;align-self:flex-start}
+.bubble.sent{background:#1f232a;align-self:flex-end}
+.meta{display:flex;justify-content:flex-end;align-items:center;gap:5px;font-family:'JetBrains Mono',monospace;font-size:9px;color:#6f7886;margin-top:5px}
+.packet{margin:2px 0 2px 0;border:1px solid #ffb300;border-radius:12px;background:#12100a;padding:14px 14px 12px;position:relative}
+.packet .line{font-family:'JetBrains Mono',monospace;font-size:10.5px;color:#8e8e93;line-height:1.85;white-space:nowrap}
+.packet .line.id{color:#f2f5f8}
+.ring{position:absolute;right:12px;bottom:10px;width:15px;height:15px;border-radius:50%;background:conic-gradient(#ffb300 0 78%,rgba(255,179,0,.18) 78% 100%);mask:radial-gradient(circle,transparent 52%,#000 54%)}
+
+/* ---------- Screen 3 ---------- */
+.radar{position:absolute;inset:0}
+.rlabel{font-size:11.5px;fill:#e9edf2;font-weight:500}
+</style>
+</head>
+<body>
+
+<!-- SCREEN ONE -->
+<div class="phone">
+  <div class="h1">
+    <div class="brand">LATTICE</div>
+    <div class="hicons">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.2"/><path d="M12 1.5v4M12 18.5v4M1.5 12h4M18.5 12h4"/></svg>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1-2.1 2.1-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21h-3v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1-2.1-2.1.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3v-3h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1 2.1-2.1.1.1a1.6 1.6 0 0 0 1.8.3 1.6 1.6 0 0 0 1-1.5V3h3v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1 2.1 2.1-.1.1a1.6 1.6 0 0 0-.3 1.8 1.6 1.6 0 0 0 1.5 1H21v3h-.1a1.6 1.6 0 0 0-1.5 1Z"/></svg>
+    </div>
+  </div>
+  <div class="search">Search nodes, networks, or packets...</div>
+  <div class="feed">
+    <div class="row">
+      <div class="rtitle">Operation Alpha <span class="tag">[Mesh Group]</span></div>
+      <div class="preview">Sarah: Transmitting field topography coordinates...</div>
+      <div class="track"><div class="fill"></div></div>
+      <div class="sync">78% Syncing via 3 Hops</div>
+    </div>
+    <div class="row">
+      <div class="statusline">
+        <div class="rtitle">Node_Echo_Alpha <span class="tag">[Direct Relay]</span></div>
+        <div class="status"><span class="dot"></span>Active</div>
+      </div>
+      <div class="preview">You: Acknowledged command. Moving to secondary waypoint.</div>
+      <div class="hw">RSSI: -64 dBm&nbsp; | &nbsp;MTU: 512B&nbsp; | &nbsp;Verified ✓</div>
+    </div>
+    <div class="row">
+      <div class="statusline">
+        <div class="rtitle">Dave <span class="tag">[DTN Router]</span></div>
+        <div class="offline">Offline</div>
+      </div>
+      <div class="preview">Packet securely cached in local storage database</div>
+      <div class="amberline">⏳ TTL: 23h 54m 11s remaining before packet drop</div>
+    </div>
+  </div>
+  <div class="fab">
+    <svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="#05252b" stroke-width="1.8" stroke-linecap="round">
+      <path d="M8 8 16 16 24 8M16 16 8 24M16 16 24 24"/>
+      <circle cx="8" cy="8" r="3.4" fill="#05252b" stroke="none"/><circle cx="24" cy="8" r="3.4" fill="#05252b" stroke="none"/>
+      <circle cx="8" cy="24" r="3.4" fill="#05252b" stroke="none"/><circle cx="24" cy="24" r="3.4" fill="#05252b" stroke="none"/>
+      <circle cx="16" cy="16" r="3.8" fill="#05252b" stroke="none"/>
+    </svg>
+  </div>
+</div>
+
+<!-- SCREEN TWO -->
+<div class="phone">
+  <div class="h2">
+    <div class="back">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m15 5-7 7 7 7"/></svg>
+    </div>
+    <div class="h2title"><div class="name">Node_Echo_Alpha</div><div class="sub">Direct Link • Peer Connected</div></div>
+  </div>
+  <div class="chat">
+    <div class="bubble recv">Transmit command received.</div>
+    <div class="bubble sent">
+      Acknowledged command.<br>Moving to secondary waypoint.
+      <div class="meta">14:32 <svg width="13" height="9" viewBox="0 0 13 9" fill="none" stroke="#8d97a5" stroke-width="1.3"><path d="m1 4.5 2.7 2.7L9 1.8"/><path d="m5.3 6.4 1.3 1.3L12 2.3"/></svg></div>
+    </div>
+    <div class="packet">
+      <div class="line id">[PACKET MANIFEST ID: #C1-8842]</div>
+      <div class="line">TYPE: &nbsp;Store-and-Forward Data Payload</div>
+      <div class="line">CRYPTO: &nbsp;Ed25519 Signed</div>
+      <div class="line">STATUS: Awaiting Next Contact Encounter</div>
+      <div class="ring"></div>
+    </div>
+    <div class="bubble sent">
+      I will confirm once we reach<br>the secondary location.
+      <div class="meta">14:35 <svg width="13" height="9" viewBox="0 0 13 9" fill="none" stroke="#8d97a5" stroke-width="1.3"><path d="m1 4.5 2.7 2.7L9 1.8"/><path d="m5.3 6.4 1.3 1.3L12 2.3"/></svg></div>
+    </div>
+  </div>
+</div>
+
+<!-- SCREEN THREE -->
+<div class="phone">
+  <svg class="radar" viewBox="0 0 380 700" preserveAspectRatio="none">
+    <defs>
+      <filter id="glow" x="-100%" y="-100%" width="300%" height="300%"><feGaussianBlur stdDeviation="7" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+      <filter id="soft" x="-100%" y="-100%" width="300%" height="300%"><feGaussianBlur stdDeviation="14"/></filter>
+    </defs>
+    <g fill="none" stroke="rgba(255,255,255,.075)" stroke-width="1">
+      <circle cx="190" cy="350" r="88"/><circle cx="190" cy="350" r="160"/><circle cx="190" cy="350" r="235"/><circle cx="190" cy="350" r="312"/>
+    </g>
+    <g stroke="rgba(0,229,255,.32)" stroke-width="1" fill="none">
+      <path d="M200 140 190 350 125 490 95 248 200 140 295 230 305 510 190 350"/>
+      <path d="M95 248 190 350 305 510"/>
+    </g>
+    <g fill="#00e5ff" opacity=".9">
+      <circle r="2.2"><animateMotion dur="3.4s" repeatCount="indefinite" path="M200 140 L190 350"/></circle>
+      <circle r="2.2"><animateMotion dur="4.2s" repeatCount="indefinite" path="M190 350 L125 490"/></circle>
+      <circle r="2.2"><animateMotion dur="3.1s" repeatCount="indefinite" path="M200 140 L295 230"/></circle>
+      <circle r="2.2"><animateMotion dur="4.8s" repeatCount="indefinite" path="M95 248 L190 350 L305 510"/></circle>
+      <circle r="2"><animateMotion dur="3.6s" repeatCount="indefinite" path="M295 230 L190 350 L125 490"/></circle>
+      <circle r="1.8"><animateMotion dur="5.2s" repeatCount="indefinite" path="M305 510 L190 350 L95 248"/></circle>
+    </g>
+    <g>
+      <circle cx="190" cy="350" r="26" fill="#00e5ff" opacity=".16" filter="url(#soft)"/>
+      <circle cx="190" cy="350" r="11" fill="#00e5ff" filter="url(#glow)"/>
+      <circle cx="190" cy="350" r="21" fill="none" stroke="rgba(0,229,255,.35)" stroke-width="1"/>
+    </g>
+    <g>
+      <circle cx="200" cy="140" r="34" fill="#00e5ff" opacity=".13" filter="url(#soft)"/>
+      <circle cx="200" cy="140" r="13" fill="#00e5ff" filter="url(#glow)"/>
+      <circle cx="200" cy="140" r="24" fill="none" stroke="rgba(0,229,255,.3)" stroke-width="1"/>
+      <text x="222" y="145" class="rlabel">Node_Echo_Alpha</text>
+    </g>
+    <g>
+      <circle cx="95" cy="248" r="25" fill="#00e5ff" opacity=".1" filter="url(#soft)"/>
+      <circle cx="95" cy="248" r="10" fill="#00e5ff" filter="url(#glow)"/>
+    </g>
+    <g>
+      <circle cx="295" cy="230" r="9" fill="#00e5ff" filter="url(#glow)"/>
+      <text x="312" y="234" class="rlabel">Dave</text>
+    </g>
+    <g>
+      <circle cx="125" cy="490" r="31" fill="#00e5ff" opacity=".12" filter="url(#soft)"/>
+      <circle cx="125" cy="490" r="12" fill="#00e5ff" filter="url(#glow)"/>
+      <circle cx="125" cy="490" r="22" fill="none" stroke="rgba(0,229,255,.3)" stroke-width="1"/>
+      <text x="148" y="495" class="rlabel">Operation Alpha</text>
+    </g>
+    <g>
+      <circle cx="305" cy="510" r="21" fill="#00e5ff" opacity=".09" filter="url(#soft)"/>
+      <circle cx="305" cy="510" r="10" fill="#00e5ff" filter="url(#glow)"/>
+    </g>
+    <path d="M339 636 l6 14 14 6 -14 6 -6 14 -6 -14 -14 -6 14 -6z" fill="rgba(142,142,147,.7)"/>
+  </svg>
+</div>
+
+</body>
+</html>
