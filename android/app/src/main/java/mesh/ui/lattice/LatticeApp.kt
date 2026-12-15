@@ -10,6 +10,8 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -68,6 +70,7 @@ import mesh.ui.bytesToHex
  * Messaging stays separate from People, Groups and the Network explorer, while
  * administrative controls remain in the Settings drawer.
  */
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun LatticeApp(
     bound: Boolean,
@@ -560,6 +563,36 @@ fun LatticeApp(
     }
     val animationsEnabled = rememberLatticeAnimationsEnabled()
     val showsPrimaryNavigation = screenKey in setOf("inbox", "people", "network", "groups")
+    val contentKey = if (showsPrimaryNavigation) "primary" else screenKey
+    val primaryTabs = remember {
+        listOf(LatticeTab.CHATS, LatticeTab.PEOPLE, LatticeTab.NETWORK, LatticeTab.GROUPS)
+    }
+    val pagerState = rememberPagerState(
+        initialPage = primaryTabs.indexOf(tab).coerceAtLeast(0),
+        pageCount = { primaryTabs.size }
+    )
+
+    // Bottom-bar taps and direct destination changes animate the same physical
+    // page that a horizontal swipe moves. Reduced-motion jumps preserve access
+    // without an animated transition.
+    LaunchedEffect(tab, showsPrimaryNavigation) {
+        if (showsPrimaryNavigation) {
+            val page = primaryTabs.indexOf(tab).coerceAtLeast(0)
+            if (pagerState.currentPage != page) {
+                if (animationsEnabled) {
+                    pagerState.animateScrollToPage(page)
+                } else {
+                    pagerState.scrollToPage(page)
+                }
+            }
+        }
+    }
+    LaunchedEffect(pagerState.currentPage, settingsOpen) {
+        if (!settingsOpen) {
+            val destination = primaryTabs[pagerState.currentPage]
+            if (tab != destination) tab = destination
+        }
+    }
 
     Box(
         modifier = Modifier
@@ -569,7 +602,7 @@ fun LatticeApp(
             .navigationBarsPadding()
     ) {
         AnimatedContent(
-            targetState = screenKey,
+            targetState = contentKey,
             transitionSpec = {
                 if (animationsEnabled) {
                     (
@@ -588,48 +621,88 @@ fun LatticeApp(
             label = "screen"
         ) { key ->
             when (key) {
-                "inbox" -> Column(modifier = Modifier.fillMaxSize()) {
-                    if (!bound && !demo) {
-                        ServiceBanner(status = status)
+                "primary" -> HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.fillMaxSize(),
+                    userScrollEnabled = !settingsOpen
+                ) { page ->
+                    when (page) {
+                        0 -> Column(modifier = Modifier.fillMaxSize()) {
+                            if (!bound && !demo) {
+                                ServiceBanner(status = status)
+                            }
+                            InboxScreen(
+                                nodes = nodes,
+                                messages = messages,
+                                search = search,
+                                onSearchChange = { search = it },
+                                onOpenGroup = { groupOpen = true; selectedNode = null },
+                                onOpenNode = { openNode(it) },
+                                onPing = { node ->
+                                    val ok = if (demo) {
+                                        node.connected
+                                    } else {
+                                        service?.pingNode(node) ?: false
+                                    }
+                                    notice = if (ok) {
+                                        "PING SENT • ${node.nickname}"
+                                    } else {
+                                        "NO LIVE LINK • ${node.nickname} is DTN-cached"
+                                    }
+                                },
+                                onRouteCheck = { node ->
+                                    notice = if (node.connected) {
+                                        "ROUTE • Self → ${node.nickname} • 1 hop (direct)"
+                                    } else {
+                                        "ROUTE • Self → ${node.nickname} • store-and-forward"
+                                    }
+                                },
+                                onIsolate = { node ->
+                                    if (!demo) service?.isolateNode(node)
+                                    notice = "NODE ISOLATED • ${node.nickname}"
+                                },
+                                onOpenRadar = {
+                                    haptics.softTap()
+                                    tab = LatticeTab.NETWORK
+                                    service?.refreshNodes()
+                                },
+                                groupMembers = groupMembers,
+                                groupCarriers = groupCarriers
+                            )
+                        }
+
+                        1 -> PeopleScreen(
+                            nodes = nodes,
+                            messages = messages,
+                            onOpenNode = { openNode(it) },
+                            onScanQr = onScanQr
+                        )
+
+                        2 -> RadarScreen(
+                            nodes = nodes,
+                            onOpenNode = { node ->
+                                tab = LatticeTab.CHATS
+                                openNode(node)
+                            },
+                            onClose = { tab = LatticeTab.CHATS },
+                            onRefresh = {
+                                service?.refreshNodes()
+                                onRefreshRequest()
+                                notice = "SCAN • checking for nearby devices"
+                            },
+                            health = health,
+                            duty = duty,
+                            convergence = convergence,
+                            fragments = fragments
+                        )
+
+                        3 -> GroupsScreen(
+                            messages = messages,
+                            memberCount = groupMembers,
+                            carriers = groupCarriers,
+                            onOpenGroup = { groupOpen = true }
+                        )
                     }
-                    InboxScreen(
-                        nodes = nodes,
-                        messages = messages,
-                        search = search,
-                        onSearchChange = { search = it },
-                        onOpenGroup = { groupOpen = true; selectedNode = null },
-                        onOpenNode = { openNode(it) },
-                        onPing = { node ->
-                            val ok = if (demo) {
-                                node.connected
-                            } else {
-                                service?.pingNode(node) ?: false
-                            }
-                            notice = if (ok) {
-                                "PING SENT • ${node.nickname}"
-                            } else {
-                                "NO LIVE LINK • ${node.nickname} is DTN-cached"
-                            }
-                        },
-                        onRouteCheck = { node ->
-                            notice = if (node.connected) {
-                                "ROUTE • Self → ${node.nickname} • 1 hop (direct)"
-                            } else {
-                                "ROUTE • Self → ${node.nickname} • store-and-forward"
-                            }
-                        },
-                        onIsolate = { node ->
-                            if (!demo) service?.isolateNode(node)
-                            notice = "NODE ISOLATED • ${node.nickname}"
-                        },
-                        onOpenRadar = {
-                            haptics.softTap()
-                            tab = LatticeTab.NETWORK
-                            service?.refreshNodes()
-                        },
-                        groupMembers = groupMembers,
-                        groupCarriers = groupCarriers
-                    )
                 }
 
                 "logs" -> TransmissionLogScreen(
@@ -747,38 +820,6 @@ fun LatticeApp(
                         }
                     },
                     onNotice = { notice = it }
-                )
-
-                "people" -> PeopleScreen(
-                    nodes = nodes,
-                    messages = messages,
-                    onOpenNode = { openNode(it) },
-                    onScanQr = onScanQr
-                )
-
-                "network" -> RadarScreen(
-                    nodes = nodes,
-                    onOpenNode = { node ->
-                        tab = LatticeTab.CHATS
-                        openNode(node)
-                    },
-                    onClose = { tab = LatticeTab.CHATS },
-                    onRefresh = {
-                        service?.refreshNodes()
-                        onRefreshRequest()
-                        notice = "SCAN • checking for nearby devices"
-                    },
-                    health = health,
-                    duty = duty,
-                    convergence = convergence,
-                    fragments = fragments
-                )
-
-                "groups" -> GroupsScreen(
-                    messages = messages,
-                    memberCount = groupMembers,
-                    carriers = groupCarriers,
-                    onOpenGroup = { groupOpen = true }
                 )
 
                 else -> ThreadScreen(
