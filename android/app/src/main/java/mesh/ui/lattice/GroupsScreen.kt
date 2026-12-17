@@ -9,6 +9,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,14 +60,32 @@ import kotlin.math.roundToInt
  * mesh-wide broadcast group plus locally created groups) and opens each
  * group's own conversation.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun GroupsScreen(
     groups: List<GroupChatSummary>,
     nodes: List<LiveNode>,
     onOpenGroup: (String) -> Unit,
     onNewGroup: () -> Unit,
+    threadMeta: Map<String, LatticeThreadMeta> = emptyMap(),
+    onOpenGroupInfo: (String) -> Unit = {},
+    onToggleGroupPin: (String) -> Unit = {},
+    onClearGroup: (String) -> Unit = {},
+    onDeleteGroup: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    var actionsGroup by remember { mutableStateOf<GroupChatSummary?>(null) }
+    val visibleGroups = groups.filter { group ->
+        val meta = threadMeta[LatticeChatMetaStore.groupKey(group.id)] ?: LatticeThreadMeta()
+        meta.deletedAtMs == 0L ||
+            (group.latestActivity?.timestampMs ?: 0L) > meta.deletedAtMs
+    }.sortedWith(
+        compareByDescending<GroupChatSummary> {
+            threadMeta[LatticeChatMetaStore.groupKey(it.id)]?.pinned == true
+        }.thenByDescending {
+            it.latestActivity?.timestampMs ?: it.latest?.timestampMs ?: 0L
+        }
+    )
     Column(modifier = modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
@@ -107,7 +127,7 @@ fun GroupsScreen(
                 NewGroupCard(onClick = onNewGroup)
             }
 
-            if (groups.isEmpty()) {
+            if (visibleGroups.isEmpty()) {
                 item(key = "empty-groups") {
                     Column(
                         modifier = Modifier
@@ -131,8 +151,13 @@ fun GroupsScreen(
                     }
                 }
             } else {
-                items(items = groups, key = { it.id }) { group ->
-                    GroupCard(group = group, onOpen = { onOpenGroup(group.id) })
+                items(items = visibleGroups, key = { it.id }) { group ->
+                    GroupCard(
+                        group = group,
+                        pinned = threadMeta[LatticeChatMetaStore.groupKey(group.id)]?.pinned == true,
+                        onOpen = { onOpenGroup(group.id) },
+                        onLongPress = { actionsGroup = group }
+                    )
                 }
             }
 
@@ -166,6 +191,19 @@ fun GroupsScreen(
                 }
             }
         }
+    }
+
+    actionsGroup?.let { group ->
+        ChatActionsDialog(
+            title = group.name,
+            infoLabel = "Group info",
+            pinned = threadMeta[LatticeChatMetaStore.groupKey(group.id)]?.pinned == true,
+            onDismiss = { actionsGroup = null },
+            onInfo = { onOpenGroupInfo(group.id) },
+            onTogglePin = { onToggleGroupPin(group.id) },
+            onClear = { onClearGroup(group.id) },
+            onDelete = { onDeleteGroup(group.id) }
+        )
     }
 }
 
@@ -221,8 +259,14 @@ private fun NewGroupCard(onClick: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun GroupCard(group: GroupChatSummary, onOpen: () -> Unit) {
+private fun GroupCard(
+    group: GroupChatSummary,
+    pinned: Boolean,
+    onOpen: () -> Unit,
+    onLongPress: () -> Unit
+) {
     val latest = group.latest
     val expected = group.memberCount.coerceAtLeast(1)
     val held = group.carriers.coerceIn(0, expected)
@@ -247,7 +291,7 @@ private fun GroupCard(group: GroupChatSummary, onOpen: () -> Unit) {
                 color = LatticeColors.SurfaceLow,
                 borderColor = LatticeColors.Purple.copy(alpha = 0.22f)
             )
-            .clickable { onOpen() }
+            .combinedClickable(onClick = onOpen, onLongClick = onLongPress)
             .padding(16.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -277,6 +321,16 @@ private fun GroupCard(group: GroupChatSummary, onOpen: () -> Unit) {
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (pinned) {
+                        Spacer(modifier = Modifier.width(5.dp))
+                        LatticeIcon(
+                            glyph = LatticeGlyph.PIN,
+                            contentDescription = "Pinned group",
+                            tint = LatticeColors.Accent,
+                            gradient = false,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
                     Spacer(modifier = Modifier.width(7.dp))
                     StatusPill(
                         text = if (group.id == LatticeGroupStore.DEFAULT_GROUP_ID) "Mesh group" else "Group",
@@ -298,7 +352,7 @@ private fun GroupCard(group: GroupChatSummary, onOpen: () -> Unit) {
         Text(
             text = latest?.let {
                 (if (it.isOutgoing) "You: " else "") +
-                    (LatticePayload.preview(it.body) ?: "Updated live location")
+                    (LatticePayload.activityPreview(it.body) ?: "Updated live location")
             } ?: "No messages yet. Tap to start this group's conversation.",
             style = LatticeType.BodySecondary,
             color = if (latest != null) LatticeColors.TextSecondary else LatticeColors.TextTertiary,

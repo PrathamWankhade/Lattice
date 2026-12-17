@@ -60,6 +60,12 @@ object LatticePayload {
             val emoji: String,
             val removed: Boolean = false
         ) : Content
+        /** Replace the text of an earlier message on both devices. */
+        data class Edit(val targetId: String, val text: String) : Content
+        /** Tombstone an earlier message on both devices. */
+        data class Delete(val targetId: String) : Content
+        /** Signed profile update carried inside the normal sealed channel. */
+        data class Profile(val displayName: String, val about: String) : Content
     }
 
     fun encodeText(text: String): String =
@@ -106,6 +112,20 @@ object LatticePayload {
                 obj.put("e", content.emoji)
                 if (content.removed) obj.put("off", true)
             }
+            is Content.Edit -> {
+                obj.put("t", "edit")
+                obj.put("to", content.targetId)
+                obj.put("x", content.text)
+            }
+            is Content.Delete -> {
+                obj.put("t", "delete")
+                obj.put("to", content.targetId)
+            }
+            is Content.Profile -> {
+                obj.put("t", "profile")
+                obj.put("name", content.displayName)
+                obj.put("about", content.about)
+            }
         }
         return PREFIX + obj.toString()
     }
@@ -143,6 +163,15 @@ object LatticePayload {
                     emoji = json.optString("e"),
                     removed = json.optBoolean("off", false)
                 )
+                "edit" -> Content.Edit(
+                    targetId = json.optString("to"),
+                    text = json.optString("x")
+                )
+                "delete" -> Content.Delete(json.optString("to"))
+                "profile" -> Content.Profile(
+                    displayName = json.optString("name"),
+                    about = json.optString("about")
+                )
                 else -> Content.Text(body)
             }
         }.getOrDefault(Content.Text(body))
@@ -157,8 +186,24 @@ object LatticePayload {
         }
         is Content.Gif -> "GIF"
         is Content.Location -> if (content.live) "📍 Live location" else "📍 Location"
+        is Content.LiveUpdate,
+        is Content.Reaction,
+        is Content.Edit,
+        is Content.Delete,
+        is Content.Profile -> null
+    }
+
+    /**
+     * Latest-activity label for the inbox. Unlike [preview], reactions and
+     * edits count as activity and therefore move their conversation to the top.
+     */
+    fun activityPreview(body: String): String? = when (val content = decode(body)) {
+        is Content.Reaction -> "Reacted ${content.emoji} to a message"
+        is Content.Edit -> "Edited a message"
+        is Content.Delete -> "Deleted a message"
+        is Content.Profile,
         is Content.LiveUpdate -> null
-        is Content.Reaction -> null
+        else -> preview(body)
     }
 
     fun isRenderable(body: String): Boolean = preview(body) != null
@@ -344,6 +389,8 @@ class LatticeReactionStore(context: Context) {
         save(current)
         return current
     }
+
+    fun restore(map: Map<String, List<String>>) = save(map)
 
     private fun save(map: Map<String, List<String>>) {
         val root = JSONObject()

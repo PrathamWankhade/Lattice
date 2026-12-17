@@ -46,6 +46,7 @@ import androidx.compose.material.icons.outlined.People
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.QrCodeScanner
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.RocketLaunch
@@ -124,7 +125,8 @@ enum class LatticeGlyph {
     LOCATION,
     LIVE_LOCATION,
     PERSON,
-    COPY;
+    COPY,
+    PIN;
 
     val vector: ImageVector
         get() = when (this) {
@@ -175,6 +177,7 @@ enum class LatticeGlyph {
             LIVE_LOCATION -> Icons.Outlined.MyLocation
             PERSON -> Icons.Outlined.Person
             COPY -> Icons.Outlined.ContentCopy
+            PIN -> Icons.Outlined.PushPin
         }
 }
 

@@ -156,9 +156,13 @@ solution.
 ### Local profile, media, and location
 
 The name, about line, and avatar entered during onboarding are local data stored
-in app-private SharedPreferences and files; they are not broadcast to peers.
-Contact info derives a peer's Lattice ID from its Ed25519 key and shows a local
-default about line until profiles are exchanged over the protocol.
+in app-private SharedPreferences and files. The avatar file never leaves the
+device. When the profile is saved, the display name is included in signed
+link-local presence beacons and the name/about pair is sent once as a sealed
+profile envelope to known peers, so their contact sheet can show the update.
+Relays still see only outer routing metadata; peers attribute the update to the
+sealed sender's Ed25519 identity. Contact info derives a peer's Lattice ID from
+that key and shows a local default about line until a profile arrives.
 
 Chat photos chosen from the camera or gallery are decoded to a bitmap, resized to
 at most 1280 px, and re-encoded as JPEG, which discards EXIF metadata including
@@ -180,10 +184,23 @@ counts and timing remain visible to observers at the link layer, even though the
 contents are encrypted. Device backups, screenshots, and shared storage of
 exported files remain governed by the operating system and the user's choices.
 
+### User-selected backup and uninstall
+
+v2.1.0 disables Android auto-backup (`allowBackup=false`) and excludes app data
+from cloud backup and device-to-device transfer. The only export path is an
+explicit Settings action that writes a user-chosen JSON file through the system
+document picker. That file can contain the profile, avatar, chat photos, groups,
+reactions, pin/delete metadata and message history, so users should treat it as
+sensitive and store it where the platform protects it. Identity private keys are
+not included. Uninstalling Lattice removes its app-private database, preferences
+and media; a backup must be restored manually after reinstall.
+
 ## Delivery and acknowledgement semantics
 
 A **Delivered** state means that the originating node processed a delivery
-acknowledgement for the packet. It does not establish that:
+acknowledgement for the packet. Since v2.1.0 the recipient can return that
+acknowledgement on the same link that delivered the message; this reduces UI
+latency but does not change what the acknowledgement proves. It does not establish that:
 
 - a person opened the conversation;
 - a person read or understood the message;

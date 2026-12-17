@@ -124,7 +124,11 @@ action is a standard gear that opens Settings; the mesh network card opens the
 Network destination. Search and mesh status use one recessed panel each.
 Conversation rows use the contact's chosen profile photo when known, otherwise a
 circular initials avatar, with name, preview, delivery, and time; telemetry
-remains one level deeper.
+remains one level deeper. Rows are ordered by the newest renderable or control
+activity, so a message, reaction, edit or delete moves that conversation upward.
+Pinned chats and groups keep a small pin mark and sort above unpinned rows.
+Long-press opens the WhatsApp-style management sheet: contact/group info,
+pin/unpin, clear chat history, or delete chat.
 
 The bottom bar carries four primary destinations only: Chats, People, Network,
 Groups. Settings is a system surface reached from the Chats gear, never a tab.
@@ -188,10 +192,15 @@ and radius language rather than modal dialogs.
 - **Location bubbles** show coordinates or a label with an Open in Maps action;
   live locations show a countdown and update in place as new position envelopes
   arrive, ending after 15 minutes.
-- **Reactions** open from a long-press picker with the eight standard emoji.
-  Existing reactions appear as small pill chips under the bubble; tapping the
-  same emoji again removes it. Control envelopes (reaction changes and live
-  position updates) never create bubbles or change the chat-list preview.
+- **Reactions** open from a long-press action sheet with the eight standard
+  emoji, Copy, Edit (own text messages) and Delete. Existing reactions appear as
+  small pill chips under the bubble; tapping the same emoji again removes it.
+  Edits and deletes are sealed control envelopes and are folded back into the
+  original bubble on every device. Control envelopes never create bubbles; the
+  chat-list preview still shows quiet activity such as “Reacted ❤️ …”.
+- **Photos** open a full-screen viewer on tap. The viewer is immersive black,
+  supports pinch zoom, one-finger pan and double-tap 1x/2.5x zoom, and closes on
+  a tap outside the zoomed content.
 
 ### QR scanner
 
@@ -203,7 +212,11 @@ aperture (respecting Remove animations), and a detection turns brackets and the
 center pulse green. Top chrome holds the back circle, `IN-PERSON VERIFICATION`
 eyebrow / `Scan QR` title, and flashlight toggle; a bottom instruction card
 states the privacy contract. CameraX + ML Kit handling, permission request, and
-the `EXTRA_SCAN_RESULT` contract are unchanged.
+the `EXTRA_SCAN_RESULT` contract are unchanged. A successful scan now keeps the
+verification dialog but adds **Open chat**: when the peer's signed beacon has
+already supplied its X25519 key, the direct thread opens immediately; otherwise
+Lattice remembers the scanned key and opens the thread as soon as the peer is
+discovered.
 
 ### Network
 
@@ -225,14 +238,20 @@ Android's Remove animations setting.
 Settings is a full-screen system surface reached from the Chats gear, never a
 tab. Its header contains only the back action and title (no brand mark), and
 sections use plain labels with hairlines rather than numbered prefixes:
-Appearance, Security, Routing & Power, optional Convergence Layers,
-Maintenance, and an About row. Rows use standard outlined icons and
+Profile, Backup, Appearance, Security, Routing & Power, optional Convergence
+Layers, Maintenance, and an About row. Rows use standard outlined icons and
 separators rather than individual cards. Gradients mark QR verification,
-active emergency mode, and enabled convergence layers.
+active emergency mode, and enabled convergence layers. Backup exposes explicit
+**Back up data** and **Restore backup** document-picker actions; identity keys
+are never included.
 
 **Appearance** offers System / Light / Dark as a segmented selector; every token
 cross-fades between the Obsidian and Daybreak palettes, and the launcher icon
-background is switched to match the resolved appearance.
+background is switched to match the resolved appearance. Incoming messages use a
+separate high-priority notification channel with a theme-matched dark/light
+mark, the sender as title, the message preview as body, and a deep link into
+that conversation. Reactions, edits, deletes, profile updates and live-location
+pings are control envelopes and do not alert.
 
 **About Lattice** is a separate page pushed from the Settings row. It shows a
 hero app-icon tile (transparent mark on `Canvas` — true black in Obsidian,

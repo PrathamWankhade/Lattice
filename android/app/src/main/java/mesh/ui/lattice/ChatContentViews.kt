@@ -9,6 +9,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -137,7 +138,8 @@ fun AnimatedGifSticker(
 fun ChatPhotoContent(
     mediaStore: LatticeMediaStore,
     content: LatticePayload.Content.Photo,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null
 ) {
     val image by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
         initialValue = null,
@@ -164,6 +166,7 @@ fun ChatPhotoContent(
                 .fillMaxWidth()
                 .aspectRatio(ratio)
                 .clip(RoundedCornerShape(10.dp))
+                .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
                 .background(LatticeColors.SurfaceHigh),
             contentAlignment = Alignment.Center
         ) {

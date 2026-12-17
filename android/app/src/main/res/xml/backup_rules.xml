@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lattice uses an explicit user-selected backup only. Android auto backup is
+     disabled in the manifest, and this rule also excludes app data from ADB
+     backup transfers on older releases. -->
+<full-backup-content>
+    <exclude domain="root" path="." />
+</full-backup-content>

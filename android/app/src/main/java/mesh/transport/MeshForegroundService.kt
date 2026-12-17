@@ -1,5 +1,6 @@
 package mesh.transport
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -152,6 +153,9 @@ class MeshForegroundService : Service() {
         private const val TAG = "OneBitMeshBLE"
         private const val CHANNEL_ID = "onebit_mesh_channel"
         private const val NOTIF_ID = 1001
+        private const val MESSAGE_CHANNEL_ID = "lattice_messages_v1"
+        const val EXTRA_OPEN_PEER_HEX = "lattice_open_peer_hex"
+        const val EXTRA_OPEN_MESSAGE_ID = "lattice_open_message_id"
 
         // Custom 128-bit GATT Service & Characteristics
         val SERVICE_UUID: UUID = UUID.fromString("0000b701-0000-1000-8000-00805f9b34fb")
@@ -199,6 +203,16 @@ class MeshForegroundService : Service() {
     var meshNode: MeshNodeWrapper? = null
 
     private var listener: MeshNodeWrapper.Listener? = null
+
+    /**
+     * Incoming-message callback for the UI. The service posts the system
+     * notification; the app uses the same hook to suppress it when its thread
+     * is already open on the sender.
+     */
+    var incomingMessageListener: ((UiMessage) -> Unit)? = null
+
+    /** UI policy hook: true suppresses the system notification for a message. */
+    var incomingNotificationFilter: ((UiMessage) -> Boolean)? = null
 
     /** Messages observed by the diagnostic UI. */
     val messagesState = mutableStateOf<List<UiMessage>>(emptyList())
@@ -1031,6 +1045,55 @@ class MeshForegroundService : Service() {
         activePeers[peerAddr]?.outboundQueue?.trySend(data)
     }
 
+    /**
+     * Apply a profile edit immediately: future signed beacons carry the new
+     * display name, and every active link hears it before the UI pops back.
+     */
+    fun updateLocalProfile(displayName: String, about: String) {
+        val clean = displayName.trim()
+        if (clean.isNotEmpty()) {
+            localNickname = clean.replace(Regex("\\s+"), "-").take(32)
+        }
+        Log.d(TAG, "Local profile updated: name=$localNickname aboutChars=${about.length}")
+        val nowMs = System.currentTimeMillis()
+        val beaconFrames = meshNode?.composePresenceBeacon(localNickname, nowMs).orEmpty()
+        if (beaconFrames.isNotEmpty()) {
+            for (session in activePeers.values) {
+                beaconFrames.forEach { frags ->
+                    frags.forEach { session.outboundQueue.trySend(it) }
+                }
+            }
+        }
+        refreshNodes()
+    }
+
+    /**
+     * Send a profile control envelope to every known peer with a usable
+     * X25519 key. Peers use the signed sender identity for attribution, so a
+     * name change becomes visible in their contact sheet without a new QR.
+     */
+    fun broadcastProfile(displayName: String, about: String) {
+        updateLocalProfile(displayName, about)
+        val body = mesh.ui.lattice.LatticePayload.encode(
+            mesh.ui.lattice.LatticePayload.Content.Profile(
+                displayName = displayName.trim(),
+                about = about.trim()
+            )
+        ).toByteArray(Charsets.UTF_8)
+        val ourEd = meshNode?.ourPublicKey() ?: return
+        val peers = meshNode?.getAllPeers().orEmpty()
+        Log.i(TAG, "Broadcasting profile to ${peers.size} stored peers (node=${meshNode != null})")
+        for (peer in peers) {
+            if (peer.peerEd.size != 32 || peer.peerEd.contentEquals(ourEd)) continue
+            if (peer.peerX.size != 32 || peer.peerX.all { it == 0.toByte() }) {
+                Log.w(TAG, "Skipping profile for ${peer.nickname}: no X25519 key")
+                continue
+            }
+            val ok = sendDirectMessage(peer.peerEd, peer.peerX, body)
+            Log.i(TAG, "Profile envelope to ${peer.nickname}: ok=$ok")
+        }
+    }
+
     // ── Public test API ──
 
     fun sendDirectMessage(recipientEd: ByteArray, recipientX: ByteArray, body: ByteArray): Boolean {
@@ -1078,6 +1141,15 @@ class MeshForegroundService : Service() {
         return true
     }
 
+    private fun hexOrEmpty(value: String): ByteArray =
+        runCatching {
+            val clean = value.trim()
+            if (clean.length != 64) return ByteArray(0)
+            ByteArray(32) { i ->
+                clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+        }.getOrDefault(ByteArray(0))
+
     /**
      * Rebuild the in-memory thread from the local database.
      *
@@ -1102,9 +1174,36 @@ class MeshForegroundService : Service() {
                 )
             )
         }
+        // A restored JSON backup can pre-date the Rust database (for example on
+        // a fresh install). Merge any IDs the database does not already have.
+        val restored = mesh.ui.lattice.LatticeBackupMessageStore(this).load()
+        val existing = uiMessages.mapTo(mutableSetOf()) { it.id }
+        restored.filterNot { it.id in existing }.forEach { message ->
+            val sender = hexOrEmpty(message.senderHex)
+            val peer = hexOrEmpty(message.peerHex)
+            val senderEd = if (message.outgoing) {
+                peer.takeIf { it.size == 32 } ?: sender
+            } else {
+                sender.takeIf { it.size == 32 } ?: peer
+            }
+            uiMessages.add(
+                UiMessage(
+                    id = message.id,
+                    senderEd = senderEd,
+                    body = message.body,
+                    isOutgoing = message.outgoing,
+                    confirmed = message.confirmed,
+                    timestampMs = message.timestampMs
+                )
+            )
+        }
+        uiMessages.sortBy { it.timestampMs }
         messagesState.value = uiMessages.toList()
         Log.i(TAG, "Restored ${stored.size} messages from the local store")
     }
+
+    /** Rebuild threads after a local backup restore. */
+    fun reloadMessages() = restoreMessages()
 
     fun runGc() {
         Log.d(TAG, "GC evicted ${meshNode?.tickGc() ?: 0} expired bundles")
@@ -1856,18 +1955,21 @@ class MeshForegroundService : Service() {
             } else {
                 val body = String(msg.body, Charsets.UTF_8)
                 Log.i(TAG, "Delivered message from ${msg.senderEd.joinToString("") { "%02x".format(it) }.take(16)}…: ${body.take(50)}")
-                uiMessages.add(
-                    UiMessage(
-                        id = msg.packetId.joinToString("") { "%02x".format(it) },
-                        senderEd = msg.senderEd,
-                        body = body,
-                        isOutgoing = false,
-                        confirmed = true,
-                        timestampMs = System.currentTimeMillis()
-                    )
+                val message = UiMessage(
+                    id = msg.packetId.joinToString("") { "%02x".format(it) },
+                    senderEd = msg.senderEd,
+                    body = body,
+                    isOutgoing = false,
+                    confirmed = true,
+                    timestampMs = System.currentTimeMillis()
                 )
+                uiMessages.add(message)
                 messagesState.value = uiMessages.toList()
                 listener?.onMessageReceived(msg.packetId, msg.senderEd, body)
+                incomingMessageListener?.invoke(message)
+                if (incomingNotificationFilter?.invoke(message) != true) {
+                    postMessageNotification(message)
+                }
             }
         }
         refreshNodes()
@@ -1951,6 +2053,81 @@ class MeshForegroundService : Service() {
         }
     }
 
+    private fun ensureMessageChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (manager.getNotificationChannel(MESSAGE_CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            MESSAGE_CHANNEL_ID,
+            "Lattice messages",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "New messages received over the offline mesh"
+            enableLights(true)
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun notificationIconRes(): Int =
+        if (mesh.ui.lattice.LatticeThemePrefs.resolveDark(
+                this,
+                mesh.ui.lattice.LatticeThemePrefs.loadMode(this)
+            )
+        ) {
+            mesh.app.R.drawable.ic_notification_dark
+        } else {
+            mesh.app.R.drawable.ic_notification_light
+        }
+
+    private fun postMessageNotification(message: UiMessage) {
+        val body = mesh.ui.lattice.LatticePayload.activityPreview(message.body)
+            ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        ensureMessageChannel()
+        val senderName = addressPeer.values.firstOrNull {
+            it.peerEd.contentEquals(message.senderEd)
+        }?.nickname ?: "Lattice peer"
+        val intent = Intent(this, MeshDiagnosticActivity::class.java).apply {
+            action = Intent.ACTION_MAIN
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            putExtra(EXTRA_OPEN_PEER_HEX, message.senderEd.joinToString("") { "%02x".format(it) })
+            putExtra(EXTRA_OPEN_MESSAGE_ID, message.id)
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pending = PendingIntent.getActivity(
+            this,
+            message.id.hashCode(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val iconRes = notificationIconRes()
+        val notification = NotificationCompat.Builder(this, MESSAGE_CHANNEL_ID)
+            .setSmallIcon(iconRes)
+            .setContentTitle(senderName)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(pending)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .build()
+        runCatching {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .notify(message.id.hashCode(), notification)
+        }
+    }
+
+    /** Called when the user opens the thread a message notification pointed to. */
+    fun dismissMessageNotification(messageId: String) {
+        runCatching {
+            (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .cancel(messageId.hashCode())
+        }
+    }
+
     private fun buildNotification(): Notification {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
@@ -1966,7 +2143,7 @@ class MeshForegroundService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Lattice - offline messaging")
             .setContentText("Offline mesh running")
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(mesh.app.R.drawable.lattice_mark)
             .setContentIntent(pi)
             .setOngoing(true)
             .build()

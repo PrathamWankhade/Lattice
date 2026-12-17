@@ -49,6 +49,7 @@ fun ContactInfoScreen(
     node: LiveNode?,
     name: String,
     about: String,
+    photoPath: String? = null,
     safetyNumber: ByteArray,
     messageCount: Int,
     mediaCount: Int,
@@ -123,7 +124,8 @@ fun ContactInfoScreen(
                 name = name,
                 tone = tone,
                 size = 112.dp,
-                online = node?.connected == true
+                online = node?.connected == true,
+                photoPath = photoPath
             )
             Spacer(modifier = Modifier.height(14.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {

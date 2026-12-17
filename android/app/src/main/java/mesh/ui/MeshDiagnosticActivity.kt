@@ -42,6 +42,7 @@ class MeshDiagnosticActivity : ComponentActivity() {
     private val refreshState = mutableStateOf(0)
     private val statusState = mutableStateOf("Starting...")
     private val themeModeState = mutableStateOf(LatticeThemeMode.SYSTEM)
+    private val openPeerHexState = mutableStateOf<String?>(null)
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
@@ -95,6 +96,9 @@ class MeshDiagnosticActivity : ComponentActivity() {
         } else {
             null
         }
+        openPeerHexState.value = intent?.getStringExtra(
+            MeshForegroundService.EXTRA_OPEN_PEER_HEX
+        )?.takeIf { it.isNotBlank() }
 
         val missing = requiredPermissions().filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
@@ -126,7 +130,9 @@ class MeshDiagnosticActivity : ComponentActivity() {
                         LatticeThemePrefs.saveMode(this, next)
                         themeModeState.value = next
                     },
-                    updateManifestUrl = BuildConfig.UPDATE_MANIFEST_URL
+                    updateManifestUrl = BuildConfig.UPDATE_MANIFEST_URL,
+                    openPeerHex = openPeerHexState.value,
+                    onOpenPeerHandled = { openPeerHexState.value = null }
                 )
             }
         }
@@ -158,6 +164,9 @@ class MeshDiagnosticActivity : ComponentActivity() {
         } else {
             null
         }
+        intent.getStringExtra(MeshForegroundService.EXTRA_OPEN_PEER_HEX)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { openPeerHexState.value = it }
         trySendPendingMessage()
     }
 
@@ -259,6 +268,9 @@ class MeshDiagnosticActivity : ComponentActivity() {
         val ourSafety = service.computeSafetyNumber(theirEd)
         val matches = scannedSafety == null || scannedSafety.contentEquals(ourSafety)
         val peer = service.getPeers().firstOrNull { it.peerEd.contentEquals(theirEd) }
+        val liveNode = service.nodesState.value.firstOrNull {
+            it.peerEd.size == 32 && it.peerEd.contentEquals(theirEd)
+        }
 
         val message = buildString {
             append("Ed25519: ${bytesToHex(theirEd).take(16)}...\n")
@@ -266,17 +278,39 @@ class MeshDiagnosticActivity : ComponentActivity() {
             if (!matches) {
                 append("\nWARNING: the safety number in the QR code does not match.\n")
             }
-            if (peer == null) {
-                append("\nThis peer has not been seen over BLE yet, so it cannot be verified.")
-            } else {
-                append("\nPeer: ${peer.nickname}")
+            when {
+                liveNode != null -> append("\nPeer: ${liveNode.nickname}")
+                peer == null -> append(
+                    "\nThis peer has not been seen over BLE yet. Bring the devices " +
+                        "close together; the chat opens after its signed beacon arrives."
+                )
+                else -> append("\nPeer: ${peer.nickname}")
             }
         }
 
         AlertDialog.Builder(this)
-            .setTitle(if (matches) "Verify peer?" else "Safety number mismatch")
+            .setTitle(if (matches) "Verify and open chat?" else "Safety number mismatch")
             .setMessage(message)
-            .setPositiveButton(if (matches && peer != null) "Mark verified" else "OK") { _, _ ->
+            .setPositiveButton(if (matches) "Open chat" else "OK") { _, _ ->
+                if (matches && liveNode != null) {
+                    openPeerHexState.value = bytesToHex(theirEd)
+                    refreshState.value++
+                } else if (matches && peer != null && peer.peerX.size == 32 &&
+                    peer.peerX.any { it != 0.toByte() }
+                ) {
+                    service.meshNode?.upsertPeer(
+                        peer.peerEd,
+                        peer.peerX,
+                        peer.nickname,
+                        1,
+                        System.currentTimeMillis()
+                    )
+                    service.refreshNodes()
+                    refreshState.value++
+                    openPeerHexState.value = bytesToHex(theirEd)
+                }
+            }
+            .setNeutralButton(if (matches && peer != null) "Mark verified" else null) { _, _ ->
                 if (matches && peer != null) {
                     service.verifyPeer(peer)
                     refreshState.value++

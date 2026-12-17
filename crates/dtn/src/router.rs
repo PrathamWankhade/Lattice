@@ -712,6 +712,28 @@ impl Router {
         }
     }
 
+    /// Return receipt frames addressed to `peer_hint` for immediate delivery
+    /// on the current link. Receipts stay in the store for retry if this link
+    /// drops, but must not wait for the next anti-entropy exchange: delaying
+    /// them until the periodic Bloom sync made delivery ticks appear tens of
+    /// seconds after the destination had already received the message.
+    pub fn take_receipts_for(&mut self, peer_hint: DestHint, now: u64) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for bundle in self.store.due(now, 64) {
+            if bundle.packet_type != PacketType::Receipt.as_u8()
+                || bundle.dest_hint != peer_hint
+            {
+                continue;
+            }
+            self.stats.frames_out += 1;
+            self.stats.bytes_out += bundle.raw_frame.len() as u64;
+            self.log_tx(bundle.packet_id, peer_hint, TransmissionAction::Sent, now);
+            self.note_emitted(&bundle, peer_hint);
+            out.push(bundle.raw_frame);
+        }
+        out
+    }
+
     fn queue_receipt(&mut self, sender: &PublicIdentity, ack_for: PacketId, now: u64) {
         // Derive the receipt ID from the acked packet and our own hint: one
         // receipt per acked packet, and reproducible in simulation.

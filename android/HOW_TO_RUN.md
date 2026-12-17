@@ -233,10 +233,10 @@ APK output:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The current release is **Lattice v2.0.0** (`versionCode 2`, `versionName
-"2.0.0"`), supporting Android 7.0 (API 24) through Android 15 (API 35). Because
-v2.0.0 changed the native FFI interface for MTU-aware fragmentation, rebuild the
-Rust libraries (step 3) before assembling if you pulled new `crates/ffi` sources.
+The current release is **Lattice v2.1.0** (`versionCode 3`, `versionName
+"2.1.0"`), supporting Android 7.0 (API 24) through Android 15 (API 35). v2.1.0
+changes the native receipt path, so rebuild the Rust libraries (step 3) before
+assembling if you pulled new `crates/dtn` or `crates/ffi` sources.
 
 To build and install in one step with an authorized device connected:
 
@@ -296,7 +296,7 @@ Permission requests depend on the Android version.
 | Nearby devices: scan, connect, advertise | Android 12 / API 31 and later | BLE discovery, GATT connections, and advertising |
 | Location | All supported versions (BLE scanning on Android 11 / API 30 and earlier; location sharing in chats) | Legacy BLE scanning requirement and opt-in current/live location messages |
 | Camera | All supported versions | Scan identity QR codes for verification and take photos for your avatar or chat |
-| Notifications | Android 13 / API 33 and later | Display foreground mesh-service status |
+| Notifications | Android 13 / API 33 and later | Display foreground mesh-service status and incoming-message alerts |
 
 On Android 11 and earlier, system Location services may also need to be enabled for
 BLE scanning. Lattice reads location only when you explicitly share your current
@@ -329,20 +329,26 @@ On first launch Lattice shows a three-page introduction:
 3. **Create your identity** — choose an avatar (camera or gallery), enter a
    display name and about line, and note the generated Lattice ID
    (`LT-XXXX-XXXX-XXXX`). The ID is derived from this device's identity key and is
-   shown in Settings → Profile and in contact info. The profile stays local.
+   shown in Settings → Profile and in contact info. The avatar file stays local;
+   the name and about line are shared with peers over the sealed mesh so they can
+   see profile updates.
 
-Settings → Profile lets you edit the name, about line, and photo later, and
-Settings → Appearance switches between System, Light, and Dark.
+Settings → Profile lets you edit the name, about line, and photo later. Saving
+updates signed presence beacons immediately and sends a profile envelope to
+known peers. Settings → Appearance switches between System, Light, and Dark.
+Settings → Backup writes or restores a user-selected JSON file containing profile,
+avatar, chat photos, groups, reactions, pins and message history; identity keys are
+not exported.
 
 ### Navigate
 
 | Destination | Purpose |
 | --- | --- |
-| **Chats** | Conversation list, previews, connectivity, and delivery state; New Message sheet; gear opens Settings |
+| **Chats** | Conversation list with pin/clear/delete actions, activity ordering, previews, connectivity, and delivery state; New Message sheet; gear opens Settings |
 | **People** | Nearby and cached contacts, search, trust filters, and QR scanning |
 | **Network** | Radar, peer selection, link/identity inspection, Message action, and a calm empty state |
 | **Groups** | Per-group chats, including built-in `Operation Alpha` broadcast and groups you create |
-| **Settings** | Profile, Appearance, Identity & keys, verification, provisioning, routing, power, custody, logs, About, and updates |
+| **Settings** | Profile, Backup, Appearance, Identity & keys, verification, provisioning, routing, power, custody, logs, About, and updates |
 
 Tapping a conversation header opens **Contact info** (avatar, Lattice ID, safety
 number, verification, message/media counts) or **Group info** (group ID, counts,
@@ -357,11 +363,14 @@ Complete peer discovery before verification.
 2. On phone B, use the QR action in **People**, or open **Settings → Verify with QR**.
 3. Scan phone A's code.
 4. Compare the displayed peer and safety number using an authentic channel.
-5. Tap **Mark verified**.
+5. Tap **Open chat** to jump directly to the conversation, or **Mark verified**
+   when in-person comparison succeeds.
 6. Confirm that the contact displays the verified indicator.
 
-A QR code for an identity that has never been seen over BLE cannot be verified yet.
-If the safety number does not match, do not approve the contact.
+A QR code for an identity that has never been seen over BLE cannot be verified or
+opened yet. Lattice remembers the scanned identity and opens the thread as soon as
+the peer's signed beacon arrives. If the safety number does not match, do not
+approve the contact.
 
 ### Send a direct message
 
@@ -378,6 +387,12 @@ If the safety number does not match, do not approve the contact.
 
 Message details contains the packet and custody diagnostics. It is collapsed by
 default so normal conversations remain readable.
+
+Long-press a bubble to react, copy, edit your own text, or delete. Sent deletes
+and edits travel as sealed control envelopes; **Delete for me** leaves a local
+tombstone. Long-press a chat or group card to open contact/group info, pin,
+clear history, or delete the conversation. Pinned rows stay on top and the list
+reorders when a message, reaction, edit or delete arrives.
 
 ### Send rich content
 

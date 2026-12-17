@@ -7,7 +7,7 @@
 **Nearby delivery over Bluetooth. Store-and-forward when contacts are out of range.<br>
 End-to-end sealed messages, verifiable identities, and no internet dependency.**
 
-[![Release v2.0.0](https://img.shields.io/badge/release-v2.0.0-FF7A24)](https://github.com/PrathamWankhade/Lattice/releases/tag/v2.0.0)
+[![Release v2.1.0](https://img.shields.io/badge/release-v2.1.0-FF7A24)](https://github.com/PrathamWankhade/Lattice/releases/tag/v2.1.0)
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-11151B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Android SDK 35](https://img.shields.io/badge/Android-SDK%2035-11151B?logo=android&logoColor=32D583)](android/HOW_TO_RUN.md)
 [![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose-11151B?logo=jetpackcompose&logoColor=00D5E8)](android/HOW_TO_RUN.md)
@@ -28,6 +28,34 @@ The repository combines a **Rust protocol and routing core**, a **reproducible
 multi-node simulator**, and a **Kotlin/Jetpack Compose Android application**.
 Lattice is not an internet messenger with an offline toggle: nearby links, delayed
 delivery, and message custody are fundamental parts of the product experience.
+
+## What's new in 2.1.0
+
+Lattice 2.1.0 makes everyday conversation controls feel closer to a mainstream
+messenger while preserving the offline, sealed-sender protocol:
+
+- **Chat and group management** — long-press a conversation to view contact or
+  group info, pin it, clear its history, or delete it. Pinned chats stay at the
+  top and deleted conversations return when newer activity arrives.
+- **Message actions** — long-press a bubble for reactions, copy, edit, and
+  delete. Edits and deletes travel as sealed control envelopes, so both devices
+  reconstruct the same conversation after restart.
+- **Faster delivery ticks** — the recipient returns its cryptographic receipt on
+  the same BLE link instead of waiting for the next periodic sync, so double
+  ticks appear immediately after delivery.
+- **Incoming message notifications** — a high-priority message channel with a
+  theme-matched dark/light mark, sender preview, and a deep link into the exact
+  conversation. Control envelopes stay quiet.
+- **Profile propagation** — saving a name or about line immediately updates the
+  signed presence beacon and sends a profile envelope to known peers, so their
+  contact sheet shows your new name without scanning QR again.
+- **Full-screen photos** — tap a shared image to open an immersive viewer with
+  pinch zoom, pan, and double-tap zoom.
+- **QR scan-and-chat** — scanning a peer QR can verify the safety number and
+  open that direct thread once the signed presence beacon provides its keys.
+- **User-selected backup** — export profile, avatar, chat photos, groups,
+  reactions, pins, and message history to a JSON file. Android auto-backup and
+  device-to-device transfer are disabled; uninstall removes local data.
 
 ## What's new in 2.0.0
 
@@ -72,6 +100,8 @@ staying fully offline:
 | **Rich conversations** | Photos, animated GIF stickers, offline emojis with jumbo sizing, location and live location, and reactions |
 | **Sender confidentiality** | Sender identity and signature are carried inside the sealed inner envelope |
 | **Understandable delivery** | Distinct sent, waiting, delivered, and expired states rather than ambiguous offline behavior |
+| **Conversation controls** | Pin, clear, delete, edit, delete-message, copy, and full-screen photo actions |
+| **Local backup** | User-selected JSON export/import for profile, media, groups, reactions and history |
 | **Reproducible evaluation** | Seeded multi-node simulation using the real codec, envelope, router, and store |
 
 ## How it works

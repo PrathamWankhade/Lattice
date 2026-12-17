@@ -170,10 +170,11 @@ The APK should exist at:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Version 2.0.0 uses `versionCode = 2` and `versionName = "2.0.0"`. If native code
-under `crates/ffi` changed, rebuild the JNI libraries for all three Android ABIs
-before assembling the APK so the packaged `libmesh_ffi.so` matches the Kotlin
-interface (the fragmentation entry point added a `max_payload` parameter).
+Version 2.1.0 uses `versionCode = 3` and `versionName = "2.1.0"`. If native code
+under `crates/ffi` or `crates/dtn` changed, rebuild the JNI libraries for all
+three Android ABIs before assembling the APK so the packaged `libonebit_ffi.so`
+matches the Kotlin interface. v2.1.0 adds the immediate same-link receipt path,
+so the native library must be rebuilt when upgrading from v2.0.0.
 
 Install it on an attached, authorized device:
 
@@ -229,10 +230,11 @@ discovery first.
 
 - [ ] Send a text message from A to B.
 - [ ] B displays the message in the correct conversation.
-- [ ] A shows **Sent · awaiting receipt** before the acknowledgement and
-      **Delivered** after it arrives.
-- [ ] Delivery can take until the next synchronization cycle; do not treat an
-      immediate pending state as a failure.
+- [ ] A shows **Sent · awaiting receipt** only until the acknowledgement and
+      changes to **Delivered** on the same connected link, normally within one
+      BLE round-trip rather than the old 30-second sync window.
+- [ ] If the immediate receipt write fails, the bundle remains queued and can
+      still be offered during a later synchronization cycle.
 - [ ] The conversation remains readable with Message details collapsed; opening it
       reveals packet/custody diagnostics.
 
@@ -266,6 +268,30 @@ discovery first.
 - [ ] Remove animations in Android accessibility settings stops decorative radar
       and GIF animation without hiding message content or state.
 
+### Conversation management and delivery polish (v2.1.0)
+
+- [ ] Long-press a direct chat or group card and confirm the sheet offers info,
+      pin/unpin, clear history and delete.
+- [ ] Pin a chat/group: it receives a pin mark and sorts above unpinned rows.
+- [ ] Clear history hides old messages but keeps the conversation; delete hides
+      it until newer activity arrives.
+- [ ] Send a message, reaction, edit or delete and confirm the conversation moves
+      to the top of its section using the newest activity.
+- [ ] Long-press an outgoing text bubble: Copy works, Edit prefills the composer
+      and the peer sees the edited text, Delete removes it on both devices.
+- [ ] Long-press an incoming bubble offers Copy and Delete for me; the local
+      tombstone survives restart.
+- [ ] Tap a shared photo: the full-screen viewer opens, pinch/double-tap zoom and
+      tap-to-close work.
+- [ ] With the conversation closed, an incoming message posts a high-priority
+      notification with the sender, preview and theme-matched mark; tapping it
+      opens that thread. Reactions/edits/deletes/profile/live updates stay quiet.
+- [ ] Change the profile name and about, save, and confirm the peer's contact
+      info and chat title update without a new QR scan.
+- [ ] Settings → Back up data writes a JSON file; Restore backup replaces local
+      profile, media, groups, reactions, pins and message history.
+- [ ] Confirm Android auto-backup is disabled and uninstall removes local data.
+
 ### Recorded 2.0.0 results
 
 Device runs used two physical phones on airplane-mode-style offline tests with
@@ -291,6 +317,26 @@ conversation and rendered both received photo thumbnails; Phone 1's attachment
 panel showed Camera, Gallery, GIF, Location, and Live, and Camera opened the
 system camera activity. Both phones were then left in the normal build with
 Bluetooth on and an active direct link.
+
+### Recorded 2.1.0 results
+
+The v2.1.0 debug build was installed on Redmi Note 8 (`13785e23`, API 30) and
+Redmi 9A (`PR6DMRCEG6NBUGWC`, API 29). On the Note 8: long-press chat actions
+and pin mark worked; message long-press showed reactions/Copy/Edit/Delete;
+Edit prefilled the composer; Delete-for-me removed an incoming bubble; a photo
+opened the full-screen viewer and closed on tap; a reaction updated the inbox
+preview to “Reacted ❤️ to a message”; a JSON backup was written and restored;
+and a peer deep link opened the correct thread. Rust FFI tests passed (15/15),
+including the updated immediate-receipt round trip.
+
+On the Redmi 9A, the same build received the immediate delivery tick for a
+direct message and posted a `lattice_messages_v1` notification with the
+theme-matched light mark and message body. After a profile save on the Note 8,
+the sealed `LATTICE2:{"t":"profile"...}` envelopes for both “test” and the
+restored “Pratham” name were present in the Redmi message database, confirming
+cross-device profile propagation. The Redmi 9A's `uiautomator` dump returned a
+null root during this session, so its contact sheet was verified through the
+persisted peer database and notification dump rather than a UI screenshot.
 
 ## Three-phone relay test
 

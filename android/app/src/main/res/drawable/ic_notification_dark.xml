@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Message notification mark for the dark appearance: black tile, white L. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <path
+        android:fillColor="#000000"
+        android:pathData="M8,2h32a6,6 0 0,1 6,6v32a6,6 0 0,1 -6,6H8a6,6 0 0,1 -6,-6V8a6,6 0 0,1 6,-6z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M15,11h6v22h14v6H15z" />
+</vector>

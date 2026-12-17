@@ -1,6 +1,8 @@
 package mesh.ui.lattice
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
@@ -43,6 +45,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,7 +114,9 @@ fun LatticeApp(
     demoEmpty: Boolean = false,
     themeMode: LatticeThemeMode = LatticeThemeMode.SYSTEM,
     onThemeModeChange: (LatticeThemeMode) -> Unit = {},
-    updateManifestUrl: String = ""
+    updateManifestUrl: String = "",
+    openPeerHex: String? = null,
+    onOpenPeerHandled: () -> Unit = {}
 ) {
     val now = remember { System.currentTimeMillis() }
     val demoNodes = remember {
@@ -378,6 +383,7 @@ fun LatticeApp(
             userId = userId,
             onComplete = { saved ->
                 profile = saved
+                if (!demo) service?.broadcastProfile(saved.displayName, saved.about)
                 haptics.softTap()
             }
         )
@@ -387,17 +393,99 @@ fun LatticeApp(
     val groupStore = remember { LatticeGroupStore(context) }
     var groups by remember { mutableStateOf(groupStore.loadGroups()) }
     var groupMessages by remember { mutableStateOf(groupStore.loadMessages()) }
-    // Control envelopes (live-location pings) stay in the raw stream for state
-    // derivation but never appear as rows in lists or previews.
+    val chatMetaStore = remember { LatticeChatMetaStore(context) }
+    var threadMeta by remember { mutableStateOf(chatMetaStore.snapshot()) }
+    val reactionStore = remember { LatticeReactionStore(context) }
+    var notice by remember { mutableStateOf<String?>(null) }
+
+    fun refreshThreadMeta() {
+        threadMeta = chatMetaStore.snapshot()
+    }
+
+    val backupLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            notice = "BACKING UP…"
+            val result = runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    LatticeBackup.export(
+                        context = context,
+                        uri = uri,
+                        service = service,
+                        profile = profile,
+                        groupStore = groupStore,
+                        groups = groups,
+                        groupMessages = groupMessages,
+                        metaStore = chatMetaStore,
+                        reactionStore = reactionStore
+                    )
+                }
+            }
+            notice = result.fold(
+                onSuccess = { "BACKUP SAVED • $it MESSAGES" },
+                onFailure = { "BACKUP FAILED • ${it.message.orEmpty()}" }
+            )
+        }
+    }
+    val restoreLauncher = rememberLauncherForActivityResult(
+        // GetContent accepts every MIME type on OEM document providers that
+        // report Lattice's JSON backup as 0 bytes / octet-stream.
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            notice = "RESTORING…"
+            val result = runCatching {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    LatticeBackup.restore(
+                        context = context,
+                        uri = uri,
+                        service = service,
+                        profileStore = profileStore,
+                        groupStore = groupStore,
+                        metaStore = chatMetaStore,
+                        reactionStore = reactionStore
+                    )
+                }
+            }
+            result.onSuccess {
+                profile = profileStore.load()
+                groups = groupStore.loadGroups()
+                groupMessages = groupStore.loadMessages()
+                refreshThreadMeta()
+                service?.reloadMessages()
+            }
+            notice = result.fold(
+                onSuccess = { "RESTORED • $it" },
+                onFailure = { "RESTORE FAILED • ${it.message.orEmpty()}" }
+            )
+        }
+    }
+    // Control envelopes stay in the raw stream for state derivation but never
+    // appear as rows in lists or previews.
     val visibleMessages = remember(messages) {
         messages.filter { LatticePayload.isRenderable(it.body) }
+    }
+    val peerProfiles = remember(messages) { latestPeerProfiles(messages) }
+
+    fun presentedFor(
+        threadKey: String,
+        source: List<UiMessage>
+    ): LatticePresentedMessages {
+        val meta = threadMeta[threadKey] ?: LatticeThreadMeta()
+        return presentThreadMessages(
+            messages = source,
+            clearedAtMs = meta.clearedAtMs,
+            locallyDeletedIds = chatMetaStore.localDeletedIds(threadKey)
+        )
     }
 
     var search by remember { mutableStateOf("") }
     var tab by remember { mutableStateOf(LatticeTab.CHATS) }
     var newMessageOpen by remember { mutableStateOf(false) }
     var createGroupOpen by remember { mutableStateOf(false) }
-    var notice by remember { mutableStateOf<String?>(null) }
     var demoNextId by remember { mutableStateOf(100) }
     var backStack by remember { mutableStateOf<List<LatticeDestination>>(emptyList()) }
     var activeNode by remember { mutableStateOf<LiveNode?>(null) }
@@ -462,6 +550,27 @@ fun LatticeApp(
         }
     }
 
+    // QR / notification deep links wait until the scanned peer's signed beacon
+    // has produced a usable node, then open its direct thread exactly once.
+    LaunchedEffect(openPeerHex, nodes) {
+        val hex = openPeerHex ?: return@LaunchedEffect
+        val expected = hex.trim().lowercase()
+        val target = nodes.firstOrNull {
+            it.peerEd.size == 32 &&
+                bytesToHex(it.peerEd).equals(expected, ignoreCase = true)
+        } ?: return@LaunchedEffect
+        if (!demo) {
+            val key = LatticeChatMetaStore.nodeKey(bytesToHex(target.peerEd))
+            if (threadMeta[key]?.deletedAtMs != 0L) {
+                chatMetaStore.restoreThread(key)
+                refreshThreadMeta()
+            }
+        }
+        tab = LatticeTab.CHATS
+        openNode(target)
+        onOpenPeerHandled()
+    }
+
     fun keyOf(node: LiveNode): String = bytesToHex(node.peerEd)
 
     val groupUiMessages: Map<String, List<UiMessage>> = remember(
@@ -510,10 +619,13 @@ fun LatticeApp(
     }
 
     val groupSummaries: List<GroupChatSummary> = remember(
-        groups, groupUiMessages, nodes, messages, demo
+        groups, groupUiMessages, nodes, messages, demo, threadMeta
     ) {
         groups.map { group ->
-            val conversation = groupUiMessages[group.id].orEmpty()
+            val meta = threadMeta[LatticeChatMetaStore.groupKey(group.id)] ?: LatticeThreadMeta()
+            val conversation = groupUiMessages[group.id]
+                .orEmpty()
+                .filter { it.timestampMs > meta.clearedAtMs }
             val expected = (if (group.memberKeys.isEmpty()) nodes.size else group.memberKeys.size) + 1
             val memberCount = expected.coerceAtLeast(1)
             val targets = if (group.memberKeys.isEmpty()) {
@@ -522,6 +634,9 @@ fun LatticeApp(
                 nodes.filter { keyOf(it) in group.memberKeys }
             }
             val latest = conversation.lastOrNull { LatticePayload.isRenderable(it.body) }
+            val latestActivity = conversation.lastOrNull {
+                LatticePayload.activityPreview(it.body) != null
+            }
             val held = when {
                 latest == null -> 0
                 !latest.isOutgoing -> memberCount
@@ -559,6 +674,7 @@ fun LatticeApp(
                 memberCount = memberCount,
                 carriers = held,
                 latest = latest,
+                latestActivity = latestActivity,
                 memberNames = nodes
                     .filter { keyOf(it) in group.memberKeys }
                     .map { it.nickname }
@@ -740,6 +856,44 @@ fun LatticeApp(
     val animationsEnabled = rememberLatticeAnimationsEnabled()
     val showsPrimaryNavigation = screenKey in setOf("inbox", "people", "network", "groups")
     val contentKey = if (showsPrimaryNavigation) "primary" else screenKey
+
+    val currentScreenKey by rememberUpdatedState(screenKey)
+    val currentActiveNode by rememberUpdatedState(activeNode)
+    DisposableEffect(service, demo) {
+        val svc = service
+        val previousListener = svc?.incomingMessageListener
+        val previousFilter = svc?.incomingNotificationFilter
+        if (svc != null) {
+            svc.incomingMessageListener = { message ->
+                if (currentScreenKey == "node" &&
+                    currentActiveNode?.peerEd?.contentEquals(message.senderEd) == true
+                ) {
+                    if (!demo) svc.dismissMessageNotification(message.id)
+                }
+            }
+            svc.incomingNotificationFilter = { message ->
+                val content = LatticePayload.decode(message.body)
+                val control = content is LatticePayload.Content.Profile ||
+                    content is LatticePayload.Content.Reaction ||
+                    content is LatticePayload.Content.Edit ||
+                    content is LatticePayload.Content.Delete ||
+                    content is LatticePayload.Content.LiveUpdate
+                val inOpenThread = currentScreenKey == "node" &&
+                    currentActiveNode?.peerEd?.contentEquals(message.senderEd) == true
+                inOpenThread && !control
+            }
+        }
+        onDispose {
+            if (svc != null) {
+                if (svc.incomingMessageListener === previousListener) {
+                    svc.incomingMessageListener = null
+                }
+                if (svc.incomingNotificationFilter === previousFilter) {
+                    svc.incomingNotificationFilter = null
+                }
+            }
+        }
+    }
     val primaryTabs = remember {
         listOf(LatticeTab.CHATS, LatticeTab.PEOPLE, LatticeTab.NETWORK, LatticeTab.GROUPS)
     }
@@ -847,7 +1001,7 @@ fun LatticeApp(
                             }
                             InboxScreen(
                                 nodes = nodes,
-                                messages = visibleMessages,
+                                messages = messages,
                                 groups = groupSummaries,
                                 search = search,
                                 onSearchChange = { search = it },
@@ -884,6 +1038,47 @@ fun LatticeApp(
                                 onOpenSettings = {
                                     haptics.softTap()
                                     push(LatticeDestination.Settings)
+                                },
+                                threadMeta = threadMeta,
+                                onOpenNodeInfo = { node -> push(LatticeDestination.ContactInfo(node)) },
+                                onOpenGroupInfo = { groupId -> push(LatticeDestination.GroupInfo(groupId)) },
+                                onToggleNodePin = { node ->
+                                    val key = LatticeChatMetaStore.nodeKey(bytesToHex(node.peerEd))
+                                    val next = !(threadMeta[key]?.pinned == true)
+                                    chatMetaStore.setPinned(key, next)
+                                    refreshThreadMeta()
+                                    notice = if (next) "PINNED • ${node.nickname}" else "UNPINNED • ${node.nickname}"
+                                },
+                                onToggleGroupPin = { groupId ->
+                                    val key = LatticeChatMetaStore.groupKey(groupId)
+                                    val next = !(threadMeta[key]?.pinned == true)
+                                    chatMetaStore.setPinned(key, next)
+                                    refreshThreadMeta()
+                                    notice = if (next) "GROUP PINNED" else "GROUP UNPINNED"
+                                },
+                                onClearNode = { node ->
+                                    chatMetaStore.clearThread(
+                                        LatticeChatMetaStore.nodeKey(bytesToHex(node.peerEd))
+                                    )
+                                    refreshThreadMeta()
+                                    notice = "CHAT HISTORY CLEARED • ${node.nickname}"
+                                },
+                                onClearGroup = { groupId ->
+                                    chatMetaStore.clearThread(LatticeChatMetaStore.groupKey(groupId))
+                                    refreshThreadMeta()
+                                    notice = "GROUP HISTORY CLEARED"
+                                },
+                                onDeleteNode = { node ->
+                                    chatMetaStore.deleteThread(
+                                        LatticeChatMetaStore.nodeKey(bytesToHex(node.peerEd))
+                                    )
+                                    refreshThreadMeta()
+                                    notice = "CHAT DELETED • ${node.nickname}"
+                                },
+                                onDeleteGroup = { groupId ->
+                                    chatMetaStore.deleteThread(LatticeChatMetaStore.groupKey(groupId))
+                                    refreshThreadMeta()
+                                    notice = "GROUP CHAT DELETED"
                                 }
                             )
                         }
@@ -921,6 +1116,25 @@ fun LatticeApp(
                             onNewGroup = {
                                 haptics.softTap()
                                 createGroupOpen = true
+                            },
+                            threadMeta = threadMeta,
+                            onOpenGroupInfo = { groupId -> push(LatticeDestination.GroupInfo(groupId)) },
+                            onToggleGroupPin = { groupId ->
+                                val key = LatticeChatMetaStore.groupKey(groupId)
+                                val next = !(threadMeta[key]?.pinned == true)
+                                chatMetaStore.setPinned(key, next)
+                                refreshThreadMeta()
+                                notice = if (next) "GROUP PINNED" else "GROUP UNPINNED"
+                            },
+                            onClearGroup = { groupId ->
+                                chatMetaStore.clearThread(LatticeChatMetaStore.groupKey(groupId))
+                                refreshThreadMeta()
+                                notice = "GROUP HISTORY CLEARED"
+                            },
+                            onDeleteGroup = { groupId ->
+                                chatMetaStore.deleteThread(LatticeChatMetaStore.groupKey(groupId))
+                                refreshThreadMeta()
+                                notice = "GROUP CHAT DELETED"
                             }
                         )
                     }
@@ -967,6 +1181,16 @@ fun LatticeApp(
                     onOpenProfile = {
                         haptics.softTap()
                         push(LatticeDestination.Profile)
+                    },
+                    onBackup = {
+                        val stamp = java.text.SimpleDateFormat(
+                            "yyyyMMdd-HHmm",
+                            java.util.Locale.US
+                        ).format(java.util.Date())
+                        backupLauncher.launch("lattice-backup-$stamp.json")
+                    },
+                    onRestore = {
+                        restoreLauncher.launch("*/*")
                     }
                 )
 
@@ -1098,8 +1322,9 @@ fun LatticeApp(
                     store = profileStore,
                     onSaved = { saved ->
                         profile = saved
+                        if (!demo) service?.broadcastProfile(saved.displayName, saved.about)
                         pop()
-                        notice = "PROFILE SAVED"
+                        notice = "PROFILE SAVED • NAME UPDATED"
                     },
                     onBack = { pop() },
                     onOpenIdentity = { push(LatticeDestination.Identity) }
@@ -1108,11 +1333,14 @@ fun LatticeApp(
                 "contact" -> {
                     val contactNode = (topDestination as? LatticeDestination.ContactInfo)?.node
                     val contactVisible = contactNode?.let { node ->
-                        messages.filter {
-                            it.senderEd.contentEquals(node.peerEd) &&
-                                LatticePayload.isRenderable(it.body)
-                        }
+                        presentedFor(
+                            LatticeChatMetaStore.nodeKey(bytesToHex(node.peerEd)),
+                            messages.filter { it.senderEd.contentEquals(node.peerEd) }
+                        ).messages
                     }.orEmpty()
+                    val contactProfile = contactNode?.let { node ->
+                        peerProfiles[bytesToHex(node.peerEd)]
+                    }
                     val safety = when {
                         contactNode == null -> ByteArray(0)
                         demo -> ByteArray(8) { i ->
@@ -1142,8 +1370,11 @@ fun LatticeApp(
                     }
                     ContactInfoScreen(
                         node = contactNode,
-                        name = contactNode?.nickname ?: "Unknown contact",
-                        about = "Available on the Lattice mesh",
+                        name = contactProfile?.displayName?.takeIf { it.isNotBlank() }
+                            ?: contactNode?.nickname
+                            ?: "Unknown contact",
+                        about = contactProfile?.about?.takeIf { it.isNotBlank() }
+                            ?: "Available on the Lattice mesh",
                         safetyNumber = safety,
                         messageCount = contactVisible.size,
                         mediaCount = contactVisible.count { msg ->
@@ -1228,6 +1459,10 @@ fun LatticeApp(
                             ?: groups.firstOrNull()
                             ?: LatticeGroupStore.defaultGroup()
                         val conversation = groupUiMessages[activeGroup.id].orEmpty()
+                        val presented = presentedFor(
+                            LatticeChatMetaStore.groupKey(activeGroup.id),
+                            conversation
+                        )
                         val memberCount = (
                             if (activeGroup.memberKeys.isEmpty()) {
                                 nodes.size
@@ -1239,12 +1474,15 @@ fun LatticeApp(
                         ThreadScreen(
                             title = activeGroup.name,
                             node = null,
-                            messages = conversation,
+                            messages = presented.messages,
                             onBack = { pop() },
                             onSend = { text ->
                                 val content = LatticePayload.decode(text)
                                 val silent = content is LatticePayload.Content.LiveUpdate ||
-                                    content is LatticePayload.Content.Reaction
+                                    content is LatticePayload.Content.Reaction ||
+                                    content is LatticePayload.Content.Edit ||
+                                    content is LatticePayload.Content.Delete ||
+                                    content is LatticePayload.Content.Profile
                                 val ok = sendGroupMessage(activeGroup, text)
                                 if (!silent) {
                                     notice = if (ok) {
@@ -1253,6 +1491,13 @@ fun LatticeApp(
                                         "NO LIVE LINK • move within BLE range"
                                     }
                                 }
+                            },
+                            onMessageDeletedLocally = { messageId ->
+                                chatMetaStore.markMessageDeleted(
+                                    LatticeChatMetaStore.groupKey(activeGroup.id),
+                                    messageId
+                                )
+                                notice = "MESSAGE DELETED"
                             },
                             groupStatus = if (isMeshBroadcast) {
                                 "Mesh broadcast · $memberCount node${if (memberCount == 1) "" else "s"}"
@@ -1267,22 +1512,37 @@ fun LatticeApp(
                         )
                     } else {
                         val threadNode = activeNode
+                        val threadKey = threadNode?.let {
+                            LatticeChatMetaStore.nodeKey(bytesToHex(it.peerEd))
+                        }
                         val threadMessages = if (
-                            threadNode != null && threadNode.peerEd.isNotEmpty()
+                            threadNode != null && threadNode.peerEd.isNotEmpty() &&
+                            threadKey != null
                         ) {
-                            messages.filter { it.senderEd.contentEquals(threadNode.peerEd) }
+                            presentedFor(
+                                threadKey,
+                                messages.filter { it.senderEd.contentEquals(threadNode.peerEd) }
+                            ).messages
                         } else {
                             emptyList()
                         }
+                        val threadProfile = threadNode?.let {
+                            peerProfiles[bytesToHex(it.peerEd)]
+                        }
                         ThreadScreen(
-                            title = threadNode?.nickname ?: "Node",
+                            title = threadProfile?.displayName?.takeIf { it.isNotBlank() }
+                                ?: threadNode?.nickname
+                                ?: "Node",
                             node = threadNode,
                             messages = threadMessages,
                             onBack = { pop() },
                             onSend = { text ->
                                 val content = LatticePayload.decode(text)
                                 val silent = content is LatticePayload.Content.LiveUpdate ||
-                                    content is LatticePayload.Content.Reaction
+                                    content is LatticePayload.Content.Reaction ||
+                                    content is LatticePayload.Content.Edit ||
+                                    content is LatticePayload.Content.Delete ||
+                                    content is LatticePayload.Content.Profile
                                 val ok = threadNode?.let { sendToNode(it, text) } ?: false
                                 if (!silent) {
                                     notice = if (ok) {
@@ -1290,6 +1550,12 @@ fun LatticeApp(
                                     } else {
                                         "NO LIVE LINK • move within BLE range"
                                     }
+                                }
+                            },
+                            onMessageDeletedLocally = { messageId ->
+                                if (threadKey != null) {
+                                    chatMetaStore.markMessageDeleted(threadKey, messageId)
+                                    notice = "MESSAGE DELETED"
                                 }
                             },
                             resolveSender = resolveSender,

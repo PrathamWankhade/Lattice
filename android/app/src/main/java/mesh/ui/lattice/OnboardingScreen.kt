@@ -720,7 +720,7 @@ private fun OnboardingTextField(
             Text(
                 text = placeholder,
                 style = LatticeType.Body,
-                color = LatticeColors.TextTertiary
+                color = LatticeColors.TextSecondary
             )
         }
         BasicTextField(

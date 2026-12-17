@@ -58,9 +58,11 @@ native-library names are retained for compatibility; the product name is Lattice
 3. The protocol layer fragments the frame for the negotiated link budget.
 4. Android writes fragments through the active peer's serialized GATT queue.
 5. The recipient reassembles, authenticates, decrypts, and stores the message.
-6. A deterministic delivery receipt returns through the mesh.
+6. The recipient queues a deterministic delivery receipt and returns it on the
+   same BLE link whenever ingest delivers an acknowledgement-requiring message.
 7. The originating UI changes from awaiting receipt to **Delivered** only after
-   that acknowledgement arrives.
+   that acknowledgement arrives. The receipt also remains in the store for the
+   normal anti-entropy path if the immediate link write fails.
 
 ### Store-and-forward delivery
 
@@ -269,6 +271,11 @@ A receipt ID is derived from the acknowledged packet ID and the acknowledging
 node's hint. Repeated acknowledgement of the same packet does not create an
 unbounded stream of distinct receipt IDs, and simulations remain reproducible.
 
+Since v2.1.0, `onebit_mesh_node_on_bytes_received` also drains receipts addressed
+to the message sender and appends them to the same-link response. This keeps the
+wire format unchanged while removing the up-to-30-second delay caused by waiting
+for the next BloomSync exchange.
+
 ### Age and hop expiry
 
 A bundle expires after 24 hours or when its TTL reaches zero, whichever occurs
@@ -284,8 +291,8 @@ bundle on a rotating five-minute schedule, providing an eventual recovery path.
 
 | Layer | Responsibilities |
 | --- | --- |
-| Compose UI | Onboarding, chats and rich chat, contact/group info, groups, network, identity, settings, update controls, delivery states, and accessibility |
-| Foreground service | Node lifecycle, permissions-aware startup, scan/advertise restart, wake handling, peer state, MTU-sized fragmentation, and UI snapshots |
+| Compose UI | Onboarding, chats and rich chat, pin/clear/delete and message edit/delete actions, full-screen photos, contact/group info, groups, network, identity, settings, backup/restore, update controls, delivery states, and accessibility |
+| Foreground service | Node lifecycle, permissions-aware startup, scan/advertise restart, wake handling, peer state, MTU-sized fragmentation, immediate receipt emission, message notifications, profile broadcast, and UI snapshots |
 | BLE transport | Central and peripheral roles, GATT server/client, MTU negotiation, CCCD readiness, per-peer write serialization, and fragment reassembly at the FFI boundary |
 | JNA bridge | Native-library loading, C function bindings, byte-buffer ownership, and conversion to Kotlin models |
 | Rust mesh node | Identity, beacons, sealed messages, payload fragmentation/reassembly, bundle custody, receipts, synchronization, and routing |

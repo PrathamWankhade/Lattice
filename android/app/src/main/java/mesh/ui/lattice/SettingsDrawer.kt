@@ -63,7 +63,9 @@ fun SettingsDrawer(
     onThemeModeChange: (LatticeThemeMode) -> Unit = {},
     profile: LatticeProfile = LatticeProfile(),
     userId: String = "",
-    onOpenProfile: () -> Unit = {}
+    onOpenProfile: () -> Unit = {},
+    onBackup: () -> Unit = {},
+    onRestore: () -> Unit = {}
 ) {
     Column(
         modifier = Modifier
@@ -161,6 +163,24 @@ fun SettingsDrawer(
                 )
             }
             HairlineDivider(modifier = Modifier.padding(start = 40.dp))
+        }
+
+        Spacer(modifier = Modifier.height(24.dp))
+        SettingsSection(title = "BACKUP") {
+            SettingsAction(
+                glyph = LatticeGlyph.DOWNLOAD,
+                title = "Back up data",
+                subtitle = "Save profile, photos, chats and groups to a JSON file",
+                onClick = onBackup,
+                showChevron = true
+            )
+            SettingsAction(
+                glyph = LatticeGlyph.UPDATE,
+                title = "Restore backup",
+                subtitle = "Replace local Lattice data from a backup file",
+                onClick = onRestore,
+                showChevron = true
+            )
         }
 
         Spacer(modifier = Modifier.height(24.dp))

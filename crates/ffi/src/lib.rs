@@ -776,6 +776,18 @@ pub extern "C" fn onebit_mesh_node_on_bytes_received(
                     let ack: [u8; 16] = message.body[..16].try_into().expect("16-byte receipt");
                     inner.store.mark_message_confirmed(&ack);
                 }
+                // Send the acknowledgement immediately on the link that just
+                // delivered the message. Leaving it queued until the next
+                // BloomSync exchange delayed the sender's double tick by up
+                // to 30 seconds even though delivery had already happened.
+                if message.content_type != CONTENT_RECEIPT {
+                    let receipts = inner
+                        .router
+                        .take_receipts_for(message.sender.dest_hint(), now_s);
+                    for raw in receipts {
+                        out_frames.extend(fragment_link_frame(&raw));
+                    }
+                }
                 let kind = if message.content_type == CONTENT_RECEIPT { 1u8 } else { 0u8 };
                 inner.delivered_messages.push((
                     packet_id,
@@ -2814,8 +2826,8 @@ mod tests {
 
     #[test]
     fn direct_message_round_trip_is_persisted_and_confirmed() {
-        let (alice, alice_path) = file_node_seeded("rt-alice", 31);
-        let (bob, bob_path) = file_node_seeded("rt-bob", 41);
+        let (alice, alice_path) = file_node_seeded("rt-alice-immediate", 31);
+        let (bob, bob_path) = file_node_seeded("rt-bob-immediate", 41);
         let alice_pub = lock(alice).identity.public();
         let bob_pub = lock(bob).identity.public();
         let body = b"hello from note8";
@@ -2841,9 +2853,26 @@ mod tests {
         let frames = split_frames(&send_buf[..send_len as usize]);
         assert_eq!(frames.len(), 1, "one direct frame leaves the sender");
 
-        // Bob receives the text. The receipt is queued for the next sync.
+        // Bob receives the text and answers on the same link. The receipt must
+        // not wait for the periodic Bloom sync.
         let reply = feed_frames(bob, "AA:01", &frames);
-        assert!(reply.is_empty());
+        assert!(!reply.is_empty(), "the delivery receipt is returned immediately");
+        let confirmed_frames = feed_frames(alice, "BB:02", &reply);
+        assert!(confirmed_frames.is_empty(), "a receipt never acknowledges itself");
+
+        let mut immediate_ack_buf = vec![0u8; 64 * 1024];
+        let mut immediate_ack_len = immediate_ack_buf.len() as u32;
+        assert_eq!(
+            onebit_mesh_node_take_delivered(
+                alice,
+                immediate_ack_buf.as_mut_ptr(),
+                &mut immediate_ack_len,
+            ),
+            0
+        );
+        let immediate_ack = &immediate_ack_buf[..immediate_ack_len as usize];
+        assert_eq!(u32::from_le_bytes(immediate_ack[0..4].try_into().unwrap()), 1);
+        assert_eq!(immediate_ack[8], 1, "kind 1 = delivery receipt");
 
         let mut delivered_buf = vec![0u8; 64 * 1024];
         let mut delivered_len = delivered_buf.len() as u32;
@@ -2879,47 +2908,11 @@ mod tests {
             &bob_pub.ed25519[..],
             "the recipient is stored for thread rehydration"
         );
-        assert_eq!(alice_rows[4 + 16 + 32 + 32 + 1], 0, "not confirmed yet");
-
-        // Bob offers the receipt against Alice's Bloom summary. Deliver it and
-        // the outgoing row must flip to confirmed.
-        let summary = lock(alice).router.sync_summary().encode();
-        let hint = alice_pub.dest_hint();
-        let mut receipt_buf = vec![0u8; 64 * 1024];
-        let mut receipt_len = receipt_buf.len() as u32;
-        assert_eq!(
-            onebit_mesh_node_frames_for_peer(
-                bob,
-                hint.0.as_ptr(),
-                8,
-                summary.as_ptr(),
-                summary.len() as u32,
-                now_ms(),
-                64,
-                receipt_buf.as_mut_ptr(),
-                &mut receipt_len,
-            ),
-            0
-        );
-        let receipts = split_frames(&receipt_buf[..receipt_len as usize]);
-        assert!(!receipts.is_empty(), "the queued receipt is offered");
-        feed_frames(alice, "BB:02", &receipts);
-
-        let mut ack_buf = vec![0u8; 64 * 1024];
-        let mut ack_len = ack_buf.len() as u32;
-        assert_eq!(
-            onebit_mesh_node_take_delivered(alice, ack_buf.as_mut_ptr(), &mut ack_len),
-            0
-        );
-        let ack = &ack_buf[..ack_len as usize];
-        assert_eq!(u32::from_le_bytes(ack[0..4].try_into().unwrap()), 1);
-        assert_eq!(ack[8], 1, "kind 1 = delivery receipt");
-
-        let alice_rows = read_export(|buf, len| onebit_mesh_node_get_messages(alice, 100, buf, len));
+        // The immediate receipt above already confirmed the outgoing row.
         assert_eq!(
             alice_rows[4 + 16 + 32 + 32 + 1],
             1,
-            "the delivered receipt confirms the outgoing message"
+            "the immediate receipt confirms the outgoing message"
         );
 
         unsafe {

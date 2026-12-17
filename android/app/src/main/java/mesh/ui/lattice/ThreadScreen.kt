@@ -15,6 +15,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,6 +44,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -60,9 +63,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -111,9 +116,11 @@ fun ThreadScreen(
     carriersFor: (String) -> Int = { 0 },
     fragment: FragmentProgressInfo? = null,
     onOpenInfo: (() -> Unit)? = null,
+    onMessageDeletedLocally: (String) -> Unit = {},
     onNotice: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val haptics = rememberLatticeHaptics()
     val scope = rememberCoroutineScope()
     val mediaStore = remember(context) { LatticeMediaStore(context) }
@@ -132,7 +139,9 @@ fun ThreadScreen(
 
     var detailsExpanded by remember { mutableStateOf(false) }
     var draft by remember { mutableStateOf("") }
-    var reactionTarget by remember { mutableStateOf<UiMessage?>(null) }
+    var actionTarget by remember { mutableStateOf<UiMessage?>(null) }
+    var editingId by remember { mutableStateOf<String?>(null) }
+    var viewerPhoto by remember { mutableStateOf<LatticePayload.Content.Photo?>(null) }
     var reactions by remember { mutableStateOf(reactionStore.load()) }
     var cameraUri by remember { mutableStateOf<Uri?>(null) }
     var pendingLocationLive by remember { mutableStateOf(false) }
@@ -341,7 +350,9 @@ fun ThreadScreen(
     }
 
     val carrierCount = remember(messages.size, messages.lastOrNull()?.id) {
-        messages.lastOrNull { it.isOutgoing }?.let { carriersFor(it.id) } ?: 0
+        messages.lastOrNull {
+            it.isOutgoing && LatticePayload.isRenderable(it.body)
+        }?.let { carriersFor(it.id) } ?: 0
     }
 
     Box(modifier = modifier.fillMaxSize().imePadding()) {
@@ -499,7 +510,7 @@ fun ThreadScreen(
                         )
                         Spacer(modifier = Modifier.width(5.dp))
                         Text(
-                            text = "End-to-end encrypted • long-press a message to react",
+                            text = "End-to-end encrypted • long-press a message for actions",
                             style = LatticeType.Caption,
                             color = LatticeColors.TextTertiary,
                             maxLines = 1,
@@ -579,9 +590,10 @@ fun ThreadScreen(
                                         remoteReactions[message.id].orEmpty()
                                     ).distinct(),
                                 mediaStore = mediaStore,
+                                onOpenPhoto = { viewerPhoto = it },
                                 onLongPress = {
                                     haptics.lightImpact()
-                                    reactionTarget = message
+                                    actionTarget = message
                                 }
                             )
                         }
@@ -591,6 +603,11 @@ fun ThreadScreen(
 
             Composer(
                 draft = draft,
+                editing = editingId != null,
+                onCancelEdit = {
+                    editingId = null
+                    draft = ""
+                },
                 onDraftChange = { draft = it },
                 onPickGallery = { runCatching { galleryLauncher.launch("image/*") }.onFailure { onNotice("NO PHOTO PICKER AVAILABLE") } },
                 onPickCamera = { launchCamera() },
@@ -603,83 +620,198 @@ fun ThreadScreen(
                     val text = draft.trim()
                     if (text.isNotEmpty()) {
                         haptics.softTap()
-                        onSend(LatticePayload.encodeText(text))
+                        val target = editingId
+                        if (target != null) {
+                            onSend(
+                                LatticePayload.encode(
+                                    LatticePayload.Content.Edit(target, text)
+                                )
+                            )
+                            editingId = null
+                        } else {
+                            onSend(LatticePayload.encodeText(text))
+                        }
                         draft = ""
                     }
                 }
             )
         }
 
-        // Long-press reaction picker. Local reactions survive restarts and are
-        // keyed to the message id, so group and direct threads behave the same.
-        reactionTarget?.let { target ->
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(LatticeColors.Scrim.copy(alpha = 0.34f))
-                    .clickable { reactionTarget = null }
-            )
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(horizontal = 18.dp)
-                    .padding(bottom = 94.dp)
-                    .fillMaxWidth()
-                    .latticeSurface(shape = LatticeShapes.Card, color = LatticeColors.Panel)
-                    .clickable(enabled = false) {}
-                    .padding(horizontal = 12.dp, vertical = 12.dp)
-            ) {
-                Text(
-                    text = "REACT TO MESSAGE",
-                    style = LatticeType.MonoLabel.copy(fontSize = 9.sp, letterSpacing = 1.1.sp),
-                    color = LatticeColors.TextTertiary
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    LatticeEmojiCatalog.reactions.forEach { emoji ->
-                        val existing = reactions[target.id].orEmpty()
-                        val selected = emoji in existing
-                        Box(
-                            modifier = Modifier
-                                .size(34.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (selected) LatticeColors.AccentGhost else Color.Transparent
-                                )
-                                .clickable {
-                                    haptics.lightImpact()
-                                    val existing = reactions[target.id].orEmpty()
-                                    val adding = emoji !in existing
-                                    reactions = reactionStore.toggle(target.id, emoji)
-                                    onSend(
-                                        LatticePayload.encode(
-                                            LatticePayload.Content.Reaction(
-                                                targetId = target.id,
-                                                emoji = emoji,
-                                                removed = !adding
-                                            )
-                                        )
-                                    )
-                                    reactionTarget = null
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(text = emoji, fontSize = 22.sp)
-                        }
+        // Long-press actions live in their own composable to keep this screen
+        // within the Android verifier's method-size limits.
+        actionTarget?.let { target ->
+            MessageActionSheet(
+                target = target,
+                reactions = reactions[target.id].orEmpty(),
+                onDismiss = { actionTarget = null },
+                onReaction = { emoji ->
+                    haptics.lightImpact()
+                    val adding = emoji !in reactions[target.id].orEmpty()
+                    reactions = reactionStore.toggle(target.id, emoji)
+                    onSend(
+                        LatticePayload.encode(
+                            LatticePayload.Content.Reaction(
+                                targetId = target.id,
+                                emoji = emoji,
+                                removed = !adding
+                            )
+                        )
+                    )
+                    actionTarget = null
+                },
+                onCopy = {
+                    val text = (
+                        LatticePayload.decode(target.body) as? LatticePayload.Content.Text
+                        )?.text
+                    val copyText = text ?: LatticePayload.preview(target.body)
+                    if (!copyText.isNullOrBlank()) {
+                        clipboard.setText(AnnotatedString(copyText))
+                        onNotice("MESSAGE COPIED")
                     }
+                    actionTarget = null
+                },
+                onEdit = { text ->
+                    editingId = target.id
+                    draft = text
+                    actionTarget = null
+                },
+                onDelete = {
+                    if (target.isOutgoing) {
+                        onSend(
+                            LatticePayload.encode(
+                                LatticePayload.Content.Delete(target.id)
+                            )
+                        )
+                    }
+                    onMessageDeletedLocally(target.id)
+                    actionTarget = null
                 }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Tap the same emoji again to remove it.",
-                    style = LatticeType.Caption.copy(fontSize = 10.5.sp),
-                    color = LatticeColors.TextTertiary
-                )
+            )
+        }
+
+        viewerPhoto?.let { photo ->
+            PhotoViewerDialog(
+                photo = photo,
+                mediaStore = mediaStore,
+                onDismiss = { viewerPhoto = null }
+            )
+        }
+    }
+}
+
+@Composable
+private fun MessageActionSheet(
+    target: UiMessage,
+    reactions: List<String>,
+    onDismiss: () -> Unit,
+    onReaction: (String) -> Unit,
+    onCopy: () -> Unit,
+    onEdit: (String) -> Unit,
+    onDelete: () -> Unit
+) {
+    val text = (
+        LatticePayload.decode(target.body) as? LatticePayload.Content.Text
+        )?.text
+    Box(modifier = Modifier.fillMaxSize()) {
+    Box(
+        modifier = Modifier
+            .matchParentSize()
+            .background(LatticeColors.Scrim.copy(alpha = 0.34f))
+            .clickable(onClick = onDismiss)
+    )
+    Column(
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .padding(horizontal = 18.dp)
+            .padding(bottom = 94.dp)
+            .fillMaxWidth()
+            .latticeSurface(shape = LatticeShapes.Card, color = LatticeColors.Panel)
+            .clickable(enabled = false) {}
+            .padding(horizontal = 12.dp, vertical = 12.dp)
+    ) {
+        Text(
+            text = "MESSAGE ACTIONS",
+            style = LatticeType.MonoLabel.copy(fontSize = 9.sp, letterSpacing = 1.1.sp),
+            color = LatticeColors.TextTertiary
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            LatticeEmojiCatalog.reactions.forEach { emoji ->
+                val selected = emoji in reactions
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (selected) LatticeColors.AccentGhost else Color.Transparent
+                        )
+                        .clickable { onReaction(emoji) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(text = emoji, fontSize = 22.sp)
+                }
             }
         }
+        Spacer(modifier = Modifier.height(8.dp))
+        HairlineDivider()
+        Spacer(modifier = Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            MessageActionButton("Copy", Modifier.weight(1f), onClick = onCopy)
+            if (target.isOutgoing && text != null) {
+                MessageActionButton("Edit", Modifier.weight(1f)) { onEdit(text) }
+            }
+            MessageActionButton("Delete", Modifier.weight(1f), danger = true, onClick = onDelete)
+        }
+        Text(
+            text = "Delete removes it on both devices for sent messages; " +
+                "reaction taps toggle locally and for the peer.",
+            style = LatticeType.Caption.copy(fontSize = 10.sp),
+            color = LatticeColors.TextTertiary
+        )
+    }
+    }
+}
+
+@Composable
+private fun MessageActionButton(
+    label: String,
+    modifier: Modifier = Modifier,
+    danger: Boolean = false,
+    onClick: () -> Unit
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val tone = if (danger) LatticeColors.Danger else LatticeColors.Accent
+    Box(
+        modifier = modifier
+            .clip(LatticeShapes.Button)
+            .background(
+                if (pressed) tone.copy(alpha = 0.16f)
+                else LatticeColors.SurfaceHigh
+            )
+            .clickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = LatticeType.Caption.copy(
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold
+            ),
+            color = tone
+        )
     }
 }
 
@@ -694,6 +826,7 @@ private fun MessageBubble(
     nodeConnected: Boolean = false,
     reactions: List<String> = emptyList(),
     mediaStore: LatticeMediaStore,
+    onOpenPhoto: (LatticePayload.Content.Photo) -> Unit = {},
     onLongPress: () -> Unit
 ) {
     val context = LocalContext.current
@@ -793,7 +926,8 @@ private fun MessageBubble(
                     is LatticePayload.Content.Photo -> {
                         ChatPhotoContent(
                             mediaStore = mediaStore,
-                            content = content
+                            content = content,
+                            onClick = { onOpenPhoto(content) }
                         )
                     }
 
@@ -821,7 +955,10 @@ private fun MessageBubble(
                     }
 
                     is LatticePayload.Content.LiveUpdate,
-                    is LatticePayload.Content.Reaction -> Unit
+                    is LatticePayload.Content.Reaction,
+                    is LatticePayload.Content.Edit,
+                    is LatticePayload.Content.Delete,
+                    is LatticePayload.Content.Profile -> Unit
                 }
                 // Time and a plain-language delivery state stay inside the
                 // bubble. Expiry and relay telemetry live in Message details.
@@ -1056,6 +1193,8 @@ private fun StatusArc(color: Color, modifier: Modifier = Modifier) {
 @Composable
 private fun Composer(
     draft: String,
+    editing: Boolean = false,
+    onCancelEdit: () -> Unit = {},
     onDraftChange: (String) -> Unit,
     onPickGallery: () -> Unit,
     onPickCamera: () -> Unit,
@@ -1080,6 +1219,24 @@ private fun Composer(
 
     Column(modifier = Modifier.fillMaxWidth().background(LatticeColors.Canvas)) {
         HairlineDivider()
+
+        AnimatedVisibility(visible = editing) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(LatticeColors.AccentGhost)
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "EDITING MESSAGE",
+                    style = LatticeType.MonoLabel.copy(fontSize = 9.sp, letterSpacing = 1.sp),
+                    color = LatticeColors.Accent,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = onCancelEdit) { Text("Cancel") }
+            }
+        }
 
         AnimatedVisibility(visible = panel == ComposerPanel.ATTACH) {
             AttachTray(

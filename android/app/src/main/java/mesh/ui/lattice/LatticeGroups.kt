@@ -43,7 +43,9 @@ data class GroupChatSummary(
     val memberCount: Int,
     val carriers: Int,
     val latest: UiMessage?,
-    val memberNames: List<String> = emptyList()
+    val memberNames: List<String> = emptyList(),
+    /** Includes reactions and edit/delete controls for inbox ordering. */
+    val latestActivity: UiMessage? = latest
 )
 
 /** Small SharedPreferences-backed store for local groups and their chats. */

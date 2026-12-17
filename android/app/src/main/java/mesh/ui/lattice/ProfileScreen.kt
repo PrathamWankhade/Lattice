@@ -409,7 +409,14 @@ private fun ProfileTextField(
             .padding(horizontal = 14.dp, vertical = 13.dp)
     ) {
         if (value.isEmpty()) {
-            Text(text = placeholder, style = LatticeType.Body, color = LatticeColors.TextTertiary)
+            // Dark-theme placeholders used the tertiary grey (#5D5D66), which
+            // reads as black against the #0B0B0E field. Secondary grey keeps
+            // the hint legible without competing with typed text.
+            Text(
+                text = placeholder,
+                style = LatticeType.Body,
+                color = LatticeColors.TextSecondary
+            )
         }
         BasicTextField(
             value = value,

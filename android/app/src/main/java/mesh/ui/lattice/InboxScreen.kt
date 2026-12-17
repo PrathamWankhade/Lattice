@@ -4,6 +4,8 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -27,7 +29,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.border
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +58,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import mesh.transport.LiveNode
 import mesh.transport.UiMessage
+import mesh.ui.bytesToHex
 import kotlin.math.roundToInt
 
 /**
@@ -63,6 +68,7 @@ import kotlin.math.roundToInt
  * plain-language delivery state. Rows are separated by hairlines rather than
  * nested cards, and packet telemetry stays in the thread's Message details.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun InboxScreen(
     nodes: List<LiveNode>,
@@ -76,9 +82,26 @@ fun InboxScreen(
     onRouteCheck: (LiveNode) -> Unit,
     onIsolate: (LiveNode) -> Unit,
     onOpenRadar: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    threadMeta: Map<String, LatticeThreadMeta> = emptyMap(),
+    onOpenNodeInfo: (LiveNode) -> Unit = {},
+    onOpenGroupInfo: (String) -> Unit = {},
+    onToggleNodePin: (LiveNode) -> Unit = {},
+    onToggleGroupPin: (String) -> Unit = {},
+    onClearNode: (LiveNode) -> Unit = {},
+    onClearGroup: (String) -> Unit = {},
+    onDeleteNode: (LiveNode) -> Unit = {},
+    onDeleteGroup: (String) -> Unit = {}
 ) {
-    val filtered = remember(nodes, search) {
+    fun nodeActivity(node: LiveNode): UiMessage? {
+        val key = bytesToHex(node.peerEd)
+        val cleared = threadMeta[LatticeChatMetaStore.nodeKey(key)]?.clearedAtMs ?: 0L
+        return messages.lastOrNull {
+            it.senderEd.contentEquals(node.peerEd) && it.timestampMs > cleared &&
+                LatticePayload.activityPreview(it.body) != null
+        }
+    }
+    val searched = remember(nodes, search) {
         if (search.isBlank()) {
             nodes
         } else {
@@ -89,17 +112,33 @@ fun InboxScreen(
             }
         }
     }
-    val filteredGroups = remember(groups, search) {
-        if (search.isBlank()) {
-            groups
-        } else {
-            groups.filter { group ->
-                group.name.contains(search, ignoreCase = true) ||
-                    group.latest?.body?.contains(search, ignoreCase = true) == true ||
-                    group.memberNames.any { it.contains(search, ignoreCase = true) }
-            }
+    val filtered = searched.filter { node ->
+        val meta = threadMeta[LatticeChatMetaStore.nodeKey(bytesToHex(node.peerEd))]
+            ?: LatticeThreadMeta()
+        meta.deletedAtMs == 0L || (nodeActivity(node)?.timestampMs ?: 0L) > meta.deletedAtMs
+    }.sortedWith(
+        compareByDescending<LiveNode> {
+            threadMeta[LatticeChatMetaStore.nodeKey(bytesToHex(it.peerEd))]?.pinned == true
+        }.thenByDescending { nodeActivity(it)?.timestampMs ?: 0L }
+    )
+    val filteredGroups = groups.filter { group ->
+        val matches = search.isBlank() || group.name.contains(search, ignoreCase = true) ||
+            group.latestActivity?.body?.contains(search, ignoreCase = true) == true ||
+            group.memberNames.any { it.contains(search, ignoreCase = true) }
+        val meta = threadMeta[LatticeChatMetaStore.groupKey(group.id)] ?: LatticeThreadMeta()
+        val activity = group.latestActivity?.takeIf { it.timestampMs > meta.clearedAtMs }
+        matches && (meta.deletedAtMs == 0L || (activity?.timestampMs ?: 0L) > meta.deletedAtMs)
+    }.sortedWith(
+        compareByDescending<GroupChatSummary> {
+            threadMeta[LatticeChatMetaStore.groupKey(it.id)]?.pinned == true
+        }.thenByDescending {
+            it.latestActivity?.takeIf { activity ->
+                activity.timestampMs > (threadMeta[LatticeChatMetaStore.groupKey(it.id)]?.clearedAtMs ?: 0L)
+            }?.timestampMs ?: 0L
         }
-    }
+    )
+    var nodeActions by remember { mutableStateOf<LiveNode?>(null) }
+    var groupActions by remember { mutableStateOf<GroupChatSummary?>(null) }
 
     val directPeers = nodes.count { it.connected }
     val nearbyPeers = nodes.count { it.hasLiveSignal }
@@ -127,7 +166,10 @@ fun InboxScreen(
                 ) { group ->
                     GroupRow(
                         group = group,
-                        onOpen = { onOpenGroup(group.id) }
+                        pinned = threadMeta[LatticeChatMetaStore.groupKey(group.id)]?.pinned == true,
+                        clearedAtMs = threadMeta[LatticeChatMetaStore.groupKey(group.id)]?.clearedAtMs ?: 0L,
+                        onOpen = { onOpenGroup(group.id) },
+                        onLongPress = { groupActions = group }
                     )
                 }
 
@@ -144,13 +186,83 @@ fun InboxScreen(
                             onOpen = onOpenNode,
                             onPing = onPing,
                             onRouteCheck = onRouteCheck,
-                            onIsolate = onIsolate
+                            onIsolate = onIsolate,
+                            pinned = threadMeta[
+                                LatticeChatMetaStore.nodeKey(bytesToHex(node.peerEd))
+                            ]?.pinned == true,
+                            clearedAtMs = threadMeta[
+                                LatticeChatMetaStore.nodeKey(bytesToHex(node.peerEd))
+                            ]?.clearedAtMs ?: 0L,
+                            onLongPress = { nodeActions = node }
                         )
                     }
                 }
             }
         }
+
+        nodeActions?.let { node ->
+            val key = LatticeChatMetaStore.nodeKey(bytesToHex(node.peerEd))
+            ChatActionsDialog(
+                title = node.nickname,
+                infoLabel = "Contact info",
+                pinned = threadMeta[key]?.pinned == true,
+                onDismiss = { nodeActions = null },
+                onInfo = { onOpenNodeInfo(node) },
+                onTogglePin = { onToggleNodePin(node) },
+                onClear = { onClearNode(node) },
+                onDelete = { onDeleteNode(node) }
+            )
+        }
+        groupActions?.let { group ->
+            val key = LatticeChatMetaStore.groupKey(group.id)
+            ChatActionsDialog(
+                title = group.name,
+                infoLabel = "Group info",
+                pinned = threadMeta[key]?.pinned == true,
+                onDismiss = { groupActions = null },
+                onInfo = { onOpenGroupInfo(group.id) },
+                onTogglePin = { onToggleGroupPin(group.id) },
+                onClear = { onClearGroup(group.id) },
+                onDelete = { onDeleteGroup(group.id) }
+            )
+        }
     }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun ChatActionsDialog(
+    title: String,
+    infoLabel: String,
+    pinned: Boolean,
+    onDismiss: () -> Unit,
+    onInfo: () -> Unit,
+    onTogglePin: () -> Unit,
+    onClear: () -> Unit,
+    onDelete: () -> Unit
+) {
+    fun run(action: () -> Unit) {
+        onDismiss()
+        action()
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column {
+                TextButton(onClick = { run(onInfo) }) { Text(infoLabel) }
+                TextButton(onClick = { run(onTogglePin) }) {
+                    Text(if (pinned) "Unpin chat" else "Pin chat")
+                }
+                TextButton(onClick = { run(onClear) }) { Text("Clear chat history") }
+                TextButton(onClick = { run(onDelete) }) {
+                    Text("Delete chat", color = LatticeColors.Danger)
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -247,12 +359,16 @@ private fun SearchField(value: String, onValueChange: (String) -> Unit) {
  * label reads as a decoration rather than as a gauge. Both the rule and the
  * label sit in the text column, so they read as one measurement.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GroupRow(
     group: GroupChatSummary,
-    onOpen: () -> Unit
+    pinned: Boolean,
+    clearedAtMs: Long,
+    onOpen: () -> Unit,
+    onLongPress: () -> Unit
 ) {
-    val latest = group.latest
+    val latest = group.latestActivity?.takeIf { it.timestampMs > clearedAtMs }
     val expected = group.memberCount.coerceAtLeast(1)
     val held = group.carriers.coerceIn(0, expected)
     val progress = if (latest != null) held.toFloat() / expected.toFloat() else 0f
@@ -272,10 +388,18 @@ private fun GroupRow(
             .fillMaxWidth()
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .background(LatticeColors.Canvas)
-            .clickable(interactionSource = interaction, indication = null) {
-                haptics.lightImpact()
-                onOpen()
-            }
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = {
+                    haptics.lightImpact()
+                    onOpen()
+                },
+                onLongClick = {
+                    haptics.lightImpact()
+                    onLongPress()
+                }
+            )
     ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
@@ -299,6 +423,16 @@ private fun GroupRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                    if (pinned) {
+                        Spacer(modifier = Modifier.width(5.dp))
+                        LatticeIcon(
+                            glyph = LatticeGlyph.PIN,
+                            contentDescription = "Pinned chat",
+                            tint = LatticeColors.Accent,
+                            gradient = false,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
                     if (latest != null) {
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
@@ -311,7 +445,7 @@ private fun GroupRow(
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = latest?.let {
-                        val summary = LatticePayload.preview(it.body) ?: "Updated live location"
+                        val summary = LatticePayload.activityPreview(it.body) ?: "Updated live location"
                         (if (it.isOutgoing) "You: " else "") + summary
                     } ?: "No messages yet · tap to start the group chat",
                     style = LatticeType.BodySecondary,
@@ -379,7 +513,10 @@ private fun SwipeRevealNodeRow(
     onOpen: (LiveNode) -> Unit,
     onPing: (LiveNode) -> Unit,
     onRouteCheck: (LiveNode) -> Unit,
-    onIsolate: (LiveNode) -> Unit
+    onIsolate: (LiveNode) -> Unit,
+    pinned: Boolean,
+    clearedAtMs: Long,
+    onLongPress: () -> Unit
 ) {
     val density = LocalDensity.current
     val revealPx = with(density) { RevealWidth.toPx() }
@@ -447,7 +584,14 @@ private fun SwipeRevealNodeRow(
                     )
                 }
         ) {
-            NodeRow(node = node, messages = messages, onClick = { onOpen(node) })
+            NodeRow(
+                node = node,
+                messages = messages,
+                pinned = pinned,
+                clearedAtMs = clearedAtMs,
+                onClick = { onOpen(node) },
+                onLongPress = onLongPress
+            )
         }
     }
 }
@@ -477,8 +621,16 @@ private fun SwipeAction(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun NodeRow(node: LiveNode, messages: List<UiMessage>, onClick: () -> Unit) {
+private fun NodeRow(
+    node: LiveNode,
+    messages: List<UiMessage>,
+    pinned: Boolean,
+    clearedAtMs: Long,
+    onClick: () -> Unit,
+    onLongPress: () -> Unit
+) {
     val tone = when {
         node.connected -> LatticeColors.Accent
         node.hasLiveSignal -> LatticeColors.AccentSoft
@@ -501,12 +653,18 @@ private fun NodeRow(node: LiveNode, messages: List<UiMessage>, onClick: () -> Un
         }
     }
 
-    val nodeMessages = remember(messages, node.peerEd) {
+    val nodeMessages = remember(messages, node.peerEd, clearedAtMs) {
         if (node.peerEd.isEmpty()) emptyList()
-        else messages.filter { it.senderEd.contentEquals(node.peerEd) }
+        else messages.filter {
+            it.senderEd.contentEquals(node.peerEd) && it.timestampMs > clearedAtMs
+        }
     }
-    val latest = nodeMessages.lastOrNull()
-    val latestOutgoing = nodeMessages.lastOrNull { it.isOutgoing }
+    val latest = nodeMessages.lastOrNull {
+        LatticePayload.activityPreview(it.body) != null
+    }
+    val latestOutgoing = nodeMessages.lastOrNull {
+        it.isOutgoing && LatticePayload.isRenderable(it.body)
+    }
     val delivery = latestOutgoing?.let {
         when {
             it.confirmed -> DeliveryState.DELIVERED
@@ -516,7 +674,7 @@ private fun NodeRow(node: LiveNode, messages: List<UiMessage>, onClick: () -> Un
         }
     }
     val preview = latest?.let {
-        val summary = LatticePayload.preview(it.body) ?: "Updated live location"
+        val summary = LatticePayload.activityPreview(it.body) ?: "Updated live location"
         (if (it.isOutgoing) "You: " else "") + summary
     } ?: if (node.connected) "Connected and ready to message" else "Available through store-and-forward"
 
@@ -525,10 +683,18 @@ private fun NodeRow(node: LiveNode, messages: List<UiMessage>, onClick: () -> Un
             .fillMaxWidth()
             .graphicsLayer { scaleX = scale; scaleY = scale }
             .background(LatticeColors.Canvas)
-            .clickable(interactionSource = interaction, indication = null) {
-                haptics.lightImpact()
-                onClick()
-            }
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = {
+                    haptics.lightImpact()
+                    onClick()
+                },
+                onLongClick = {
+                    haptics.lightImpact()
+                    onLongPress()
+                }
+            )
     ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(vertical = 15.dp),
@@ -550,6 +716,16 @@ private fun NodeRow(node: LiveNode, messages: List<UiMessage>, onClick: () -> Un
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                    if (pinned) {
+                        Spacer(modifier = Modifier.width(5.dp))
+                        LatticeIcon(
+                            glyph = LatticeGlyph.PIN,
+                            contentDescription = "Pinned chat",
+                            tint = LatticeColors.Accent,
+                            gradient = false,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
                     if (node.trustLevel >= 2) {
                         Spacer(modifier = Modifier.width(4.dp))
                         LatticeIcon(
