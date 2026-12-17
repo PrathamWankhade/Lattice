@@ -79,6 +79,7 @@ import mesh.transport.QueuedBundleInfo
 import mesh.transport.TransmissionLogEntry
 import mesh.transport.UiMessage
 import mesh.ui.bytesToHex
+import mesh.ui.hexToBytes
 
 /**
  * One entry on the real navigation stack. The primary tab shell stays at the
@@ -119,7 +120,9 @@ fun LatticeApp(
     onThemeModeChange: (LatticeThemeMode) -> Unit = {},
     updateManifestUrl: String = "",
     openPeerHex: String? = null,
-    onOpenPeerHandled: () -> Unit = {}
+    onOpenPeerHandled: () -> Unit = {},
+    openGroupId: String? = null,
+    onOpenGroupHandled: () -> Unit = {}
 ) {
     val now = remember { System.currentTimeMillis() }
     val demoNodes = remember {
@@ -365,6 +368,7 @@ fun LatticeApp(
     var profile by remember { mutableStateOf(profileStore.load()) }
     val identityKey = if (demo) demoIdentity else service?.identityState?.value ?: ByteArray(0)
     val userId = remember(identityKey) { LatticeUserId.of(identityKey) }
+    val selfKey = bytesToHex(identityKey)
     val updater = remember(updateManifestUrl) { LatticeUpdater(context, updateManifestUrl) }
     DisposableEffect(updater) {
         onDispose { updater.dispose() }
@@ -386,7 +390,13 @@ fun LatticeApp(
             userId = userId,
             onComplete = { saved ->
                 profile = saved
-                if (!demo) service?.broadcastProfile(saved.displayName, saved.about)
+                if (!demo) {
+                    service?.broadcastProfile(
+                        saved.displayName,
+                        saved.about,
+                        LatticeAvatarTransport.encode(saved.photoPath)
+                    )
+                }
                 haptics.softTap()
             }
         )
@@ -399,7 +409,21 @@ fun LatticeApp(
     val chatMetaStore = remember { LatticeChatMetaStore(context) }
     var threadMeta by remember { mutableStateOf(chatMetaStore.snapshot()) }
     val reactionStore = remember { LatticeReactionStore(context) }
+    val peerProfileStore = remember { LatticePeerProfileStore(context) }
+    // The service writes peer avatars; watch its counter so contact info and
+    // chat headers refresh when a photo arrives (even from the background).
+    val peerAvatarTick = service?.peerAvatarState?.value
     var notice by remember { mutableStateOf<String?>(null) }
+
+    // The service recreates member-side groups from incoming group-chat
+    // envelopes; reload whenever it reports a change so they appear live.
+    val groupInboxTick = service?.groupInboxState?.value
+    LaunchedEffect(groupInboxTick, demo) {
+        if (!demo && service != null) {
+            groups = groupStore.loadGroups()
+            groupMessages = groupStore.loadMessages()
+        }
+    }
 
     fun refreshThreadMeta() {
         threadMeta = chatMetaStore.snapshot()
@@ -574,6 +598,23 @@ fun LatticeApp(
         onOpenPeerHandled()
     }
 
+    // A group notification deep link waits until the service has recreated the
+    // member-side group, then opens that group's thread exactly once.
+    LaunchedEffect(openGroupId, groups) {
+        val groupId = openGroupId ?: return@LaunchedEffect
+        val group = groups.firstOrNull { it.id == groupId } ?: return@LaunchedEffect
+        if (!demo) {
+            val key = LatticeChatMetaStore.groupKey(group.id)
+            if (threadMeta[key]?.deletedAtMs != 0L) {
+                chatMetaStore.restoreThread(key)
+                refreshThreadMeta()
+            }
+        }
+        tab = LatticeTab.CHATS
+        openGroup(group.id)
+        onOpenGroupHandled()
+    }
+
     fun keyOf(node: LiveNode): String = bytesToHex(node.peerEd)
 
     val groupUiMessages: Map<String, List<UiMessage>> = remember(
@@ -602,7 +643,7 @@ fun LatticeApp(
                             messages.any { message ->
                                 message.isOutgoing &&
                                     message.senderEd.contentEquals(target.peerEd) &&
-                                    message.body == saved.body &&
+                                    LatticePayload.innerBody(message.body) == saved.body &&
                                     message.timestampMs >= saved.timestampMs - 1_500L &&
                                     message.confirmed
                             }
@@ -611,7 +652,11 @@ fun LatticeApp(
                 }
                 UiMessage(
                     id = saved.id,
-                    senderEd = demoIdentity,
+                    senderEd = if (!saved.isOutgoing && !saved.senderKey.isNullOrBlank()) {
+                        hexToBytes(saved.senderKey)
+                    } else {
+                        demoIdentity
+                    },
                     body = saved.body,
                     isOutgoing = saved.isOutgoing,
                     confirmed = confirmed,
@@ -622,14 +667,14 @@ fun LatticeApp(
     }
 
     val groupSummaries: List<GroupChatSummary> = remember(
-        groups, groupUiMessages, nodes, messages, demo, threadMeta
+        groups, groupUiMessages, nodes, messages, demo, threadMeta, selfKey
     ) {
         groups.map { group ->
             val meta = threadMeta[LatticeChatMetaStore.groupKey(group.id)] ?: LatticeThreadMeta()
             val conversation = groupUiMessages[group.id]
                 .orEmpty()
                 .filter { it.timestampMs > meta.clearedAtMs }
-            val expected = (if (group.memberKeys.isEmpty()) nodes.size else group.memberKeys.size) + 1
+            val expected = latticeGroupMemberCount(group, selfKey, nodes.size)
             val memberCount = expected.coerceAtLeast(1)
             val targets = if (group.memberKeys.isEmpty()) {
                 nodes.filter { it.connected }
@@ -663,7 +708,7 @@ fun LatticeApp(
                         messages.any { message ->
                             message.isOutgoing &&
                                 message.senderEd.contentEquals(target.peerEd) &&
-                                message.body == latest.body &&
+                                LatticePayload.innerBody(message.body) == latest.body &&
                                 message.timestampMs >= latest.timestampMs - 1_500L &&
                                 message.confirmed
                         }
@@ -743,6 +788,24 @@ fun LatticeApp(
 
     fun sendGroupMessage(group: LatticeGroup, text: String): Boolean {
         val nowMs = System.currentTimeMillis()
+        val myKey = bytesToHex(identityKey)
+        val senderName = profile.displayName.trim().ifEmpty { "Lattice user" }
+        // The wire has no group envelope, so carry the group identity and full
+        // member list (including the creator) inside each direct copy. Members
+        // use it to recreate the group and route the message into the group
+        // thread instead of the personal chat.
+        val memberKeys = (group.memberKeys + myKey)
+            .filter { it.isNotBlank() }
+            .distinct()
+        val envelope = LatticePayload.encode(
+            LatticePayload.Content.GroupChat(
+                groupId = group.id,
+                groupName = group.name,
+                members = memberKeys,
+                senderName = senderName,
+                body = text
+            )
+        )
         val selectedTargets = if (group.memberKeys.isEmpty()) {
             nodes.filter { it.connected }.ifEmpty { nodes.take(1) }
         } else {
@@ -763,7 +826,7 @@ fun LatticeApp(
             if (sendable.isEmpty()) return false
             var any = false
             for (target in sendable) {
-                any = sendToNode(target, text) || any
+                any = sendToNode(target, envelope) || any
             }
             ok = any
             willConfirm = false
@@ -777,7 +840,9 @@ fun LatticeApp(
             body = text,
             isOutgoing = true,
             confirmed = false,
-            timestampMs = nowMs
+            timestampMs = nowMs,
+            senderKey = myKey,
+            senderName = senderName
         )
         groupMessages = groupMessages + message
         groupStore.saveMessages(groupMessages)
@@ -862,6 +927,7 @@ fun LatticeApp(
 
     val currentScreenKey by rememberUpdatedState(screenKey)
     val currentActiveNode by rememberUpdatedState(activeNode)
+    val currentActiveGroupId by rememberUpdatedState(activeGroupId)
     val lifecycleOwner = LocalLifecycleOwner.current
     var appResumed by remember {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
@@ -884,22 +950,35 @@ fun LatticeApp(
         val previousFilter = svc?.incomingNotificationFilter
         if (svc != null) {
             svc.incomingMessageListener = { message ->
-                if (currentAppResumed && currentScreenKey == "node" &&
-                    currentActiveNode?.peerEd?.contentEquals(message.senderEd) == true
-                ) {
+                val content = LatticePayload.decode(message.body)
+                val viewingSource = when (content) {
+                    is LatticePayload.Content.GroupChat ->
+                        currentScreenKey == "group" &&
+                            currentActiveGroupId == content.groupId
+                    else ->
+                        currentScreenKey == "node" &&
+                            currentActiveNode?.peerEd?.contentEquals(message.senderEd) == true
+                }
+                if (currentAppResumed && viewingSource) {
                     if (!demo) svc.dismissMessageNotification(message.id)
                 }
             }
             svc.incomingNotificationFilter = { message ->
                 val content = LatticePayload.decode(message.body)
-                val control = content is LatticePayload.Content.Profile ||
+                val alwaysQuiet = content is LatticePayload.Content.Profile ||
                     content is LatticePayload.Content.Reaction ||
                     content is LatticePayload.Content.Edit ||
                     content is LatticePayload.Content.Delete ||
                     content is LatticePayload.Content.LiveUpdate
-                val inOpenThread = currentAppResumed && currentScreenKey == "node" &&
-                    currentActiveNode?.peerEd?.contentEquals(message.senderEd) == true
-                inOpenThread && !control
+                val inOpenThread = when (content) {
+                    is LatticePayload.Content.GroupChat ->
+                        currentScreenKey == "group" &&
+                            currentActiveGroupId == content.groupId
+                    else ->
+                        currentScreenKey == "node" &&
+                            currentActiveNode?.peerEd?.contentEquals(message.senderEd) == true
+                }
+                !alwaysQuiet && currentAppResumed && inOpenThread
             }
         }
         onDispose {
@@ -1057,6 +1136,10 @@ fun LatticeApp(
                                 onOpenSettings = {
                                     haptics.softTap()
                                     push(LatticeDestination.Settings)
+                                },
+                                onRefresh = {
+                                    if (!demo) service?.refreshNodes()
+                                    onRefreshRequest()
                                 },
                                 threadMeta = threadMeta,
                                 onOpenNodeInfo = { node -> push(LatticeDestination.ContactInfo(node)) },
@@ -1341,7 +1424,13 @@ fun LatticeApp(
                     store = profileStore,
                     onSaved = { saved ->
                         profile = saved
-                        if (!demo) service?.broadcastProfile(saved.displayName, saved.about)
+                        if (!demo) {
+                            service?.broadcastProfile(
+                                saved.displayName,
+                                saved.about,
+                                LatticeAvatarTransport.encode(saved.photoPath)
+                            )
+                        }
                         pop()
                         notice = "PROFILE SAVED • NAME UPDATED"
                     },
@@ -1359,6 +1448,11 @@ fun LatticeApp(
                     }.orEmpty()
                     val contactProfile = contactNode?.let { node ->
                         peerProfiles[bytesToHex(node.peerEd)]
+                    }
+                    val peerAvatarPath = remember(peerAvatarTick, contactNode) {
+                        contactNode?.let {
+                            peerProfileStore.fileFor(bytesToHex(it.peerEd))?.absolutePath
+                        }
                     }
                     val safety = when {
                         contactNode == null -> ByteArray(0)
@@ -1394,6 +1488,7 @@ fun LatticeApp(
                             ?: "Unknown contact",
                         about = contactProfile?.about?.takeIf { it.isNotBlank() }
                             ?: "Available on the Lattice mesh",
+                        photoPath = peerAvatarPath,
                         safetyNumber = safety,
                         messageCount = contactVisible.size,
                         mediaCount = contactVisible.count { msg ->
@@ -1436,9 +1531,7 @@ fun LatticeApp(
                     } else {
                         nodes.filter { keyOf(it) in group.memberKeys }
                     }
-                    val totalMembers = (
-                        if (isMeshBroadcast) nodes.size else group.memberKeys.size
-                        ) + 1
+                    val totalMembers = latticeGroupMemberCount(group, selfKey, nodes.size)
                     GroupInfoScreen(
                         groupName = group.name,
                         groupId = group.id,
@@ -1457,9 +1550,11 @@ fun LatticeApp(
 
                 else -> {
                     val resolveSender: (ByteArray) -> String? = { ed ->
-                        nodes.firstOrNull {
-                            it.peerEd.isNotEmpty() && it.peerEd.contentEquals(ed)
-                        }?.nickname
+                        val hex = bytesToHex(ed)
+                        peerProfiles[hex]?.displayName?.takeIf { it.isNotBlank() }
+                            ?: nodes.firstOrNull {
+                                it.peerEd.isNotEmpty() && it.peerEd.contentEquals(ed)
+                            }?.nickname
                     }
                     val carriersFor: (String) -> Int = { id ->
                         if (demo) {
@@ -1482,13 +1577,8 @@ fun LatticeApp(
                             LatticeChatMetaStore.groupKey(activeGroup.id),
                             conversation
                         )
-                        val memberCount = (
-                            if (activeGroup.memberKeys.isEmpty()) {
-                                nodes.size
-                            } else {
-                                activeGroup.memberKeys.size
-                            }
-                            ) + 1
+                        val memberCount =
+                            latticeGroupMemberCount(activeGroup, selfKey, nodes.size)
                         val isMeshBroadcast = activeGroup.memberKeys.isEmpty()
                         ThreadScreen(
                             title = activeGroup.name,
@@ -1548,11 +1638,17 @@ fun LatticeApp(
                         val threadProfile = threadNode?.let {
                             peerProfiles[bytesToHex(it.peerEd)]
                         }
+                        val threadAvatarPath = remember(peerAvatarTick, threadNode) {
+                            threadNode?.let {
+                                peerProfileStore.fileFor(bytesToHex(it.peerEd))?.absolutePath
+                            }
+                        }
                         ThreadScreen(
                             title = threadProfile?.displayName?.takeIf { it.isNotBlank() }
                                 ?: threadNode?.nickname
                                 ?: "Node",
                             node = threadNode,
+                            avatarPath = threadAvatarPath,
                             messages = threadMessages,
                             onBack = { pop() },
                             onSend = { text ->
@@ -1704,6 +1800,24 @@ fun LatticeApp(
             }
         }
     }
+}
+
+/**
+ * Group headcount. `memberKeys` is meant to hold the *other* members, with this
+ * device added as +1. Some member-side stores can still contain our own key, so
+ * count the distinct others explicitly to avoid double-counting. The mesh
+ * broadcast group (empty member list) means "every known node plus me".
+ */
+private fun latticeGroupMemberCount(
+    group: LatticeGroup,
+    selfKey: String,
+    knownPeerCount: Int
+): Int {
+    if (group.memberKeys.isEmpty()) return knownPeerCount + 1
+    val others = group.memberKeys.count {
+        it.isNotBlank() && !it.equals(selfKey, true)
+    }
+    return others + 1
 }
 
 /** Optional send feedback for rich envelopes; null keeps the default notice. */

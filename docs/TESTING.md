@@ -170,7 +170,7 @@ The APK should exist at:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Version 2.1.1 uses `versionCode = 4` and `versionName = "2.1.1"`. If native code
+Version 2.2.0 uses `versionCode = 5` and `versionName = "2.2.0"`. If native code
 under `crates/ffi` or `crates/dtn` changed, rebuild the JNI libraries for all
 three Android ABIs before assembling the APK so the packaged `libonebit_ffi.so`
 matches the Kotlin interface. v2.1.0 adds the immediate same-link receipt path,
@@ -292,6 +292,23 @@ discovery first.
       profile, media, groups, reactions, pins and message history.
 - [ ] Confirm Android auto-backup is disabled and uninstall removes local data.
 
+### Group chat, shared avatars, and refresh (v2.2.0)
+
+- [ ] Create a group on phone A with phone B as a member and send a message.
+- [ ] On phone B the group appears automatically (Groups tab and Chats) with the
+      same name and member list, and the message is inside the group thread —
+      not as a private chat from A.
+- [ ] The group message does not appear in the personal conversation between the
+      two devices on either side.
+- [ ] Member counts agree on both devices (no double-count of "yourself").
+- [ ] Incoming group messages show the sender's profile name.
+- [ ] A direct notification for a group message shows the group name and opens
+      that group's thread when tapped.
+- [ ] Save a profile with a photo on phone A; phone B's contact info and chat
+      header show A's photo (not just initials).
+- [ ] The Chats header refresh button and the Network scan button show a spinner
+      while refreshing.
+
 ### Recorded 2.0.0 results
 
 Device runs used two physical phones on airplane-mode-style offline tests with
@@ -337,6 +354,23 @@ restored “Pratham” name were present in the Redmi message database, confirmi
 cross-device profile propagation. The Redmi 9A's `uiautomator` dump returned a
 null root during this session, so its contact sheet was verified through the
 persisted peer database and notification dump rather than a UI screenshot.
+
+### Recorded 2.2.0 results
+
+The v2.2.0 debug build was installed on Redmi Note 8 (`13785e23`, API 30) and
+Redmi 9A (`PR6DMRCEG6NBUGWC`, API 29). A group message sent from the Note 8 to
+the pre-existing "tiku" group was verified end to end: the Redmi 9A's group
+store gained the `tiku` group automatically with both member keys, and the
+message `group-route-test` was stored inside that group with `isOutgoing:false`,
+the unwrapped inner body (not the envelope), `senderName:"Pratham"`, and
+`confirmed:true`. The Note 8 flipped the same message to **Delivered** and the
+group card to **All members received**, confirming the delivery-confirmation
+match against the fanned-out envelopes. The Chats header showed the new
+**Refresh conversations** button. The Redmi 9A's `uiautomator` dump again
+returned a null root, so its side was verified from the persisted group store.
+Shared profile photos and the avatar round trip were implemented and compile
+clean; live confirmation is pending because the Note 8 disconnected from USB
+during the test session.
 
 ## Three-phone relay test
 

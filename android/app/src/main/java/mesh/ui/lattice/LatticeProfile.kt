@@ -130,6 +130,52 @@ class LatticeProfileStore(context: Context) {
     }
 }
 
+/**
+ * Avatars received from peers through sealed profile envelopes. Stored under
+ * app-private `filesDir/peer_avatars` keyed by the peer's Ed25519 hex, so a
+ * contact's photo shows up in contact info and chat headers like any local one.
+ */
+class LatticePeerProfileStore(context: Context) {
+    private val dir = File(context.applicationContext.filesDir, PEER_DIR).apply { mkdirs() }
+
+    fun fileFor(senderHex: String): File? {
+        val safe = senderHex.replace(Regex("[^A-Za-z0-9]"), "").lowercase()
+        if (safe.isEmpty()) return null
+        return File(dir, "$safe.jpg").takeIf { it.exists() }
+    }
+
+    fun saveAvatar(senderHex: String, base64: String): String? = runCatching {
+        val safe = senderHex.replace(Regex("[^A-Za-z0-9]"), "").lowercase()
+        if (safe.isEmpty() || base64.isBlank()) return null
+        val bytes = android.util.Base64.decode(base64, android.util.Base64.NO_WRAP)
+        val bitmap = LatticeImageUtils.decodeBytes(bytes, maxDim = 384) ?: return null
+        val target = File(dir, "$safe.jpg")
+        FileOutputStream(target).use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)
+        }
+        target.absolutePath
+    }.getOrNull()
+
+    private companion object {
+        const val PEER_DIR = "peer_avatars"
+    }
+}
+
+/** Encodes a local avatar into the compact base64 JPEG carried by profile envelopes. */
+object LatticeAvatarTransport {
+    fun encode(path: String?, maxDim: Int = 256): String? = runCatching {
+        if (path.isNullOrBlank()) return null
+        val file = File(path)
+        if (!file.exists()) return null
+        val bitmap = LatticeImageUtils.decodeFile(path, maxDim) ?: return null
+        val bytes = java.io.ByteArrayOutputStream().use { out ->
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 70, out)
+            out.toByteArray()
+        }
+        android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+    }.getOrNull()
+}
+
 /** Creates a private, one-shot FileProvider URI for a full-resolution camera capture. */
 fun createCameraCaptureUri(context: Context): Uri? = runCatching {
     val app = context.applicationContext

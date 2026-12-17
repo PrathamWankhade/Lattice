@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -65,7 +66,25 @@ object LatticePayload {
         /** Tombstone an earlier message on both devices. */
         data class Delete(val targetId: String) : Content
         /** Signed profile update carried inside the normal sealed channel. */
-        data class Profile(val displayName: String, val about: String) : Content
+        data class Profile(
+            val displayName: String,
+            val about: String,
+            /** Compact base64 JPEG avatar so peers can show the same photo. */
+            val photoBase64: String? = null
+        ) : Content
+        /**
+         * A message that belongs to a group conversation. The transport has no
+         * group envelope, so the sender fans this out over direct links; the
+         * receiver uses [groupId]/[members] to recreate the group and route the
+         * inner [body] into that group's thread instead of the personal chat.
+         */
+        data class GroupChat(
+            val groupId: String,
+            val groupName: String,
+            val members: List<String>,
+            val senderName: String,
+            val body: String
+        ) : Content
     }
 
     fun encodeText(text: String): String =
@@ -125,6 +144,15 @@ object LatticePayload {
                 obj.put("t", "profile")
                 obj.put("name", content.displayName)
                 obj.put("about", content.about)
+                content.photoBase64?.takeIf { it.isNotBlank() }?.let { obj.put("photo", it) }
+            }
+            is Content.GroupChat -> {
+                obj.put("t", "groupchat")
+                obj.put("gid", content.groupId)
+                obj.put("gname", content.groupName)
+                obj.put("members", JSONArray().apply { content.members.forEach { put(it) } })
+                obj.put("from", content.senderName)
+                obj.put("body", content.body)
             }
         }
         return PREFIX + obj.toString()
@@ -170,8 +198,27 @@ object LatticePayload {
                 "delete" -> Content.Delete(json.optString("to"))
                 "profile" -> Content.Profile(
                     displayName = json.optString("name"),
-                    about = json.optString("about")
+                    about = json.optString("about"),
+                    photoBase64 = json.optString("photo").takeIf { it.isNotBlank() }
                 )
+                "groupchat" -> {
+                    val membersArray = json.optJSONArray("members")
+                    val members = buildList {
+                        if (membersArray != null) {
+                            for (i in 0 until membersArray.length()) {
+                                val member = membersArray.optString(i)
+                                if (member.isNotBlank()) add(member)
+                            }
+                        }
+                    }
+                    Content.GroupChat(
+                        groupId = json.optString("gid"),
+                        groupName = json.optString("gname"),
+                        members = members,
+                        senderName = json.optString("from"),
+                        body = json.optString("body")
+                    )
+                }
                 else -> Content.Text(body)
             }
         }.getOrDefault(Content.Text(body))
@@ -190,7 +237,8 @@ object LatticePayload {
         is Content.Reaction,
         is Content.Edit,
         is Content.Delete,
-        is Content.Profile -> null
+        is Content.Profile,
+        is Content.GroupChat -> null
     }
 
     /**
@@ -202,11 +250,22 @@ object LatticePayload {
         is Content.Edit -> "Edited a message"
         is Content.Delete -> "Deleted a message"
         is Content.Profile,
-        is Content.LiveUpdate -> null
+        is Content.LiveUpdate,
+        is Content.GroupChat -> null
         else -> preview(body)
     }
 
     fun isRenderable(body: String): Boolean = preview(body) != null
+
+    /**
+     * The renderable inner body of a message. Group-chat envelopes carry the
+     * real payload in [Content.GroupChat.body]; everything else is its own body.
+     * Used to match delivery confirmations against locally stored group rows.
+     */
+    fun innerBody(body: String): String {
+        val content = decode(body)
+        return if (content is Content.GroupChat) content.body else body
+    }
 }
 
 /** Emoji-only detection powers WhatsApp-style enlarged emoji messages. */

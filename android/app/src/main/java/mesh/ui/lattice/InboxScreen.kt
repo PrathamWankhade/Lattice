@@ -30,9 +30,11 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.border
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -83,6 +85,7 @@ fun InboxScreen(
     onIsolate: (LiveNode) -> Unit,
     onOpenRadar: () -> Unit,
     onOpenSettings: () -> Unit,
+    onRefresh: () -> Unit = {},
     threadMeta: Map<String, LatticeThreadMeta> = emptyMap(),
     onOpenNodeInfo: (LiveNode) -> Unit = {},
     onOpenGroupInfo: (String) -> Unit = {},
@@ -146,7 +149,7 @@ fun InboxScreen(
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            InboxHeader(onOpenSettings = onOpenSettings)
+            InboxHeader(onOpenSettings = onOpenSettings, onRefresh = onRefresh)
             SearchField(value = search, onValueChange = onSearchChange)
             NetworkStatusCard(
                 directPeers = directPeers,
@@ -270,7 +273,14 @@ internal fun ChatActionsDialog(
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun InboxHeader(onOpenSettings: () -> Unit) {
+private fun InboxHeader(onOpenSettings: () -> Unit, onRefresh: () -> Unit) {
+    var refreshing by remember { mutableStateOf(false) }
+    LaunchedEffect(refreshing) {
+        if (refreshing) {
+            delay(1_200L)
+            refreshing = false
+        }
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -279,6 +289,33 @@ private fun InboxHeader(onOpenSettings: () -> Unit) {
     ) {
         LatticeBrand()
         Spacer(modifier = Modifier.weight(1f))
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(LatticeShapes.CardSmall)
+                .clickable(enabled = !refreshing) {
+                    refreshing = true
+                    onRefresh()
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            if (refreshing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.dp,
+                    color = LatticeColors.Accent
+                )
+            } else {
+                LatticeIcon(
+                    glyph = LatticeGlyph.REFRESH,
+                    contentDescription = "Refresh conversations",
+                    tint = LatticeColors.TextSecondary,
+                    gradient = false,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
         Box(
             modifier = Modifier
                 .size(48.dp)

@@ -111,6 +111,7 @@ fun ThreadScreen(
     onBack: () -> Unit,
     onSend: (String) -> Unit,
     modifier: Modifier = Modifier,
+    avatarPath: String? = null,
     groupStatus: String? = null,
     resolveSender: (ByteArray) -> String? = { null },
     carriersFor: (String) -> Int = { 0 },
@@ -401,7 +402,8 @@ fun ThreadScreen(
                                 name = node.nickname,
                                 tone = tone,
                                 size = 42.dp,
-                                online = node.connected
+                                online = node.connected,
+                                photoPath = avatarPath
                             )
                         } else {
                             Box(
@@ -958,7 +960,8 @@ private fun MessageBubble(
                     is LatticePayload.Content.Reaction,
                     is LatticePayload.Content.Edit,
                     is LatticePayload.Content.Delete,
-                    is LatticePayload.Content.Profile -> Unit
+                    is LatticePayload.Content.Profile,
+                    is LatticePayload.Content.GroupChat -> Unit
                 }
                 // Time and a plain-language delivery state stay inside the
                 // bubble. Expiry and relay telemetry live in Message details.

@@ -233,10 +233,11 @@ APK output:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The current release is **Lattice v2.1.1** (`versionCode 4`, `versionName
-"2.1.1"`), supporting Android 7.0 (API 24) through Android 15 (API 35). v2.1.0
-changes the native receipt path, so rebuild the Rust libraries (step 3) before
-assembling if you pulled new `crates/dtn` or `crates/ffi` sources.
+The current release is **Lattice v2.2.0** (`versionCode 5`, `versionName
+"2.2.0"`), supporting Android 7.0 (API 24) through Android 15 (API 35). v2.1.0
+changed the native receipt path, so rebuild the Rust libraries (step 3) before
+assembling if you pulled new `crates/dtn` or `crates/ffi` sources. v2.2.0 is
+pure Kotlin and needs no native rebuild.
 
 To build and install in one step with an authorized device connected:
 
@@ -416,8 +417,11 @@ including when carried by relays. Plain text remains on the original wire format
 
 The Groups tab lists `Operation Alpha` and any groups you create. Create a group
 with a name and at least one discovered device; tap a group to open its own chat
-and header info. Group messages fan out as direct messages to each selected
-member, so recipients see them in their direct conversation with the sender.
+and header info. Group messages fan out over direct links, but each copy carries
+a sealed group envelope (group id, name, member list). Every member's device
+recreates the group and shows the message inside that group's thread — not as a
+private chat from the sender — so a group you create appears on each member's
+device automatically the first time they receive a group message.
 
 ## 8. Command-line tools
 

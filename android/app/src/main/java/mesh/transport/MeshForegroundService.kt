@@ -155,6 +155,7 @@ class MeshForegroundService : Service() {
         private const val NOTIF_ID = 1001
         private const val MESSAGE_CHANNEL_ID = "lattice_messages_v1"
         const val EXTRA_OPEN_PEER_HEX = "lattice_open_peer_hex"
+        const val EXTRA_OPEN_GROUP_ID = "lattice_open_group_id"
         const val EXTRA_OPEN_MESSAGE_ID = "lattice_open_message_id"
 
         // Custom 128-bit GATT Service & Characteristics
@@ -213,6 +214,20 @@ class MeshForegroundService : Service() {
 
     /** UI policy hook: true suppresses the system notification for a message. */
     var incomingNotificationFilter: ((UiMessage) -> Boolean)? = null
+
+    /**
+     * Bumped whenever an incoming group-chat envelope creates or updates a
+     * group in [mesh.ui.lattice.LatticeGroupStore]. The UI watches this and
+     * reloads its group lists so member-side groups appear immediately.
+     */
+    val groupInboxState = mutableStateOf(0)
+
+    /**
+     * Bumped whenever a peer avatar is written to
+     * [mesh.ui.lattice.LatticePeerProfileStore]. The UI watches this so contact
+     * info and chat headers pick up a newly shared photo.
+     */
+    val peerAvatarState = mutableStateOf(0)
 
     /** Messages observed by the diagnostic UI. */
     val messagesState = mutableStateOf<List<UiMessage>>(emptyList())
@@ -1072,12 +1087,13 @@ class MeshForegroundService : Service() {
      * X25519 key. Peers use the signed sender identity for attribution, so a
      * name change becomes visible in their contact sheet without a new QR.
      */
-    fun broadcastProfile(displayName: String, about: String) {
+    fun broadcastProfile(displayName: String, about: String, photoBase64: String? = null) {
         updateLocalProfile(displayName, about)
         val body = mesh.ui.lattice.LatticePayload.encode(
             mesh.ui.lattice.LatticePayload.Content.Profile(
                 displayName = displayName.trim(),
-                about = about.trim()
+                about = about.trim(),
+                photoBase64 = photoBase64?.takeIf { it.isNotBlank() }
             )
         ).toByteArray(Charsets.UTF_8)
         val ourEd = meshNode?.ourPublicKey() ?: return
@@ -1965,6 +1981,13 @@ class MeshForegroundService : Service() {
                 )
                 uiMessages.add(message)
                 messagesState.value = uiMessages.toList()
+                // Group-chat envelopes belong to a group conversation, not the
+                // personal thread. Recreate the group and route the inner body
+                // into it before any notification is posted.
+                routeGroupChat(message)
+                // Materialise any shared peer avatar so contact info and chat
+                // headers can show it even when the UI is not in the foreground.
+                routeProfileAvatar(message)
                 listener?.onMessageReceived(msg.packetId, msg.senderEd, body)
                 incomingMessageListener?.invoke(message)
                 if (incomingNotificationFilter?.invoke(message) != true) {
@@ -1974,6 +1997,77 @@ class MeshForegroundService : Service() {
         }
         refreshNodes()
         refreshTelemetry()
+    }
+
+    /**
+     * Route an incoming group-chat envelope into the local group store so the
+     * member side sees the same group the admin created. The transport fans
+     * group messages out over direct links, so the envelope carries the group
+     * id, name and member list; we only accept it when this device is a member
+     * (or it is the open mesh broadcast group).
+     */
+    private fun routeGroupChat(message: UiMessage) {
+        val content = mesh.ui.lattice.LatticePayload.decode(message.body)
+        val group = content as? mesh.ui.lattice.LatticePayload.Content.GroupChat ?: return
+        if (group.groupId.isBlank() || group.body.isBlank()) return
+        val ourEd = meshNode?.ourPublicKey() ?: return
+        val ourHex = ourEd.joinToString("") { "%02x".format(it) }
+        val isBroadcast =
+            group.groupId == mesh.ui.lattice.LatticeGroupStore.DEFAULT_GROUP_ID
+        if (!isBroadcast && group.members.none { it.equals(ourHex, true) }) {
+            Log.i(TAG, "Ignoring group chat ${group.groupId}: this device is not a member")
+            return
+        }
+        val store = mesh.ui.lattice.LatticeGroupStore(this)
+        val groups = store.loadGroups().toMutableList()
+        if (groups.none { it.id == group.groupId }) {
+            // The app's convention is "memberKeys = the other members, not me";
+            // the member count adds this device separately. Drop our own key so
+            // the member side matches the admin side instead of double-counting.
+            val others = group.members.filterNot { it.equals(ourHex, true) }
+            groups += mesh.ui.lattice.LatticeGroup(
+                id = group.groupId,
+                name = group.groupName.ifBlank { "Group" },
+                memberKeys = others,
+                createdAtMs = System.currentTimeMillis()
+            )
+            store.saveGroups(groups)
+            Log.i(TAG, "Auto-created group ${group.groupId} (${group.groupName}) from an incoming chat")
+        }
+        val stored = store.loadMessages().toMutableList()
+        if (stored.none { it.id == message.id }) {
+            stored += mesh.ui.lattice.LatticeGroupMessage(
+                id = message.id,
+                groupId = group.groupId,
+                body = group.body,
+                isOutgoing = false,
+                confirmed = true,
+                timestampMs = message.timestampMs,
+                senderKey = message.senderEd.joinToString("") { "%02x".format(it) },
+                senderName = group.senderName
+            )
+            store.saveMessages(stored)
+        }
+        groupInboxState.value++
+    }
+
+    /**
+     * Persist a peer's shared avatar (carried inside a profile envelope) so the
+     * UI can show it in contact info and chat headers. Runs in the service so a
+     * photo still arrives when the conversation UI is not in the foreground.
+     */
+    private fun routeProfileAvatar(message: UiMessage) {
+        val content = mesh.ui.lattice.LatticePayload.decode(message.body)
+        val profile = content as? mesh.ui.lattice.LatticePayload.Content.Profile ?: return
+        val photo = profile.photoBase64 ?: return
+        if (photo.isBlank()) return
+        val senderHex = message.senderEd.joinToString("") { "%02x".format(it) }
+        val store = mesh.ui.lattice.LatticePeerProfileStore(this)
+        val path = store.saveAvatar(senderHex, photo)
+        if (path != null) {
+            Log.i(TAG, "Stored peer avatar for $senderHex")
+            peerAvatarState.value++
+        }
     }
 
     private fun extractNonce(payload: ByteArray): Long {
@@ -2080,8 +2174,14 @@ class MeshForegroundService : Service() {
         }
 
     private fun postMessageNotification(message: UiMessage) {
-        val body = mesh.ui.lattice.LatticePayload.activityPreview(message.body)
-            ?: return
+        val content = mesh.ui.lattice.LatticePayload.decode(message.body)
+        val group = content as? mesh.ui.lattice.LatticePayload.Content.GroupChat
+        val body = if (group != null) {
+            mesh.ui.lattice.LatticePayload.activityPreview(group.body)
+                ?: "Group message"
+        } else {
+            mesh.ui.lattice.LatticePayload.activityPreview(message.body) ?: return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -2090,10 +2190,19 @@ class MeshForegroundService : Service() {
         val senderName = addressPeer.values.firstOrNull {
             it.peerEd.contentEquals(message.senderEd)
         }?.nickname ?: "Lattice peer"
+        val title = if (group != null) {
+            group.groupName.ifBlank { senderName }
+        } else {
+            senderName
+        }
         val intent = Intent(this, MeshDiagnosticActivity::class.java).apply {
             action = Intent.ACTION_MAIN
             addCategory(Intent.CATEGORY_LAUNCHER)
-            putExtra(EXTRA_OPEN_PEER_HEX, message.senderEd.joinToString("") { "%02x".format(it) })
+            if (group != null) {
+                putExtra(EXTRA_OPEN_GROUP_ID, group.groupId)
+            } else {
+                putExtra(EXTRA_OPEN_PEER_HEX, message.senderEd.joinToString("") { "%02x".format(it) })
+            }
             putExtra(EXTRA_OPEN_MESSAGE_ID, message.id)
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -2106,7 +2215,7 @@ class MeshForegroundService : Service() {
         val iconRes = notificationIconRes()
         val notification = NotificationCompat.Builder(this, MESSAGE_CHANNEL_ID)
             .setSmallIcon(iconRes)
-            .setContentTitle(senderName)
+            .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setContentIntent(pending)

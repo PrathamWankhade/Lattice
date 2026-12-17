@@ -7,7 +7,7 @@
 **Nearby delivery over Bluetooth. Store-and-forward when contacts are out of range.<br>
 End-to-end sealed messages, verifiable identities, and no internet dependency.**
 
-[![Release v2.1.1](https://img.shields.io/badge/release-v2.1.1-FF7A24)](https://github.com/PrathamWankhade/Lattice/releases/tag/v2.1.1)
+[![Release v2.2.0](https://img.shields.io/badge/release-v2.2.0-FF7A24)](https://github.com/PrathamWankhade/Lattice/releases/tag/v2.2.0)
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-11151B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Android SDK 35](https://img.shields.io/badge/Android-SDK%2035-11151B?logo=android&logoColor=32D583)](android/HOW_TO_RUN.md)
 [![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose-11151B?logo=jetpackcompose&logoColor=00D5E8)](android/HOW_TO_RUN.md)
@@ -28,6 +28,21 @@ The repository combines a **Rust protocol and routing core**, a **reproducible
 multi-node simulator**, and a **Kotlin/Jetpack Compose Android application**.
 Lattice is not an internet messenger with an offline toggle: nearby links, delayed
 delivery, and message custody are fundamental parts of the product experience.
+
+## What's new in 2.2.0
+
+- **Real group chats** — a group message now travels as a sealed group envelope
+  carrying the group id, name and full member list. Members recreate the group
+  on their device and see the message inside the group thread, not as a private
+  chat from the sender. Groups created by the admin now appear on every member's
+  device automatically.
+- **Group sender identity** — incoming group messages show the sender's profile
+  name, and member counts are consistent on the admin and member sides.
+- **Shared profile photos** — saving your profile also shares a compact avatar
+  with peers over the sealed channel, so your photo appears in their contact
+  info and chat headers, not just on your device.
+- **Refresh affordances** — the Chats header and the Network scan button show a
+  clear refreshing indicator while they re-scan for peers.
 
 ## What's new in 2.1.1
 

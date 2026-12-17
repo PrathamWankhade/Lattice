@@ -43,6 +43,7 @@ class MeshDiagnosticActivity : ComponentActivity() {
     private val statusState = mutableStateOf("Starting...")
     private val themeModeState = mutableStateOf(LatticeThemeMode.SYSTEM)
     private val openPeerHexState = mutableStateOf<String?>(null)
+    private val openGroupIdState = mutableStateOf<String?>(null)
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
@@ -99,6 +100,9 @@ class MeshDiagnosticActivity : ComponentActivity() {
         openPeerHexState.value = intent?.getStringExtra(
             MeshForegroundService.EXTRA_OPEN_PEER_HEX
         )?.takeIf { it.isNotBlank() }
+        openGroupIdState.value = intent?.getStringExtra(
+            MeshForegroundService.EXTRA_OPEN_GROUP_ID
+        )?.takeIf { it.isNotBlank() }
 
         val missing = requiredPermissions().filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
@@ -132,7 +136,9 @@ class MeshDiagnosticActivity : ComponentActivity() {
                     },
                     updateManifestUrl = BuildConfig.UPDATE_MANIFEST_URL,
                     openPeerHex = openPeerHexState.value,
-                    onOpenPeerHandled = { openPeerHexState.value = null }
+                    onOpenPeerHandled = { openPeerHexState.value = null },
+                    openGroupId = openGroupIdState.value,
+                    onOpenGroupHandled = { openGroupIdState.value = null }
                 )
             }
         }
@@ -167,6 +173,9 @@ class MeshDiagnosticActivity : ComponentActivity() {
         intent.getStringExtra(MeshForegroundService.EXTRA_OPEN_PEER_HEX)
             ?.takeIf { it.isNotBlank() }
             ?.let { openPeerHexState.value = it }
+        intent.getStringExtra(MeshForegroundService.EXTRA_OPEN_GROUP_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { openGroupIdState.value = it }
         trySendPendingMessage()
     }
 

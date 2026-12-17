@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -62,6 +63,7 @@ import mesh.transport.FragmentProgressInfo
 import mesh.transport.LinkCapabilityInfo
 import mesh.transport.LiveNode
 import mesh.transport.MeshHealthInfo
+import kotlinx.coroutines.delay
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
@@ -448,6 +450,13 @@ private fun RadarHeader(
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var refreshing by remember { mutableStateOf(false) }
+    LaunchedEffect(refreshing) {
+        if (refreshing) {
+            delay(1_500L)
+            refreshing = false
+        }
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -494,15 +503,26 @@ private fun RadarHeader(
                 .size(48.dp)
                 .clip(LatticeShapes.CardSmall)
                 .background(LatticeColors.AccentGhost)
-                .clickable { onRefresh() },
+                .clickable(enabled = !refreshing) {
+                    refreshing = true
+                    onRefresh()
+                },
             contentAlignment = Alignment.Center
         ) {
-            LatticeIcon(
-                glyph = LatticeGlyph.REFRESH,
-                contentDescription = "Scan again",
-                active = true,
-                modifier = Modifier.size(22.dp)
-            )
+            if (refreshing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.dp,
+                    color = LatticeColors.Accent
+                )
+            } else {
+                LatticeIcon(
+                    glyph = LatticeGlyph.REFRESH,
+                    contentDescription = "Scan again",
+                    active = true,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
         }
     }
 }
