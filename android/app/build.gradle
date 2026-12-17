@@ -11,8 +11,8 @@ android {
         applicationId = "mesh.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.1.0"
+        versionCode = 4
+        versionName = "2.1.1"
 
         // In-app update manifest (JSON). Override with
         // -Plattice.updateManifestUrl=https://... or LATTICE_UPDATE_MANIFEST_URL.

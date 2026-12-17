@@ -7,7 +7,7 @@
 **Nearby delivery over Bluetooth. Store-and-forward when contacts are out of range.<br>
 End-to-end sealed messages, verifiable identities, and no internet dependency.**
 
-[![Release v2.1.0](https://img.shields.io/badge/release-v2.1.0-FF7A24)](https://github.com/PrathamWankhade/Lattice/releases/tag/v2.1.0)
+[![Release v2.1.1](https://img.shields.io/badge/release-v2.1.1-FF7A24)](https://github.com/PrathamWankhade/Lattice/releases/tag/v2.1.1)
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-11151B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Android SDK 35](https://img.shields.io/badge/Android-SDK%2035-11151B?logo=android&logoColor=32D583)](android/HOW_TO_RUN.md)
 [![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose-11151B?logo=jetpackcompose&logoColor=00D5E8)](android/HOW_TO_RUN.md)
@@ -28,6 +28,14 @@ The repository combines a **Rust protocol and routing core**, a **reproducible
 multi-node simulator**, and a **Kotlin/Jetpack Compose Android application**.
 Lattice is not an internet messenger with an offline toggle: nearby links, delayed
 delivery, and message custody are fundamental parts of the product experience.
+
+## What's new in 2.1.1
+
+- Incoming-message notifications are suppressed only while Lattice is actually
+  resumed in the matching conversation, so background alerts are not lost after
+  visiting a thread.
+- QR scan-and-chat now remembers a scanned peer even before its signed beacon
+  arrives, then opens the direct thread automatically.
 
 ## What's new in 2.1.0
 

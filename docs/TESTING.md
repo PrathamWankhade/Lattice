@@ -170,7 +170,7 @@ The APK should exist at:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Version 2.1.0 uses `versionCode = 3` and `versionName = "2.1.0"`. If native code
+Version 2.1.1 uses `versionCode = 4` and `versionName = "2.1.1"`. If native code
 under `crates/ffi` or `crates/dtn` changed, rebuild the JNI libraries for all
 three Android ABIs before assembling the APK so the packaged `libonebit_ffi.so`
 matches the Kotlin interface. v2.1.0 adds the immediate same-link receipt path,

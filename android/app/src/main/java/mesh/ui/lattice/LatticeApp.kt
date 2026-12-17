@@ -54,9 +54,12 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -859,13 +862,29 @@ fun LatticeApp(
 
     val currentScreenKey by rememberUpdatedState(screenKey)
     val currentActiveNode by rememberUpdatedState(activeNode)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var appResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            appResumed = when (event) {
+                Lifecycle.Event.ON_RESUME -> true
+                Lifecycle.Event.ON_PAUSE -> false
+                else -> appResumed
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val currentAppResumed by rememberUpdatedState(appResumed)
     DisposableEffect(service, demo) {
         val svc = service
         val previousListener = svc?.incomingMessageListener
         val previousFilter = svc?.incomingNotificationFilter
         if (svc != null) {
             svc.incomingMessageListener = { message ->
-                if (currentScreenKey == "node" &&
+                if (currentAppResumed && currentScreenKey == "node" &&
                     currentActiveNode?.peerEd?.contentEquals(message.senderEd) == true
                 ) {
                     if (!demo) svc.dismissMessageNotification(message.id)
@@ -878,7 +897,7 @@ fun LatticeApp(
                     content is LatticePayload.Content.Edit ||
                     content is LatticePayload.Content.Delete ||
                     content is LatticePayload.Content.LiveUpdate
-                val inOpenThread = currentScreenKey == "node" &&
+                val inOpenThread = currentAppResumed && currentScreenKey == "node" &&
                     currentActiveNode?.peerEd?.contentEquals(message.senderEd) == true
                 inOpenThread && !control
             }

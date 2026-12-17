@@ -233,8 +233,8 @@ APK output:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The current release is **Lattice v2.1.0** (`versionCode 3`, `versionName
-"2.1.0"`), supporting Android 7.0 (API 24) through Android 15 (API 35). v2.1.0
+The current release is **Lattice v2.1.1** (`versionCode 4`, `versionName
+"2.1.1"`), supporting Android 7.0 (API 24) through Android 15 (API 35). v2.1.0
 changes the native receipt path, so rebuild the Rust libraries (step 3) before
 assembling if you pulled new `crates/dtn` or `crates/ffi` sources.
 

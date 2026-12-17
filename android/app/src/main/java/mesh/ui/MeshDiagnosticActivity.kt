@@ -292,10 +292,8 @@ class MeshDiagnosticActivity : ComponentActivity() {
             .setTitle(if (matches) "Verify and open chat?" else "Safety number mismatch")
             .setMessage(message)
             .setPositiveButton(if (matches) "Open chat" else "OK") { _, _ ->
-                if (matches && liveNode != null) {
-                    openPeerHexState.value = bytesToHex(theirEd)
-                    refreshState.value++
-                } else if (matches && peer != null && peer.peerX.size == 32 &&
+                if (!matches) return@setPositiveButton
+                if (peer != null && peer.peerX.size == 32 &&
                     peer.peerX.any { it != 0.toByte() }
                 ) {
                     service.meshNode?.upsertPeer(
@@ -306,9 +304,11 @@ class MeshDiagnosticActivity : ComponentActivity() {
                         System.currentTimeMillis()
                     )
                     service.refreshNodes()
-                    refreshState.value++
-                    openPeerHexState.value = bytesToHex(theirEd)
                 }
+                // Remember the scan even when the peer is not adjacent yet;
+                // LatticeApp opens the thread when its signed beacon arrives.
+                openPeerHexState.value = bytesToHex(theirEd)
+                refreshState.value++
             }
             .setNeutralButton(if (matches && peer != null) "Mark verified" else null) { _, _ ->
                 if (matches && peer != null) {
