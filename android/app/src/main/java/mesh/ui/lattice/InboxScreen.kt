@@ -23,19 +23,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.border
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bluetooth
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.GpsFixed
-import androidx.compose.material.icons.filled.Groups
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.VerifiedUser
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -76,18 +67,16 @@ import kotlin.math.roundToInt
 fun InboxScreen(
     nodes: List<LiveNode>,
     messages: List<UiMessage>,
+    groups: List<GroupChatSummary>,
     search: String,
     onSearchChange: (String) -> Unit,
-    onOpenGroup: () -> Unit,
+    onOpenGroup: (String) -> Unit,
     onOpenNode: (LiveNode) -> Unit,
     onPing: (LiveNode) -> Unit,
     onRouteCheck: (LiveNode) -> Unit,
     onIsolate: (LiveNode) -> Unit,
     onOpenRadar: () -> Unit,
-    /** Nodes in the mesh group, counting this device. */
-    groupMembers: Int = 0,
-    /** Nodes that already hold the latest group message, counting this device. */
-    groupCarriers: Int = 0
+    onOpenSettings: () -> Unit
 ) {
     val filtered = remember(nodes, search) {
         if (search.isBlank()) {
@@ -100,6 +89,17 @@ fun InboxScreen(
             }
         }
     }
+    val filteredGroups = remember(groups, search) {
+        if (search.isBlank()) {
+            groups
+        } else {
+            groups.filter { group ->
+                group.name.contains(search, ignoreCase = true) ||
+                    group.latest?.body?.contains(search, ignoreCase = true) == true ||
+                    group.memberNames.any { it.contains(search, ignoreCase = true) }
+            }
+        }
+    }
 
     val directPeers = nodes.count { it.connected }
     val nearbyPeers = nodes.count { it.hasLiveSignal }
@@ -107,7 +107,7 @@ fun InboxScreen(
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            InboxHeader(onOpenRadar = onOpenRadar)
+            InboxHeader(onOpenSettings = onOpenSettings)
             SearchField(value = search, onValueChange = onSearchChange)
             NetworkStatusCard(
                 directPeers = directPeers,
@@ -121,16 +121,17 @@ fun InboxScreen(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 124.dp)
             ) {
-                item(key = "group") {
+                items(
+                    items = filteredGroups,
+                    key = { "group-${it.id}" }
+                ) { group ->
                     GroupRow(
-                        messages = messages,
-                        memberCount = if (groupMembers > 0) groupMembers else nodes.size + 1,
-                        carriers = groupCarriers,
-                        onOpen = onOpenGroup
+                        group = group,
+                        onOpen = { onOpenGroup(group.id) }
                     )
                 }
 
-                if (filtered.isEmpty()) {
+                if (filtered.isEmpty() && filteredGroups.isEmpty()) {
                     item(key = "empty") { EmptyState(searching = search.isNotBlank()) }
                 } else {
                     items(
@@ -157,42 +158,28 @@ fun InboxScreen(
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun InboxHeader(onOpenRadar: () -> Unit) {
+private fun InboxHeader(onOpenSettings: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp, vertical = 18.dp),
+            .padding(horizontal = 20.dp, vertical = 16.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column {
-            Text(
-                text = "Lattice",
-                style = LatticeType.Display.copy(
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 24.sp,
-                    letterSpacing = (-0.6).sp
-                ),
-                color = LatticeColors.TextPrimary
-            )
-            Text(
-                text = "Private mesh messaging",
-                style = LatticeType.Caption.copy(fontSize = 11.sp),
-                color = LatticeColors.TextTertiary
-            )
-        }
+        LatticeBrand()
         Spacer(modifier = Modifier.weight(1f))
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(CircleShape)
-                .clickable { onOpenRadar() },
+                .clip(LatticeShapes.CardSmall)
+                .clickable { onOpenSettings() },
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = Icons.Default.GpsFixed,
-                contentDescription = "Network radar",
+            LatticeIcon(
+                glyph = LatticeGlyph.SETTINGS,
+                contentDescription = "Open settings",
                 tint = LatticeColors.TextSecondary,
-                modifier = Modifier.size(21.dp)
+                gradient = false,
+                modifier = Modifier.size(24.dp)
             )
         }
     }
@@ -204,23 +191,24 @@ private fun SearchField(value: String, onValueChange: (String) -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 20.dp, vertical = 8.dp)
-            .clip(RoundedCornerShape(24.dp))
-            .background(LatticeColors.SurfaceMid)
-            .border(1.dp, LatticeColors.Border, RoundedCornerShape(24.dp))
+            .clip(LatticeShapes.Button)
+            .background(LatticeColors.Panel)
+            .border(1.dp, LatticeColors.Border, LatticeShapes.Button)
             .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(
-            imageVector = Icons.Default.Search,
+        LatticeIcon(
+            glyph = LatticeGlyph.SEARCH,
             contentDescription = null,
             tint = LatticeColors.TextTertiary,
-            modifier = Modifier.size(18.dp)
+            gradient = false,
+            modifier = Modifier.size(20.dp)
         )
         Spacer(modifier = Modifier.width(10.dp))
         Box(modifier = Modifier.weight(1f)) {
             if (value.isEmpty()) {
                 Text(
-                    text = "Search conversations, contacts and messages",
+                    text = "Search conversations and contacts",
                     style = LatticeType.BodySecondary,
                     color = LatticeColors.TextTertiary,
                     maxLines = 1
@@ -230,19 +218,20 @@ private fun SearchField(value: String, onValueChange: (String) -> Unit) {
                 value = value,
                 onValueChange = onValueChange,
                 singleLine = true,
-                textStyle = LatticeType.Body,
-                cursorBrush = SolidColor(LatticeColors.Cyan),
+                textStyle = LatticeType.Body.copy(color = LatticeColors.TextPrimary),
+                cursorBrush = SolidColor(LatticeColors.Accent),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 modifier = Modifier.fillMaxWidth()
             )
         }
         if (value.isNotEmpty()) {
-            Icon(
-                imageVector = Icons.Default.Close,
+            LatticeIcon(
+                glyph = LatticeGlyph.CLOSE,
                 contentDescription = "Clear search",
                 tint = LatticeColors.TextTertiary,
+                gradient = false,
                 modifier = Modifier
-                    .size(18.dp)
+                    .size(20.dp)
                     .clickable { onValueChange("") }
             )
         }
@@ -260,16 +249,14 @@ private fun SearchField(value: String, onValueChange: (String) -> Unit) {
  */
 @Composable
 private fun GroupRow(
-    messages: List<UiMessage>,
-    memberCount: Int,
-    carriers: Int,
+    group: GroupChatSummary,
     onOpen: () -> Unit
 ) {
-    val latest = messages.lastOrNull()
-    val expected = memberCount.coerceAtLeast(1)
-    val held = carriers.coerceIn(0, expected)
-    val progress = held.toFloat() / expected.toFloat()
-    val syncing = progress < 1f
+    val latest = group.latest
+    val expected = group.memberCount.coerceAtLeast(1)
+    val held = group.carriers.coerceIn(0, expected)
+    val progress = if (latest != null) held.toFloat() / expected.toFloat() else 0f
+    val syncing = latest != null && progress < 1f
 
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -294,32 +281,26 @@ private fun GroupRow(
             modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            NodeAvatar(tone = LatticeColors.Cyan) {
-                Icon(
-                    imageVector = Icons.Default.Groups,
+            NodeAvatar(tone = LatticeColors.Accent) {
+                LatticeIcon(
+                    glyph = LatticeGlyph.GROUPS,
                     contentDescription = null,
-                    tint = LatticeColors.Cyan,
-                    modifier = Modifier.size(22.dp)
+                    active = true,
+                    modifier = Modifier.size(24.dp)
                 )
             }
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = "Operation Alpha",
+                        text = group.name,
                         style = LatticeType.ItemTitle,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "$expected members",
-                        style = LatticeType.Caption,
-                        color = LatticeColors.TextTertiary
+                        modifier = Modifier.weight(1f)
                     )
                     if (latest != null) {
-                        Spacer(modifier = Modifier.weight(1f))
+                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = formatClockTime(latest.timestampMs),
                             style = LatticeType.Caption,
@@ -330,8 +311,9 @@ private fun GroupRow(
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = latest?.let {
-                        (if (it.isOutgoing) "You: " else "") + it.body
-                    } ?: "Message everyone nearby",
+                        val summary = LatticePayload.preview(it.body) ?: "Updated live location"
+                        (if (it.isOutgoing) "You: " else "") + summary
+                    } ?: "No messages yet · tap to start the group chat",
                     style = LatticeType.BodySecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -339,31 +321,51 @@ private fun GroupRow(
             }
         }
 
-        // Replication bar: a 2 dp rule, cyan up to the synced fraction.
-        Box(
-            modifier = Modifier
-                .padding(start = 60.dp)
-                .fillMaxWidth()
-                .height(2.dp)
-                .background(LatticeColors.SurfaceHigh)
-        ) {
+        // The only accent in the row is the replication progress itself.
+        if (latest != null) {
             Box(
                 modifier = Modifier
-                    .fillMaxHeight()
-                    .fillMaxWidth(progress.coerceIn(0f, 1f))
-                    .background(if (syncing) LatticeColors.Cyan else LatticeColors.TextTertiary)
+                    .padding(start = 60.dp)
+                    .fillMaxWidth()
+                    .height(2.dp)
+                    .background(LatticeColors.Border)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(progress.coerceIn(0f, 1f))
+                        .background(
+                            if (syncing) LatticeColors.BrandBrush
+                            else androidx.compose.ui.graphics.SolidColor(LatticeColors.Presence)
+                        )
+                )
+            }
+            Text(
+                text = if (syncing) {
+                    if (expected == 1) {
+                        "Waiting for the member to receive this message · delivering in the background"
+                    } else {
+                        "$held of $expected members have this message · delivering in the background"
+                    }
+                } else {
+                    if (expected == 1) {
+                        "Delivered to the member"
+                    } else {
+                        "Delivered to all $expected members"
+                    }
+                },
+                style = LatticeType.Caption.copy(fontSize = 11.sp),
+                color = if (syncing) LatticeColors.AccentSoft else LatticeColors.TextTertiary,
+                modifier = Modifier.padding(start = 60.dp, top = 7.dp, bottom = 14.dp)
+            )
+        } else {
+            Text(
+                text = "${memberCountLabel(expected)} · start the conversation",
+                style = LatticeType.Caption.copy(fontSize = 11.sp),
+                color = LatticeColors.TextTertiary,
+                modifier = Modifier.padding(start = 60.dp, top = 7.dp, bottom = 14.dp)
             )
         }
-        Text(
-            text = if (syncing) {
-                "$held of $expected members have this message · delivering in the background"
-            } else {
-                "Delivered to all $expected members"
-            },
-            style = LatticeType.Caption.copy(fontSize = 11.sp),
-            color = if (syncing) LatticeColors.Cyan else LatticeColors.TextTertiary,
-            modifier = Modifier.padding(start = 60.dp, top = 7.dp, bottom = 14.dp)
-        )
         HairlineDivider(modifier = Modifier.padding(start = 60.dp))
     }
 }
@@ -393,7 +395,7 @@ private fun SwipeRevealNodeRow(
             Row(modifier = Modifier.width(RevealWidth).fillMaxHeight()) {
                 SwipeAction(
                     label = "Ping",
-                    color = LatticeColors.Cyan,
+                    color = LatticeColors.Accent,
                     enabled = node.connected,
                     modifier = Modifier.weight(1f)
                 ) {
@@ -403,7 +405,7 @@ private fun SwipeRevealNodeRow(
                 }
                 SwipeAction(
                     label = "Route",
-                    color = LatticeColors.Purple,
+                    color = LatticeColors.AccentSoft,
                     enabled = true,
                     modifier = Modifier.weight(1f)
                 ) {
@@ -477,7 +479,11 @@ private fun SwipeAction(
 
 @Composable
 private fun NodeRow(node: LiveNode, messages: List<UiMessage>, onClick: () -> Unit) {
-    val tone = if (node.connected) LatticeColors.Cyan else LatticeColors.Amber
+    val tone = when {
+        node.connected -> LatticeColors.Accent
+        node.hasLiveSignal -> LatticeColors.AccentSoft
+        else -> LatticeColors.TextSecondary
+    }
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -486,9 +492,11 @@ private fun NodeRow(node: LiveNode, messages: List<UiMessage>, onClick: () -> Un
         label = "nodeSqueeze"
     )
     val haptics = rememberLatticeHaptics()
+    // Expiry only flips after 24 h, so a coarse minute tick is enough; a
+    // per-second loop on every row caused needless list recomposition.
     val nowMs by produceState(initialValue = System.currentTimeMillis()) {
         while (true) {
-            delay(LatticeMotion.ELAPSED_TICK_MS)
+            delay(60_000L)
             value = System.currentTimeMillis()
         }
     }
@@ -508,7 +516,8 @@ private fun NodeRow(node: LiveNode, messages: List<UiMessage>, onClick: () -> Un
         }
     }
     val preview = latest?.let {
-        (if (it.isOutgoing) "You: " else "") + it.body
+        val summary = LatticePayload.preview(it.body) ?: "Updated live location"
+        (if (it.isOutgoing) "You: " else "") + summary
     } ?: if (node.connected) "Connected and ready to message" else "Available through store-and-forward"
 
     Column(
@@ -522,8 +531,8 @@ private fun NodeRow(node: LiveNode, messages: List<UiMessage>, onClick: () -> Un
             }
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 14.dp),
-            verticalAlignment = Alignment.Top
+            modifier = Modifier.fillMaxWidth().padding(vertical = 15.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             InitialsAvatar(
                 name = node.nickname,
@@ -539,16 +548,54 @@ private fun NodeRow(node: LiveNode, messages: List<UiMessage>, onClick: () -> Un
                         style = LatticeType.ItemTitle,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
+                        modifier = Modifier.weight(1f)
                     )
                     if (node.trustLevel >= 2) {
                         Spacer(modifier = Modifier.width(4.dp))
-                        Icon(
-                            imageVector = Icons.Default.VerifiedUser,
+                        LatticeIcon(
+                            glyph = LatticeGlyph.VERIFIED,
                             contentDescription = "Verified contact",
-                            tint = LatticeColors.Cyan,
-                            modifier = Modifier.size(13.dp)
+                            tint = LatticeColors.Accent,
+                            gradient = false,
+                            modifier = Modifier.size(15.dp)
                         )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (latest != null) {
+                            formatClockTime(latest.timestampMs)
+                        } else {
+                            formatRelativeTime(node.lastSeenAt, nowMs)
+                        },
+                        style = LatticeType.Caption.copy(fontSize = 10.sp),
+                        color = LatticeColors.TextTertiary
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = preview,
+                    style = LatticeType.BodySecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (delivery != null) {
+                            DeliveryIndicator(state = delivery, compact = true)
+                        } else {
+                            Text(
+                                text = if (node.connected) {
+                                    "Ready to message"
+                                } else {
+                                    "Will send when a nearby device is available"
+                                },
+                                style = LatticeType.Caption.copy(fontSize = 10.5.sp),
+                                color = LatticeColors.TextTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.width(8.dp))
                     StatusPill(
@@ -559,46 +606,12 @@ private fun NodeRow(node: LiveNode, messages: List<UiMessage>, onClick: () -> Un
                         },
                         tone = when {
                             node.connected -> LatticeColors.Presence
-                            node.hasLiveSignal -> LatticeColors.Amber
+                            node.hasLiveSignal -> LatticeColors.Accent
                             else -> LatticeColors.TextTertiary
                         }
                     )
                 }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = preview,
-                    style = LatticeType.BodySecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(5.dp))
-                if (delivery != null) {
-                    DeliveryIndicator(state = delivery, compact = true)
-                } else {
-                    Text(
-                        text = if (node.connected) {
-                            "Ready to message"
-                        } else {
-                            "Will send when a nearby device is available"
-                        },
-                        style = LatticeType.Caption.copy(fontSize = 10.5.sp),
-                        color = LatticeColors.TextTertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
             }
-            Spacer(modifier = Modifier.width(10.dp))
-            Text(
-                text = if (latest != null) {
-                    formatClockTime(latest.timestampMs)
-                } else {
-                    formatRelativeTime(node.lastSeenAt)
-                },
-                style = LatticeType.Caption,
-                color = LatticeColors.TextTertiary,
-                modifier = Modifier.padding(top = 3.dp)
-            )
         }
 
         HairlineDivider(modifier = Modifier.padding(start = 60.dp))
@@ -610,8 +623,9 @@ private fun NodeAvatar(tone: Color, content: @Composable () -> Unit) {
     Box(
         modifier = Modifier
             .size(48.dp)
-            .clip(CircleShape)
-            .background(tone.copy(alpha = 0.09f)),
+            .clip(LatticeShapes.Card)
+            .background(LatticeColors.Panel)
+            .border(1.dp, tone.copy(alpha = 0.28f), LatticeShapes.Card),
         contentAlignment = Alignment.Center
     ) {
         content()
@@ -637,15 +651,16 @@ private fun EmptyState(searching: Boolean) {
         Box(
             modifier = Modifier
                 .size(48.dp)
-                .clip(CircleShape)
-                .background(LatticeColors.PurpleGhost),
+                .clip(LatticeShapes.Card)
+                .background(LatticeColors.Panel)
+                .border(1.dp, LatticeColors.Border, LatticeShapes.Card),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = Icons.Default.Bluetooth,
+            LatticeIcon(
+                glyph = LatticeGlyph.RADAR,
                 contentDescription = null,
-                tint = LatticeColors.Purple,
-                modifier = Modifier.size(22.dp)
+                active = true,
+                modifier = Modifier.size(24.dp)
             )
         }
         Spacer(modifier = Modifier.height(14.dp))

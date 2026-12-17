@@ -1,13 +1,21 @@
 package mesh.ui.lattice
 
+import android.Manifest
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,23 +31,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.AttachFile
-import androidx.compose.material.icons.filled.DoneAll
-import androidx.compose.material.icons.filled.EmojiEmotions
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Groups
-import androidx.compose.material.icons.filled.Lock
-import androidx.compose.material.icons.filled.VerifiedUser
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -47,21 +48,31 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import mesh.transport.FragmentProgressInfo
 import mesh.transport.LiveNode
 import mesh.transport.UiMessage
@@ -69,17 +80,24 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
-import kotlin.math.roundToInt
+import java.util.UUID
 
 /** The hop budget every bundle starts with. */
 private const val meshMaxHops = 7
+
+private enum class ComposerPanel { NONE, ATTACH, EMOJI, GIF }
 
 /**
  * Conversation workspace.
  *
  * DTN state stays attached to its message as quiet metadata. There are no
  * separate packet cards competing with the conversation itself.
+ *
+ * Rich chat payloads (photos, GIF stickers, locations, live location updates)
+ * travel inside the existing sealed text body using [LatticePayload]; legacy
+ * plain-text messages remain valid and render unchanged.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ThreadScreen(
     title: String,
@@ -87,28 +105,238 @@ fun ThreadScreen(
     messages: List<UiMessage>,
     onBack: () -> Unit,
     onSend: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    groupStatus: String? = null,
     resolveSender: (ByteArray) -> String? = { null },
     carriersFor: (String) -> Int = { 0 },
     fragment: FragmentProgressInfo? = null,
-    onAttach: () -> Unit = {},
-    modifier: Modifier = Modifier
+    onOpenInfo: (() -> Unit)? = null,
+    onNotice: (String) -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val haptics = rememberLatticeHaptics()
+    val scope = rememberCoroutineScope()
+    val mediaStore = remember(context) { LatticeMediaStore(context) }
+    val reactionStore = remember(context) { LatticeReactionStore(context) }
     val isGroup = node == null
     val tone = when {
-        isGroup -> LatticeColors.Purple
-        node!!.connected -> LatticeColors.Cyan
+        isGroup -> LatticeColors.AccentSoft
+        node!!.connected -> LatticeColors.Accent
         else -> LatticeColors.Amber
     }
     val statusText = when {
-        isGroup -> "Mesh broadcast · multi-hop"
+        isGroup -> groupStatus ?: "Mesh broadcast · multi-hop"
         node!!.connected -> "Direct link · connected"
         else -> "Store-and-forward · awaiting contact"
     }
 
-    val nowMs by produceState(initialValue = System.currentTimeMillis()) {
+    var detailsExpanded by remember { mutableStateOf(false) }
+    var draft by remember { mutableStateOf("") }
+    var reactionTarget by remember { mutableStateOf<UiMessage?>(null) }
+    var reactions by remember { mutableStateOf(reactionStore.load()) }
+    var cameraUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingLocationLive by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+
+    // The manifest counts seconds only while it is open; otherwise a coarse
+    // half-minute tick is plenty for live-location expiry and delivery state.
+    // This removes the old per-second recomposition of the entire thread.
+    val nowMs by produceState(
+        initialValue = System.currentTimeMillis(),
+        detailsExpanded
+    ) {
         while (true) {
-            delay(LatticeMotion.ELAPSED_TICK_MS)
+            delay(if (detailsExpanded) 1_000L else 30_000L)
             value = System.currentTimeMillis()
+        }
+    }
+
+    // Control envelopes (live-location pings) stay out of the visible stream.
+    val visibleMessages = remember(messages) {
+        messages.filter { LatticePayload.isRenderable(it.body) }
+    }
+    // Reactions sent by the other side are control envelopes too. Apply them in
+    // arrival order; the local reaction store owns this device's own choices.
+    val remoteReactions: Map<String, List<String>> = remember(messages) {
+        val out = mutableMapOf<String, MutableSet<String>>()
+        messages.forEach { message ->
+            if (message.isOutgoing) return@forEach
+            val content = LatticePayload.decode(message.body)
+            if (content is LatticePayload.Content.Reaction && content.targetId.isNotBlank()) {
+                val set = out.getOrPut(content.targetId) { linkedSetOf() }
+                if (content.removed) {
+                    set.remove(content.emoji)
+                } else if (content.emoji.isNotBlank()) {
+                    set.add(content.emoji)
+                }
+            }
+        }
+        out.mapValues { it.value.toList() }
+    }
+    val liveCoords: Map<String, Pair<Double, Double>> = remember(messages) {
+        buildMap {
+            messages.forEach { message ->
+                val content = LatticePayload.decode(message.body)
+                if (content is LatticePayload.Content.LiveUpdate) {
+                    put(content.liveId, content.lat to content.lng)
+                }
+            }
+        }
+    }
+
+    // Find the newest active outgoing live share so this screen keeps sending
+    // position updates while it is open (and stops automatically at expiry).
+    val activeLive = remember(messages) {
+        val current = System.currentTimeMillis()
+        messages.lastOrNull { message ->
+            val content = LatticePayload.decode(message.body)
+            message.isOutgoing &&
+                content is LatticePayload.Content.Location &&
+                content.live &&
+                content.expiresAtMs > current
+        }?.let { message ->
+            LatticePayload.decode(message.body) as? LatticePayload.Content.Location
+        }
+    }
+    LaunchedEffect(activeLive?.liveId, activeLive?.expiresAtMs) {
+        val live = activeLive ?: return@LaunchedEffect
+        val liveId = live.liveId ?: return@LaunchedEffect
+        while (isActive) {
+            delay(20_000L)
+            if (System.currentTimeMillis() > live.expiresAtMs) break
+            if (!LatticeLocation.hasPermission(context)) break
+            LatticeLocation.requestCurrent(
+                context,
+                onResult = { lat, lng ->
+                    onSend(
+                        LatticePayload.encode(
+                            LatticePayload.Content.LiveUpdate(liveId, lat, lng)
+                        )
+                    )
+                },
+                onError = { }
+            )
+        }
+    }
+
+    LaunchedEffect(visibleMessages.size) {
+        if (visibleMessages.isNotEmpty()) {
+            delay(60)
+            val total = listState.layoutInfo.totalItemsCount
+            if (total > 0) listState.animateScrollToItem(total - 1)
+        }
+    }
+
+    fun queueBitmap(bitmap: Bitmap) {
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) { mediaStore.saveImage(bitmap) }
+            if (saved == null) {
+                onNotice("PHOTO FAILED • try another image")
+            } else {
+                val (mediaId, thumbBase64) = saved
+                onSend(
+                    LatticePayload.encode(
+                        LatticePayload.Content.Photo(
+                            mediaId = mediaId,
+                            thumbBase64 = thumbBase64,
+                            width = bitmap.width,
+                            height = bitmap.height
+                        )
+                    )
+                )
+            }
+        }
+    }
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                onNotice("PREPARING PHOTO…")
+                val bitmap = withContext(Dispatchers.IO) {
+                    LatticeImageUtils.decodeUri(context, uri, maxDim = 1280)
+                }
+                if (bitmap != null) queueBitmap(bitmap) else onNotice("COULDN'T OPEN THAT PHOTO")
+            }
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { saved ->
+        val uri = cameraUri
+        if (saved && uri != null) {
+            scope.launch {
+                onNotice("PREPARING PHOTO…")
+                val bitmap = withContext(Dispatchers.IO) {
+                    LatticeImageUtils.decodeUri(context, uri, maxDim = 1280)
+                }
+                if (bitmap != null) queueBitmap(bitmap) else onNotice("COULDN'T OPEN THAT PHOTO")
+            }
+        }
+    }
+
+    fun launchCamera() {
+        val uri = createCameraCaptureUri(context)
+        if (uri == null) {
+            onNotice("CAMERA STORAGE UNAVAILABLE")
+            return
+        }
+        cameraUri = uri
+        runCatching { cameraLauncher.launch(uri) }
+            .onFailure { onNotice("NO CAMERA APP AVAILABLE") }
+    }
+
+    fun performLocationShare(live: Boolean) {
+        onNotice("FINDING LOCATION…")
+        LatticeLocation.requestCurrent(
+            context,
+            onResult = { lat, lng ->
+                val liveId = if (live) UUID.randomUUID().toString().take(8) else null
+                val content = LatticePayload.Content.Location(
+                    liveId = liveId,
+                    lat = lat,
+                    lng = lng,
+                    live = live,
+                    expiresAtMs = if (live) {
+                        System.currentTimeMillis() + LatticeLocation.LIVE_DURATION_MS
+                    } else {
+                        0L
+                    }
+                )
+                onSend(LatticePayload.encode(content))
+            },
+            onError = { message ->
+                onNotice(message.uppercase(Locale.US))
+            }
+        )
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val granted = result.values.any { it } || LatticeLocation.hasPermission(context)
+        if (granted) {
+            performLocationShare(pendingLocationLive)
+        } else {
+            onNotice("LOCATION PERMISSION NEEDED")
+        }
+    }
+
+    fun requestLocationShare(live: Boolean) {
+        pendingLocationLive = live
+        if (LatticeLocation.hasPermission(context)) {
+            performLocationShare(live)
+        } else {
+            runCatching {
+                locationPermissionLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                    )
+                )
+            }.onFailure { onNotice("LOCATION UNAVAILABLE") }
         }
     }
 
@@ -116,251 +344,364 @@ fun ThreadScreen(
         messages.lastOrNull { it.isOutgoing }?.let { carriersFor(it.id) } ?: 0
     }
 
-    val haptics = rememberLatticeHaptics()
-    var draft by remember { mutableStateOf("") }
-    var detailsExpanded by remember { mutableStateOf(false) }
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            delay(60)
-            val total = listState.layoutInfo.totalItemsCount
-            if (total > 0) listState.animateScrollToItem(total - 1)
-        }
-    }
-
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .imePadding()
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(LatticeColors.Canvas)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
+    Box(modifier = modifier.fillMaxSize().imePadding()) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(LatticeColors.Canvas)
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .clickable {
-                            haptics.softTap()
-                            onBack()
-                        },
-                    contentAlignment = Alignment.Center
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
-                        tint = LatticeColors.TextPrimary,
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.width(2.dp))
-                if (node != null) {
-                    InitialsAvatar(
-                        name = node.nickname,
-                        tone = tone,
-                        size = 42.dp,
-                        online = node.connected
-                    )
-                } else {
                     Box(
                         modifier = Modifier
-                            .size(42.dp)
-                            .clip(CircleShape)
-                            .background(LatticeColors.Purple.copy(alpha = 0.16f))
-                            .border(1.dp, LatticeColors.Purple.copy(alpha = 0.32f), CircleShape),
+                            .size(48.dp)
+                            .clip(LatticeShapes.CardSmall)
+                            .clickable {
+                                haptics.softTap()
+                                onBack()
+                            },
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Groups,
-                            contentDescription = null,
-                            tint = LatticeColors.Purple,
-                            modifier = Modifier.size(19.dp)
+                        LatticeIcon(
+                            glyph = LatticeGlyph.BACK,
+                            contentDescription = "Back",
+                            tint = LatticeColors.TextPrimary,
+                            gradient = false,
+                            modifier = Modifier.size(24.dp)
                         )
                     }
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = title,
-                            style = LatticeType.Header.copy(fontSize = 17.sp),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f, fill = false)
-                        )
-                        if (!isGroup && (node?.trustLevel ?: 0) >= 2) {
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Icon(
-                                imageVector = Icons.Default.VerifiedUser,
-                                contentDescription = "Verified identity",
-                                tint = LatticeColors.Cyan,
-                                modifier = Modifier.size(14.dp)
+                    Spacer(modifier = Modifier.width(2.dp))
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(LatticeShapes.CardSmall)
+                            .clickable(enabled = onOpenInfo != null) {
+                                haptics.softTap()
+                                onOpenInfo?.invoke()
+                            }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (node != null) {
+                            InitialsAvatar(
+                                name = node.nickname,
+                                tone = tone,
+                                size = 42.dp,
+                                online = node.connected
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(LatticeShapes.Card)
+                                    .background(LatticeColors.Panel)
+                                    .border(
+                                        1.dp,
+                                        LatticeColors.AccentSoft.copy(alpha = 0.32f),
+                                        LatticeShapes.Card
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                LatticeIcon(
+                                    glyph = LatticeGlyph.GROUPS,
+                                    contentDescription = null,
+                                    active = true,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = title,
+                                    style = LatticeType.Header.copy(fontSize = 17.sp),
+                                    color = LatticeColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (!isGroup && (node?.trustLevel ?: 0) >= 2) {
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    LatticeIcon(
+                                        glyph = LatticeGlyph.VERIFIED,
+                                        contentDescription = "Verified identity",
+                                        tint = LatticeColors.Accent,
+                                        gradient = false,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = statusText,
+                                style = LatticeType.Caption,
+                                color = LatticeColors.TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (onOpenInfo != null) {
+                            LatticeIcon(
+                                glyph = LatticeGlyph.CHEVRON,
+                                contentDescription = "Open contact info",
+                                tint = LatticeColors.TextTertiary,
+                                gradient = false,
+                                modifier = Modifier
+                                    .padding(start = 4.dp, end = 6.dp)
+                                    .size(15.dp)
                             )
                         }
                     }
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = statusText,
-                        style = LatticeType.Caption,
-                        color = LatticeColors.TextSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                    Spacer(modifier = Modifier.width(6.dp))
+                    StatusPill(
+                        text = when {
+                            isGroup -> "Group"
+                            node?.connected == true -> "Nearby"
+                            else -> "Waiting"
+                        },
+                        tone = when {
+                            isGroup -> LatticeColors.AccentSoft
+                            node?.connected == true -> LatticeColors.Presence
+                            else -> LatticeColors.Amber
+                        }
                     )
+                    Spacer(modifier = Modifier.width(6.dp))
                 }
-                Spacer(modifier = Modifier.width(8.dp))
-                StatusPill(
-                    text = when {
-                        isGroup -> "Group"
-                        node?.connected == true -> "Nearby"
-                        else -> "Waiting"
-                    },
-                    tone = when {
-                        isGroup -> LatticeColors.Purple
-                        node?.connected == true -> LatticeColors.Presence
-                        else -> LatticeColors.Amber
-                    }
+                HairlineDivider()
+                ShimmerLine(
+                    active = visibleMessages.any { it.isOutgoing && !it.confirmed },
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
-            HairlineDivider()
-            ShimmerLine(
-                active = messages.any { it.isOutgoing && !it.confirmed },
-                modifier = Modifier.fillMaxWidth()
-            )
-        }
 
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            item(key = "privacy-note") {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Lock,
-                        contentDescription = null,
-                        tint = LatticeColors.TextTertiary,
-                        modifier = Modifier.size(11.dp)
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(
-                        text = "End-to-end encrypted • works without internet",
-                        style = LatticeType.Caption,
-                        color = LatticeColors.TextTertiary
-                    )
-                }
-            }
-
-            if (!isGroup && node != null) {
-                item(key = "message-details") {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        MessageDetailsSummary(
-                            node = node,
-                            expanded = detailsExpanded,
-                            carriers = carrierCount,
-                            onToggle = { detailsExpanded = !detailsExpanded }
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item(key = "privacy-note") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LatticeIcon(
+                            glyph = LatticeGlyph.LOCK,
+                            contentDescription = null,
+                            tint = LatticeColors.TextTertiary,
+                            gradient = false,
+                            modifier = Modifier.size(12.dp)
                         )
-                        AnimatedVisibility(visible = detailsExpanded) {
-                            Column {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                PacketManifest(
-                                    node = node,
-                                    latestId = messages.lastOrNull()?.id,
-                                    latestTs = messages.lastOrNull()?.timestampMs,
-                                    nowMs = nowMs,
-                                    carriers = carrierCount,
-                                    fragment = fragment
-                                )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "End-to-end encrypted • long-press a message to react",
+                            style = LatticeType.Caption,
+                            color = LatticeColors.TextTertiary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                if (!isGroup && node != null) {
+                    item(key = "message-details") {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            MessageDetailsSummary(
+                                node = node,
+                                expanded = detailsExpanded,
+                                carriers = carrierCount,
+                                onToggle = { detailsExpanded = !detailsExpanded }
+                            )
+                            AnimatedVisibility(visible = detailsExpanded) {
+                                Column {
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    PacketManifest(
+                                        node = node,
+                                        latestId = visibleMessages.lastOrNull()?.id,
+                                        latestTs = visibleMessages.lastOrNull()?.timestampMs,
+                                        nowMs = nowMs,
+                                        carriers = carrierCount,
+                                        fragment = fragment
+                                    )
+                                }
                             }
                         }
                     }
                 }
+
+                if (visibleMessages.isEmpty()) {
+                    item(key = "empty-thread") {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 42.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(text = "Start the conversation", style = LatticeType.ItemTitle)
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = if (isGroup) {
+                                    "Your message will be delivered to the members of this group."
+                                } else {
+                                    "If this node is offline, Lattice will deliver your message on your next contact."
+                                },
+                                style = LatticeType.BodySecondary,
+                                color = LatticeColors.TextTertiary,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                } else {
+                    var lastDate = ""
+                    visibleMessages.forEachIndexed { index, message ->
+                        val date = dateLabel(message.timestampMs)
+                        if (date != lastDate) {
+                            item(key = "date-$date-$index") { DateDivider(date) }
+                            lastDate = date
+                        }
+                        item(key = message.id + message.timestampMs) {
+                            MessageBubble(
+                                message = message,
+                                content = LatticePayload.decode(message.body),
+                                nowMs = nowMs,
+                                liveCoords = liveCoords,
+                                senderName = if (isGroup && !message.isOutgoing) {
+                                    resolveSender(message.senderEd)
+                                } else {
+                                    null
+                                },
+                                nodeConnected = node?.connected == true,
+                                reactions = (
+                                    reactions[message.id].orEmpty() +
+                                        remoteReactions[message.id].orEmpty()
+                                    ).distinct(),
+                                mediaStore = mediaStore,
+                                onLongPress = {
+                                    haptics.lightImpact()
+                                    reactionTarget = message
+                                }
+                            )
+                        }
+                    }
+                }
             }
 
-            if (messages.isEmpty()) {
-                item(key = "empty-thread") {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 42.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(text = "Start the conversation", style = LatticeType.ItemTitle)
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = if (isGroup) {
-                                "Your message will reach every connected node."
-                            } else {
-                                "If this node is offline, Lattice will deliver your message on your next contact."
-                            },
-                            style = LatticeType.BodySecondary,
-                            color = LatticeColors.TextTertiary,
-                            textAlign = TextAlign.Center
-                        )
+            Composer(
+                draft = draft,
+                onDraftChange = { draft = it },
+                onPickGallery = { runCatching { galleryLauncher.launch("image/*") }.onFailure { onNotice("NO PHOTO PICKER AVAILABLE") } },
+                onPickCamera = { launchCamera() },
+                onSendGif = { gif ->
+                    onSend(LatticePayload.encode(LatticePayload.Content.Gif(gif.id)))
+                },
+                onShareLocation = { requestLocationShare(live = false) },
+                onShareLiveLocation = { requestLocationShare(live = true) },
+                onSend = {
+                    val text = draft.trim()
+                    if (text.isNotEmpty()) {
+                        haptics.softTap()
+                        onSend(LatticePayload.encodeText(text))
+                        draft = ""
                     }
                 }
-            } else {
-                var lastDate = ""
-                messages.forEachIndexed { index, message ->
-                    val date = dateLabel(message.timestampMs)
-                    if (date != lastDate) {
-                        item(key = "date-$date-$index") { DateDivider(date) }
-                        lastDate = date
-                    }
-                    item(key = message.id + message.timestampMs) {
-                        MessageBubble(
-                            message = message,
-                            nowMs = nowMs,
-                            senderName = if (isGroup && !message.isOutgoing) {
-                                resolveSender(message.senderEd)
-                            } else {
-                                null
-                            },
-                            nodeConnected = node?.connected == true
-                        )
-                    }
-                }
-            }
+            )
         }
 
-        Composer(
-            draft = draft,
-            onDraftChange = { draft = it },
-            tone = tone,
-            onAttach = onAttach,
-            onSend = {
-                val text = draft.trim()
-                if (text.isNotEmpty()) {
-                    haptics.softTap()
-                    onSend(text)
-                    draft = ""
+        // Long-press reaction picker. Local reactions survive restarts and are
+        // keyed to the message id, so group and direct threads behave the same.
+        reactionTarget?.let { target ->
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .background(LatticeColors.Scrim.copy(alpha = 0.34f))
+                    .clickable { reactionTarget = null }
+            )
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 18.dp)
+                    .padding(bottom = 94.dp)
+                    .fillMaxWidth()
+                    .latticeSurface(shape = LatticeShapes.Card, color = LatticeColors.Panel)
+                    .clickable(enabled = false) {}
+                    .padding(horizontal = 12.dp, vertical = 12.dp)
+            ) {
+                Text(
+                    text = "REACT TO MESSAGE",
+                    style = LatticeType.MonoLabel.copy(fontSize = 9.sp, letterSpacing = 1.1.sp),
+                    color = LatticeColors.TextTertiary
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    LatticeEmojiCatalog.reactions.forEach { emoji ->
+                        val existing = reactions[target.id].orEmpty()
+                        val selected = emoji in existing
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (selected) LatticeColors.AccentGhost else Color.Transparent
+                                )
+                                .clickable {
+                                    haptics.lightImpact()
+                                    val existing = reactions[target.id].orEmpty()
+                                    val adding = emoji !in existing
+                                    reactions = reactionStore.toggle(target.id, emoji)
+                                    onSend(
+                                        LatticePayload.encode(
+                                            LatticePayload.Content.Reaction(
+                                                targetId = target.id,
+                                                emoji = emoji,
+                                                removed = !adding
+                                            )
+                                        )
+                                    )
+                                    reactionTarget = null
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(text = emoji, fontSize = 22.sp)
+                        }
+                    }
                 }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Tap the same emoji again to remove it.",
+                    style = LatticeType.Caption.copy(fontSize = 10.5.sp),
+                    color = LatticeColors.TextTertiary
+                )
             }
-        )
+        }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(
     message: UiMessage,
+    content: LatticePayload.Content,
     nowMs: Long,
+    liveCoords: Map<String, Pair<Double, Double>>,
     senderName: String? = null,
-    nodeConnected: Boolean = false
+    nodeConnected: Boolean = false,
+    reactions: List<String> = emptyList(),
+    mediaStore: LatticeMediaStore,
+    onLongPress: () -> Unit
 ) {
+    val context = LocalContext.current
     val outgoing = message.isOutgoing
     val targetTone = when {
         !outgoing -> LatticeColors.TextSecondary
-        message.confirmed -> LatticeColors.Cyan
-        else -> LatticeColors.Amber
+        message.confirmed -> LatticeColors.Presence
+        else -> LatticeColors.Accent
     }
     val tone by animateColorAsState(
         targetValue = targetTone,
@@ -377,14 +718,20 @@ private fun MessageBubble(
             else -> DeliveryState.WAITING
         }
     }
-    // Asymmetric corners: the small corner sits at the sender's bottom edge,
-    // the standard messenger bubble silhouette.
+    // Controlled radii retain the sender silhouette without the generic pill look.
     val bubbleShape = RoundedCornerShape(
-        topStart = 20.dp,
-        topEnd = 20.dp,
-        bottomStart = if (outgoing) 20.dp else 6.dp,
-        bottomEnd = if (outgoing) 6.dp else 20.dp
+        topStart = 16.dp,
+        topEnd = 16.dp,
+        bottomStart = if (outgoing) 16.dp else 4.dp,
+        bottomEnd = if (outgoing) 4.dp else 16.dp
     )
+    val isJumbo = content is LatticePayload.Content.Text &&
+        LatticeEmojiText.jumboSizeSp(content.text) != null
+    val reactionCounts = reactions
+        .groupingBy { it }
+        .eachCount()
+        .map { ReactionCount(it.key, it.value) }
+        .sortedBy { it.emoji }
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -400,23 +747,82 @@ private fun MessageBubble(
                     )
                     .border(
                         width = 1.dp,
-                        color = if (outgoing) tone.copy(alpha = 0.22f) else LatticeColors.Border,
+                        brush = if (outgoing) {
+                            LatticeColors.BrandBorderBrush
+                        } else {
+                            SolidColor(LatticeColors.Border)
+                        },
                         shape = bubbleShape
                     )
-                    .padding(horizontal = 14.dp, vertical = 9.dp)
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClick = { onLongPress() }
+                    )
+                    .padding(
+                        horizontal = if (isJumbo) 12.dp else 14.dp,
+                        vertical = if (isJumbo) 10.dp else 9.dp
+                    )
             ) {
                 if (senderName != null) {
                     Text(
                         text = senderName,
                         style = LatticeType.Caption.copy(fontWeight = FontWeight.SemiBold),
-                        color = LatticeColors.Purple
+                        color = LatticeColors.AccentSoft
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                 }
-                Text(
-                    text = message.body,
-                    style = LatticeType.Body
-                )
+                when (content) {
+                    is LatticePayload.Content.Text -> {
+                        val jumbo = LatticeEmojiText.jumboSizeSp(content.text)
+                        if (jumbo != null) {
+                            Text(
+                                text = content.text.trim(),
+                                fontSize = jumbo.sp,
+                                lineHeight = (jumbo * 1.16f).sp,
+                                color = LatticeColors.TextPrimary
+                            )
+                        } else {
+                            Text(
+                                text = content.text,
+                                style = LatticeType.Body,
+                                color = LatticeColors.TextPrimary
+                            )
+                        }
+                    }
+
+                    is LatticePayload.Content.Photo -> {
+                        ChatPhotoContent(
+                            mediaStore = mediaStore,
+                            content = content
+                        )
+                    }
+
+                    is LatticePayload.Content.Gif -> {
+                        AnimatedGifSticker(
+                            gif = LatticeGifCatalog.find(content.gifId),
+                            large = true
+                        )
+                    }
+
+                    is LatticePayload.Content.Location -> {
+                        val live = content.liveId?.let { liveCoords[it] }
+                        val effective = if (content.live && live != null) {
+                            content.copy(lat = live.first, lng = live.second)
+                        } else {
+                            content
+                        }
+                        Column(
+                            modifier = Modifier.clickable {
+                                LatticeLocation.openMaps(context, effective.lat, effective.lng)
+                            }
+                        ) {
+                            LocationBubbleContent(content = effective, nowMs = nowMs)
+                        }
+                    }
+
+                    is LatticePayload.Content.LiveUpdate,
+                    is LatticePayload.Content.Reaction -> Unit
+                }
                 // Time and a plain-language delivery state stay inside the
                 // bubble. Expiry and relay telemetry live in Message details.
                 Spacer(modifier = Modifier.height(4.dp))
@@ -427,13 +833,20 @@ private fun MessageBubble(
                     Text(
                         text = formatClockTime(message.timestampMs),
                         style = LatticeType.Caption.copy(fontSize = 10.sp),
-                        color = LatticeColors.TextTertiary
+                        color = if (outgoing) tone.copy(alpha = 0.68f) else LatticeColors.TextTertiary
                     )
                     if (delivery != null) {
                         Spacer(modifier = Modifier.width(7.dp))
-                        DeliveryIndicator(state = delivery, compact = true)
+                        DeliveryIndicator(state = delivery, compact = true, iconOnly = true)
                     }
                 }
+            }
+            if (reactionCounts.isNotEmpty()) {
+                ReactionPills(
+                    reactions = reactionCounts,
+                    outgoing = outgoing,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
             }
         }
     }
@@ -479,16 +892,17 @@ private fun MessageDetailsSummary(
     ) {
         Box(
             modifier = Modifier
-                .size(28.dp)
-                .clip(CircleShape)
-                .background(LatticeColors.CyanGhost),
+                .size(32.dp)
+                .clip(LatticeShapes.CardSmall)
+                .background(LatticeColors.AccentGhost),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = Icons.Default.Lock,
+            LatticeIcon(
+                glyph = LatticeGlyph.LOCK,
                 contentDescription = null,
-                tint = LatticeColors.Cyan,
-                modifier = Modifier.size(14.dp)
+                tint = LatticeColors.Accent,
+                gradient = false,
+                modifier = Modifier.size(16.dp)
             )
         }
         Spacer(modifier = Modifier.width(10.dp))
@@ -507,11 +921,14 @@ private fun MessageDetailsSummary(
                 overflow = TextOverflow.Ellipsis
             )
         }
-        Icon(
-            imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+        LatticeIcon(
+            glyph = LatticeGlyph.CHEVRON,
             contentDescription = if (expanded) "Hide message details" else "Show message details",
             tint = LatticeColors.TextTertiary,
-            modifier = Modifier.size(18.dp)
+            gradient = false,
+            modifier = Modifier
+                .size(18.dp)
+                .graphicsLayer { rotationZ = if (expanded) -90f else 90f }
         )
     }
 }
@@ -608,7 +1025,7 @@ private fun PacketManifest(
                 text = "FRAGMENTS ${fragment.received.size}/${fragment.total} RECEIVED • " +
                     "${fragment.missing.size} MISSING",
                 style = LatticeType.MonoMetric.copy(fontSize = 10.sp),
-                color = LatticeColors.Cyan
+                color = LatticeColors.Accent
             )
         }
     }
@@ -640,39 +1057,65 @@ private fun StatusArc(color: Color, modifier: Modifier = Modifier) {
 private fun Composer(
     draft: String,
     onDraftChange: (String) -> Unit,
-    tone: Color,
-    onAttach: () -> Unit,
+    onPickGallery: () -> Unit,
+    onPickCamera: () -> Unit,
+    onSendGif: (LatticeGif) -> Unit,
+    onShareLocation: () -> Unit,
+    onShareLiveLocation: () -> Unit,
     onSend: () -> Unit
 ) {
     val enabled = draft.isNotBlank()
-    val onTone = if (tone == LatticeColors.Purple) Color.White else Color.Black
-    val emojis = remember { listOf("👍", "❤️", "😂", "🙂", "🙏", "🔥", "✅") }
-    var emojiOpen by remember { mutableStateOf(false) }
+    var panel by remember { mutableStateOf(ComposerPanel.NONE) }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+
+    fun togglePanel(target: ComposerPanel) {
+        val next = if (panel == target) ComposerPanel.NONE else target
+        panel = next
+        if (next != ComposerPanel.NONE) {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }
+    }
 
     Column(modifier = Modifier.fillMaxWidth().background(LatticeColors.Canvas)) {
         HairlineDivider()
-        AnimatedVisibility(visible = emojiOpen) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                emojis.forEach { emoji ->
-                    Text(
-                        text = emoji,
-                        fontSize = 20.sp,
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .clickable {
-                                onDraftChange(draft + emoji)
-                                emojiOpen = false
-                            }
-                            .padding(6.dp)
-                    )
+
+        AnimatedVisibility(visible = panel == ComposerPanel.ATTACH) {
+            AttachTray(
+                onPickCamera = {
+                    panel = ComposerPanel.NONE
+                    onPickCamera()
+                },
+                onPickGallery = {
+                    panel = ComposerPanel.NONE
+                    onPickGallery()
+                },
+                onOpenGif = { panel = ComposerPanel.GIF },
+                onShareLocation = {
+                    panel = ComposerPanel.NONE
+                    onShareLocation()
+                },
+                onShareLiveLocation = {
+                    panel = ComposerPanel.NONE
+                    onShareLiveLocation()
                 }
-            }
+            )
         }
+
+        AnimatedVisibility(visible = panel == ComposerPanel.GIF) {
+            GifTray(
+                onSendGif = { gif ->
+                    onSendGif(gif)
+                    panel = ComposerPanel.NONE
+                }
+            )
+        }
+
+        AnimatedVisibility(visible = panel == ComposerPanel.EMOJI) {
+            EmojiTray(onPick = { emoji -> onDraftChange(draft + emoji) })
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
             verticalAlignment = Alignment.Bottom
@@ -680,24 +1123,30 @@ private fun Composer(
             Box(
                 modifier = Modifier
                     .size(48.dp)
-                    .clip(CircleShape)
-                    .clickable { onAttach() },
+                    .clip(LatticeShapes.CardSmall)
+                    .background(
+                        if (panel == ComposerPanel.ATTACH) LatticeColors.AccentGhost
+                        else Color.Transparent
+                    )
+                    .clickable { togglePanel(ComposerPanel.ATTACH) },
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Default.AttachFile,
-                    contentDescription = "Add attachment",
-                    tint = LatticeColors.TextSecondary,
-                    modifier = Modifier.size(20.dp)
+                LatticeIcon(
+                    glyph = LatticeGlyph.ATTACH,
+                    contentDescription = if (panel == ComposerPanel.ATTACH) "Close attachments" else "Add attachment",
+                    tint = if (panel == ComposerPanel.ATTACH) LatticeColors.Accent else LatticeColors.TextSecondary,
+                    active = panel == ComposerPanel.ATTACH,
+                    gradient = false,
+                    modifier = Modifier.size(22.dp)
                 )
             }
             Spacer(modifier = Modifier.width(2.dp))
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(LatticeColors.SurfaceMid)
-                    .border(1.dp, LatticeColors.Border, RoundedCornerShape(24.dp))
+                    .clip(LatticeShapes.Card)
+                    .background(LatticeColors.Panel)
+                    .border(1.dp, LatticeColors.Border, LatticeShapes.Card)
                     .padding(horizontal = 16.dp, vertical = 11.dp)
             ) {
                 if (draft.isEmpty()) {
@@ -710,42 +1159,220 @@ private fun Composer(
                 BasicTextField(
                     value = draft,
                     onValueChange = onDraftChange,
-                    textStyle = LatticeType.Body,
-                    cursorBrush = SolidColor(LatticeColors.Cyan),
+                    textStyle = LatticeType.Body.copy(color = LatticeColors.TextPrimary),
+                    cursorBrush = SolidColor(LatticeColors.Accent),
                     maxLines = 4,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { state ->
+                            if (state.isFocused && panel != ComposerPanel.NONE) {
+                                panel = ComposerPanel.NONE
+                            }
+                        }
                 )
             }
             Spacer(modifier = Modifier.width(2.dp))
             Box(
                 modifier = Modifier
                     .size(48.dp)
-                    .clip(CircleShape)
-                    .clickable { emojiOpen = !emojiOpen },
+                    .clip(LatticeShapes.CardSmall)
+                    .background(
+                        if (panel == ComposerPanel.EMOJI) LatticeColors.AccentGhost
+                        else Color.Transparent
+                    )
+                    .clickable { togglePanel(ComposerPanel.EMOJI) },
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Default.EmojiEmotions,
-                    contentDescription = "Add emoji",
-                    tint = if (emojiOpen) LatticeColors.Cyan else LatticeColors.TextSecondary,
-                    modifier = Modifier.size(20.dp)
+                LatticeIcon(
+                    glyph = LatticeGlyph.EMOJI,
+                    contentDescription = "Choose emoji",
+                    tint = if (panel == ComposerPanel.EMOJI) LatticeColors.Accent else LatticeColors.TextSecondary,
+                    active = panel == ComposerPanel.EMOJI,
+                    gradient = false,
+                    modifier = Modifier.size(22.dp)
                 )
             }
             Spacer(modifier = Modifier.width(4.dp))
             Box(
                 modifier = Modifier
                     .size(48.dp)
-                    .clip(CircleShape)
-                    .background(if (enabled) tone else LatticeColors.SurfaceHigh)
-                    .clickable(enabled = enabled) { onSend() },
+                    .clip(LatticeShapes.Button)
+                    .background(
+                        if (enabled) LatticeColors.BrandBrush
+                        else SolidColor(LatticeColors.SurfaceHigh)
+                    )
+                    .clickable(enabled = enabled) {
+                        onSend()
+                        panel = ComposerPanel.NONE
+                    },
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.Send,
+                LatticeIcon(
+                    glyph = LatticeGlyph.SEND,
                     contentDescription = "Send message",
-                    tint = if (enabled) onTone else LatticeColors.TextTertiary,
-                    modifier = Modifier.size(19.dp)
+                    tint = if (enabled) LatticeColors.OnGradient else LatticeColors.TextTertiary,
+                    gradient = false,
+                    enabled = enabled,
+                    modifier = Modifier.size(21.dp)
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttachTray(
+    onPickCamera: () -> Unit,
+    onPickGallery: () -> Unit,
+    onOpenGif: () -> Unit,
+    onShareLocation: () -> Unit,
+    onShareLiveLocation: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        AttachAction("Camera", LatticeGlyph.CAMERA, Modifier.weight(1f), onPickCamera)
+        AttachAction("Gallery", LatticeGlyph.GALLERY, Modifier.weight(1f), onPickGallery)
+        AttachAction("GIF", LatticeGlyph.GIF, Modifier.weight(1f), onOpenGif)
+        AttachAction("Location", LatticeGlyph.LOCATION, Modifier.weight(1f), onShareLocation)
+        AttachAction("Live", LatticeGlyph.LIVE_LOCATION, Modifier.weight(1f), onShareLiveLocation)
+    }
+}
+
+@Composable
+private fun AttachAction(
+    label: String,
+    glyph: LatticeGlyph,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .clip(LatticeShapes.CardSmall)
+            .clickable { onClick() }
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(15.dp))
+                .background(LatticeColors.AccentGhost)
+                .border(
+                    1.dp,
+                    LatticeColors.Accent.copy(alpha = 0.24f),
+                    RoundedCornerShape(15.dp)
+                ),
+            contentAlignment = Alignment.Center
+        ) {
+            LatticeIcon(
+                glyph = glyph,
+                contentDescription = label,
+                active = true,
+                gradient = true,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = label,
+            style = LatticeType.Caption.copy(fontSize = 10.sp, fontWeight = FontWeight.Medium),
+            color = LatticeColors.TextSecondary,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun GifTray(onSendGif: (LatticeGif) -> Unit) {
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        items(LatticeGifCatalog.items, key = { it.id }) { gif ->
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { onSendGif(gif) }
+            ) {
+                AnimatedGifSticker(gif = gif, large = false)
+            }
+        }
+    }
+}
+
+@Composable
+private fun EmojiTray(onPick: (String) -> Unit) {
+    var categoryIndex by remember { mutableStateOf(0) }
+    val categories = LatticeEmojiCatalog.categories
+    val emojis = categories.getOrElse(categoryIndex) { categories.first() }.second
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(LatticeColors.SurfaceLow)
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            categories.forEachIndexed { index, (name, _) ->
+                val selected = index == categoryIndex
+                Box(
+                    modifier = Modifier
+                        .clip(LatticeShapes.Chip)
+                        .background(if (selected) LatticeColors.AccentGhost else Color.Transparent)
+                        .border(
+                            1.dp,
+                            if (selected) LatticeColors.Accent.copy(alpha = 0.35f) else LatticeColors.Border,
+                            LatticeShapes.Chip
+                        )
+                        .clickable { categoryIndex = index }
+                        .padding(horizontal = 11.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = name,
+                        style = LatticeType.Caption.copy(
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                        ),
+                        color = if (selected) LatticeColors.Accent else LatticeColors.TextSecondary
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(2.dp))
+            Text(
+                text = "EMOJI-ONLY MESSAGES APPEAR LARGE",
+                style = LatticeType.MonoLabel.copy(fontSize = 8.sp, letterSpacing = 0.8.sp),
+                color = LatticeColors.TextTertiary,
+                maxLines = 1
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(8),
+            modifier = Modifier.fillMaxWidth().height(116.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            gridItems(emojis) { emoji ->
+                Box(
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(LatticeShapes.CardSmall)
+                        .clickable { onPick(emoji) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(text = emoji, fontSize = 23.sp)
+                }
             }
         }
     }

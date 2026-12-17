@@ -233,6 +233,11 @@ APK output:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
+The current release is **Lattice v2.0.0** (`versionCode 2`, `versionName
+"2.0.0"`), supporting Android 7.0 (API 24) through Android 15 (API 35). Because
+v2.0.0 changed the native FFI interface for MTU-aware fragmentation, rebuild the
+Rust libraries (step 3) before assembling if you pulled new `crates/ffi` sources.
+
 To build and install in one step with an authorized device connected:
 
 ```powershell
@@ -289,16 +294,21 @@ Permission requests depend on the Android version.
 | Permission | Android version | Why Lattice uses it |
 | --- | --- | --- |
 | Nearby devices: scan, connect, advertise | Android 12 / API 31 and later | BLE discovery, GATT connections, and advertising |
-| Location | Android 11 / API 30 and earlier | Legacy BLE scanning requirement |
-| Camera | All supported versions | Scan identity QR codes for verification |
+| Location | All supported versions (BLE scanning on Android 11 / API 30 and earlier; location sharing in chats) | Legacy BLE scanning requirement and opt-in current/live location messages |
+| Camera | All supported versions | Scan identity QR codes for verification and take photos for your avatar or chat |
 | Notifications | Android 13 / API 33 and later | Display foreground mesh-service status |
 
 On Android 11 and earlier, system Location services may also need to be enabled for
-BLE scanning even though Lattice does not use internet location services.
+BLE scanning. Lattice reads location only when you explicitly share your current
+or live location in a chat; it does not track you in the background. Picking a
+photo from the gallery uses the system content picker (`GetContent`) and needs no
+storage permission. Internet access is used only for the optional in-app update
+check; the mesh itself never depends on it.
 
-Camera access is only needed for QR scanning. Notification denial does not replace
-the need to keep the foreground service healthy, but vendor-specific battery and
-background restrictions can still affect long-running behavior.
+Camera access is needed for QR scanning and for taking chat/avatar photos.
+Notification denial does not replace the need to keep the foreground service
+healthy, but vendor-specific battery and background restrictions can still affect
+long-running behavior.
 
 For an offline test:
 
@@ -309,15 +319,35 @@ For an offline test:
 
 ## 7. Use the app
 
+### First run
+
+On first launch Lattice shows a three-page introduction:
+
+1. **What Lattice is** — private, server-free messaging for disconnected places.
+2. **How it works** — nearby Bluetooth delivery, store-and-forward when a peer is
+   out of range, and what each delivery state means.
+3. **Create your identity** — choose an avatar (camera or gallery), enter a
+   display name and about line, and note the generated Lattice ID
+   (`LT-XXXX-XXXX-XXXX`). The ID is derived from this device's identity key and is
+   shown in Settings → Profile and in contact info. The profile stays local.
+
+Settings → Profile lets you edit the name, about line, and photo later, and
+Settings → Appearance switches between System, Light, and Dark.
+
 ### Navigate
 
 | Destination | Purpose |
 | --- | --- |
-| **Chats** | Conversation list, previews, connectivity, and delivery state |
+| **Chats** | Conversation list, previews, connectivity, and delivery state; New Message sheet; gear opens Settings |
 | **People** | Nearby and cached contacts, search, trust filters, and QR scanning |
-| **Network** | Radar, peer selection, link/identity inspection, and Message action |
-| **Groups** | Mesh broadcast overview and observed group delivery progress |
-| **Settings** | Identity, verification, provisioning, routing, power, custody, and logs |
+| **Network** | Radar, peer selection, link/identity inspection, Message action, and a calm empty state |
+| **Groups** | Per-group chats, including built-in `Operation Alpha` broadcast and groups you create |
+| **Settings** | Profile, Appearance, Identity & keys, verification, provisioning, routing, power, custody, logs, About, and updates |
+
+Tapping a conversation header opens **Contact info** (avatar, Lattice ID, safety
+number, verification, message/media counts) or **Group info** (group ID, counts,
+members). System Back, the back arrow, and the predictive back gesture pop one
+screen at a time.
 
 ### Verify a contact
 
@@ -349,8 +379,30 @@ If the safety number does not match, do not approve the contact.
 Message details contains the packet and custody diagnostics. It is collapsed by
 default so normal conversations remain readable.
 
-Media attachments are not enabled in this build. The attachment action reports the
-limitation; it does not simulate an upload.
+### Send rich content
+
+Use the composer actions inside a conversation:
+
+- **Attach** expands Camera, Photos, Location, and Live location. Photos are
+  resized to at most 1280 px and stored privately on the sender; the recipient
+  receives an inline thumbnail inside the encrypted message. Location cards open
+  in your maps app; Live location updates while the conversation is open for up to
+  15 minutes.
+- **Emoji** opens the offline emoji keyboard. Messages containing only a few emoji
+  render enlarged.
+- **GIF** opens the built-in animated sticker catalog, which is fully offline.
+- **Long-press a message** to react with an emoji; tap the same emoji again to
+  remove it. Reactions on direct messages also travel to the other device.
+
+Large rich payloads are split into MTU-sized link fragments automatically,
+including when carried by relays. Plain text remains on the original wire format.
+
+### Groups
+
+The Groups tab lists `Operation Alpha` and any groups you create. Create a group
+with a name and at least one discovered device; tap a group to open its own chat
+and header info. Group messages fan out as direct messages to each selected
+member, so recipients see them in their direct conversation with the sender.
 
 ## 8. Command-line tools
 

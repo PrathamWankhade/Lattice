@@ -162,6 +162,8 @@ class MeshForegroundService : Service() {
         val PRESENCE_BEACON_INTERVAL_MS = 30_000L
         val PACKET_TYPE_PRESENCE = 0x01
         val PACKET_TYPE_PROVISIONING = 0x07
+        /** Outer frame header on the wire: 40 bytes before the payload. */
+        private const val FRAME_HEADER_BYTES = 40
         private const val WAKELOCK_TAG = "OneBitMesh:ble"
         private const val BLE_RESTART_INTERVAL_MS = 60_000L
 
@@ -1032,11 +1034,6 @@ class MeshForegroundService : Service() {
     // ── Public test API ──
 
     fun sendDirectMessage(recipientEd: ByteArray, recipientX: ByteArray, body: ByteArray): Boolean {
-        val frames = meshNode?.sendDirectMessage(
-            recipientEd, recipientX, body, System.currentTimeMillis()
-        ) ?: return false
-        if (frames.isEmpty()) return false
-
         // Prefer the link whose presence beacon named this recipient. Falling
         // back to "any active peer" is only a relay hint: the store-and-forward
         // queue still carries the bundle if the recipient is not adjacent.
@@ -1044,6 +1041,16 @@ class MeshForegroundService : Service() {
             .firstOrNull { it.value.peerEd.contentEquals(recipientEd) }
             ?.key
         val addr = recipientAddr ?: activePeers.keys.firstOrNull()
+        // Size fragments to the negotiated ATT MTU so every frame (40-byte
+        // header + payload) fits one write-with-response. Falls back to the
+        // conservative 185-byte budget when no link is up yet.
+        val usableMtu = addr?.let { activePeers[it]?.usableMtu } ?: 185
+        val maxPayload = (usableMtu - FRAME_HEADER_BYTES).coerceAtLeast(32)
+        val frames = meshNode?.sendDirectMessage(
+            recipientEd, recipientX, body, System.currentTimeMillis(), maxPayload
+        ) ?: return false
+        if (frames.isEmpty()) return false
+
         if (addr != null) sendFramesToPeer(addr, frames)
 
         // Track the outgoing message for ACK display. The packet ID is derived

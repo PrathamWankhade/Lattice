@@ -315,6 +315,7 @@ interface MeshLib : Library {
         body: ByteArray,
         bodyLen: Int,
         nowMs: Long,
+        maxPayload: Int,
         outBuf: ByteArray,
         outLen: IntArray
     ): Int
@@ -1145,12 +1146,19 @@ class MeshNodeWrapper private constructor(
 
     fun tickGc(): Int = lib.onebit_mesh_node_tick_gc(node())
 
-    /** Originate a sealed direct message. Returns outbound frames. */
+    /**
+     * Originate a sealed direct message. Returns outbound frames.
+     *
+     * [maxPayload] is the largest frame payload the current BLE link can take
+     * in a single write (frame header excluded); larger messages come back as
+     * IS_FRAGMENT frames. Pass 0 to keep a single unfragmented frame.
+     */
     fun sendDirectMessage(
         recipientEd: ByteArray,
         recipientX: ByteArray,
         body: ByteArray,
-        nowMs: Long
+        nowMs: Long,
+        maxPayload: Int = 0
     ): List<List<ByteArray>> {
         // Composing stores the bundle and assigns its packet id, so this must
         // be a single call. The old two-call sequence stored the bundle on the
@@ -1161,7 +1169,7 @@ class MeshNodeWrapper private constructor(
         len[0] = buf.size
         val status = lib.onebit_mesh_node_send_direct_message(
             node(), recipientEd, recipientEd.size, recipientX, recipientX.size,
-            body, body.size, nowMs, buf, len
+            body, body.size, nowMs, maxPayload, buf, len
         )
         if (status != 0) return emptyList()
         val total = len[0]

@@ -1,9 +1,17 @@
 package mesh.ui.lattice
 
 import android.animation.ValueAnimator
+import android.app.Activity
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.drawable.ColorDrawable
 import android.os.Build
+import android.provider.Settings
 import android.view.HapticFeedbackConstants
 import android.view.View
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -19,19 +27,29 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.animation.core.animateFloat
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -39,6 +57,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import mesh.app.R
 
 // ============================================================================
@@ -46,54 +67,185 @@ import mesh.app.R
 // ============================================================================
 
 /**
- * Lattice colour tokens.
+ * One semantic palette, rendered twice: Obsidian (true black) and Daybreak
+ * (true white). The structure, geometry and the single warm gradient stay the
+ * same; only the ink inverts, with presence/danger/warm tones deepened enough
+ * to hold contrast on white.
+ */
+@Immutable
+data class LatticePalette(
+    val dark: Boolean,
+    val canvas: Color,
+    val panel: Color,
+    val surfaceLow: Color,
+    val surfaceMid: Color,
+    val surfaceHigh: Color,
+    val border: Color,
+    val borderStrong: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val textTertiary: Color,
+    val gradientStart: Color,
+    val gradientWarm: Color,
+    val gradientOrange: Color,
+    val gradientEnd: Color,
+    val accent: Color,
+    val accentSoft: Color,
+    val accentDim: Color,
+    val accentGhost: Color,
+    val amber: Color,
+    val amberDim: Color,
+    val amberGhost: Color,
+    val danger: Color,
+    val dangerDim: Color,
+    val presence: Color,
+    val bubbleOutgoing: Color,
+    val onGradient: Color,
+    val scrim: Color
+) {
+    val gradient: List<Color>
+        get() = listOf(gradientStart, gradientWarm, gradientOrange, gradientEnd)
+    val brandBrush: Brush
+        get() = Brush.linearGradient(gradient)
+    val brandBorderBrush: Brush
+        get() = Brush.linearGradient(gradient.map { it.copy(alpha = 0.62f) })
+}
+
+/** Obsidian Grid: true black first, with only three quiet elevation levels. */
+val DarkLatticePalette = LatticePalette(
+    dark = true,
+    canvas = Color(0xFF000000),
+    panel = Color(0xFF0B0B0E),
+    surfaceLow = Color(0xFF101014),
+    surfaceMid = Color(0xFF111115),
+    surfaceHigh = Color(0xFF17171C),
+    border = Color(0xFF242429),
+    borderStrong = Color(0xFF3A3A42),
+    textPrimary = Color(0xFFF5F5F5),
+    textSecondary = Color(0xFF85858F),
+    textTertiary = Color(0xFF5D5D66),
+    gradientStart = Color(0xFFFFE36A),
+    gradientWarm = Color(0xFFFFB13B),
+    gradientOrange = Color(0xFFFF7A24),
+    gradientEnd = Color(0xFFFF541D),
+    accent = Color(0xFFFF7A24),
+    accentSoft = Color(0xFFFFB13B),
+    accentDim = Color(0x33FF7A24),
+    accentGhost = Color(0x14FF7A24),
+    amber = Color(0xFFFF8A24),
+    amberDim = Color(0x33FF8A24),
+    amberGhost = Color(0x14FF8A24),
+    danger = Color(0xFFFF746C),
+    dangerDim = Color(0x33FF746C),
+    presence = Color(0xFF72D6A0),
+    bubbleOutgoing = Color(0xFF0B0B0E),
+    onGradient = Color(0xFF0A0703),
+    scrim = Color(0xFF000000)
+)
+
+/** Daybreak Grid: identical structure on a true white foundation. */
+val LightLatticePalette = LatticePalette(
+    dark = false,
+    canvas = Color(0xFFFFFFFF),
+    panel = Color(0xFFF6F6F8),
+    surfaceLow = Color(0xFFF3F3F6),
+    surfaceMid = Color(0xFFEDEDF1),
+    surfaceHigh = Color(0xFFE5E5EA),
+    border = Color(0xFFE2E2E8),
+    borderStrong = Color(0xFFC6C6D0),
+    textPrimary = Color(0xFF101014),
+    textSecondary = Color(0xFF575763),
+    textTertiary = Color(0xFF868692),
+    // Same warm identity, slightly deeper at the yellow end so active icons
+    // and bars still read against white.
+    gradientStart = Color(0xFFFFC53D),
+    gradientWarm = Color(0xFFFFA021),
+    gradientOrange = Color(0xFFFF7A24),
+    gradientEnd = Color(0xFFF2541A),
+    accent = Color(0xFFF26A14),
+    accentSoft = Color(0xFFD96A00),
+    accentDim = Color(0x26FF7A24),
+    accentGhost = Color(0x16FF7A24),
+    amber = Color(0xFFC25E00),
+    amberDim = Color(0x26D97200),
+    amberGhost = Color(0x14D97200),
+    danger = Color(0xFFC9372C),
+    dangerDim = Color(0x26C9372C),
+    presence = Color(0xFF17875A),
+    bubbleOutgoing = Color(0xFFFFFFFF),
+    onGradient = Color(0xFF120C05),
+    scrim = Color(0xFF000000)
+)
+
+/**
+ * Lattice colour tokens, read from whichever palette is active.
  *
- * The canvas is pure OLED black so the bezels disappear and cards float. All
- * spatial separation is done with 1 px low-opacity inner borders, never with
- * drop shadows.
+ * The backing holder is a snapshot state, so any composable, draw lambda or
+ * Canvas that reads a token is invalidated automatically when the palette
+ * changes ? including while the palette animates between black and white.
  */
 object LatticeColors {
-    /** Deep ink rather than pure black: softer contrast, still OLED-friendly. */
-    val Canvas = Color(0xFF080A0D)
+    internal val paletteState = mutableStateOf(DarkLatticePalette)
 
-    val SurfaceLow = Color(0xFF11151B)
-    val SurfaceMid = Color(0xFF171C24)
-    val SurfaceHigh = Color(0xFF1A2028)
+    internal fun setPalette(palette: LatticePalette) {
+        if (paletteState.value != palette) paletteState.value = palette
+    }
 
-    /** rgba(255,255,255,0.07) — the 1 px structural hairline. */
-    val Border = Color(0x12FFFFFF)
-    val BorderStrong = Color(0x24FFFFFF)
+    /** True while the active palette is the Obsidian dark appearance. */
+    val Dark: Boolean get() = paletteState.value.dark
+    val Canvas: Color get() = paletteState.value.canvas
+    val Panel: Color get() = paletteState.value.panel
+    val SurfaceLow: Color get() = paletteState.value.surfaceLow
+    val SurfaceMid: Color get() = paletteState.value.surfaceMid
+    val SurfaceHigh: Color get() = paletteState.value.surfaceHigh
 
-    val TextPrimary = Color(0xFFE8EDF3)
-    val TextSecondary = Color(0xFF8994A3)
-    val TextTertiary = Color(0xFF5F6B7A)
+    val Border: Color get() = paletteState.value.border
+    val BorderStrong: Color get() = paletteState.value.borderStrong
 
-    /** Electric Cyan: primary actions and active Bluetooth / direct links. */
-    val Cyan = Color(0xFF00D5E8)
-    val CyanDim = Color(0x3300D5E8)
-    val CyanGhost = Color(0x1400D5E8)
+    val TextPrimary: Color get() = paletteState.value.textPrimary
+    val TextSecondary: Color get() = paletteState.value.textSecondary
+    val TextTertiary: Color get() = paletteState.value.textTertiary
 
-    /** Amber: queued, relaying and waiting for a nearby contact. */
-    val Amber = Color(0xFFF5B942)
-    val AmberDim = Color(0x33F5B942)
-    val AmberGhost = Color(0x14F5B942)
+    /** The one official Lattice gradient, reserved for identity and key actions. */
+    val GradientStart: Color get() = paletteState.value.gradientStart
+    val GradientWarm: Color get() = paletteState.value.gradientWarm
+    val GradientOrange: Color get() = paletteState.value.gradientOrange
+    val GradientEnd: Color get() = paletteState.value.gradientEnd
+    val Gradient: List<Color> get() = paletteState.value.gradient
+    val BrandBrush: Brush get() = paletteState.value.brandBrush
+    val BrandBorderBrush: Brush get() = paletteState.value.brandBorderBrush
 
-    /** Purple: multi-hop mesh, groups and discovery. */
-    val Purple = Color(0xFF8B7BFF)
-    val PurpleDim = Color(0x338B7BFF)
-    val PurpleGhost = Color(0x148B7BFF)
+    val Accent: Color get() = paletteState.value.accent
+    val AccentSoft: Color get() = paletteState.value.accentSoft
+    val AccentDim: Color get() = paletteState.value.accentDim
+    val AccentGhost: Color get() = paletteState.value.accentGhost
 
-    val Danger = Color(0xFFF16D6D)
-    val DangerDim = Color(0x33F16D6D)
+    /** Ink placed on top of the gradient (always near-black in both themes). */
+    val OnGradient: Color get() = paletteState.value.onGradient
 
-    /** Presence green: verified, connected and delivered. */
-    val Presence = Color(0xFF32D583)
+    /** Queued and waiting states use warm orange, never unrelated yellow. */
+    val Amber: Color get() = paletteState.value.amber
+    val AmberDim: Color get() = paletteState.value.amberDim
+    val AmberGhost: Color get() = paletteState.value.amberGhost
 
-    /**
-     * Outgoing bubble fill: a restrained cyan-tinted surface so sent messages
-     * read as "mine" without turning the whole thread into neon.
-     */
-    val BubbleOutgoing = Color(0xFF102A31)
+    val Danger: Color get() = paletteState.value.danger
+    val DangerDim: Color get() = paletteState.value.dangerDim
+
+    /** Presence remains green so link state never competes with brand actions. */
+    val Presence: Color get() = paletteState.value.presence
+
+    /** Outgoing messages stay monochrome; only their fine edge carries the brand. */
+    val BubbleOutgoing: Color get() = paletteState.value.bubbleOutgoing
+
+    val Scrim: Color get() = paletteState.value.scrim
+
+    // Source-compatible aliases for secondary administrative screens.
+    val Cyan: Color get() = Accent
+    val CyanDim: Color get() = AccentDim
+    val CyanGhost: Color get() = AccentGhost
+    val Purple: Color get() = AccentSoft
+    val PurpleDim: Color get() = paletteState.value.accentSoft.copy(alpha = 0.2f)
+    val PurpleGhost: Color get() = AccentGhost
 }
 
 /** Typography: Inter for copy, monospace for hardware metrics only. */
@@ -108,13 +260,15 @@ object LatticeType {
     private val Sans = Inter
     private val Mono = FontFamily.Monospace
 
+    // Styles intentionally carry no baked colour: text inherits the active
+    // theme's content colour unless a call site overrides it explicitly.
+
     val Display = TextStyle(
         fontFamily = Sans,
         fontWeight = FontWeight.Medium,
         fontSize = 30.sp,
         lineHeight = 34.sp,
-        letterSpacing = (-0.3).sp,
-        color = LatticeColors.TextPrimary
+        letterSpacing = (-0.3).sp
     )
 
     val Header = TextStyle(
@@ -122,8 +276,7 @@ object LatticeType {
         fontWeight = FontWeight.SemiBold,
         fontSize = 20.sp,
         lineHeight = 26.sp,
-        letterSpacing = (-0.2).sp,
-        color = LatticeColors.TextPrimary
+        letterSpacing = (-0.2).sp
     )
 
     val Title = TextStyle(
@@ -131,18 +284,16 @@ object LatticeType {
         fontWeight = FontWeight.SemiBold,
         fontSize = 16.sp,
         lineHeight = 21.sp,
-        letterSpacing = (-0.1).sp,
-        color = LatticeColors.TextPrimary
+        letterSpacing = (-0.1).sp
     )
 
-    /** Device / row name. Sans, semibold — never monospace. */
+    /** Device / row name. Sans, semibold ? never monospace. */
     val ItemTitle = TextStyle(
         fontFamily = Sans,
         fontWeight = FontWeight.SemiBold,
         fontSize = 16.sp,
         lineHeight = 21.sp,
-        letterSpacing = (-0.2).sp,
-        color = LatticeColors.TextPrimary
+        letterSpacing = (-0.2).sp
     )
 
     /** Grouped-list section header. Sans with tracking, not a terminal label. */
@@ -151,8 +302,7 @@ object LatticeType {
         fontWeight = FontWeight.SemiBold,
         fontSize = 11.sp,
         lineHeight = 14.sp,
-        letterSpacing = 1.1.sp,
-        color = LatticeColors.TextTertiary
+        letterSpacing = 1.1.sp
     )
 
     /** Primary reading size. 15sp is the established-messenger baseline. */
@@ -160,16 +310,14 @@ object LatticeType {
         fontFamily = Sans,
         fontWeight = FontWeight.Normal,
         fontSize = 15.sp,
-        lineHeight = 21.sp,
-        color = LatticeColors.TextPrimary
+        lineHeight = 21.sp
     )
 
     val BodySecondary = TextStyle(
         fontFamily = Sans,
         fontWeight = FontWeight.Normal,
         fontSize = 14.sp,
-        lineHeight = 19.sp,
-        color = LatticeColors.TextSecondary
+        lineHeight = 19.sp
     )
 
     val Caption = TextStyle(
@@ -177,8 +325,7 @@ object LatticeType {
         fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
         lineHeight = 16.sp,
-        letterSpacing = 0.1.sp,
-        color = LatticeColors.TextSecondary
+        letterSpacing = 0.1.sp
     )
 
     /** Uppercase micro-label used above metrics. */
@@ -187,18 +334,16 @@ object LatticeType {
         fontWeight = FontWeight.Medium,
         fontSize = 10.sp,
         lineHeight = 13.sp,
-        letterSpacing = 0.8.sp,
-        color = LatticeColors.TextTertiary
+        letterSpacing = 0.8.sp
     )
 
-    /** 11–12 px hardware metrics (RSSI, hops, TTL, hashes). */
+    /** 11?12 px hardware metrics (RSSI, hops, TTL, hashes). */
     val MonoMetric = TextStyle(
         fontFamily = Mono,
         fontWeight = FontWeight.Normal,
         fontSize = 11.sp,
         lineHeight = 15.sp,
-        letterSpacing = 0.2.sp,
-        color = LatticeColors.TextSecondary
+        letterSpacing = 0.2.sp
     )
 
     val MonoValue = TextStyle(
@@ -206,8 +351,7 @@ object LatticeType {
         fontWeight = FontWeight.Medium,
         fontSize = 12.sp,
         lineHeight = 16.sp,
-        letterSpacing = 0.2.sp,
-        color = LatticeColors.TextPrimary
+        letterSpacing = 0.2.sp
     )
 
     val MonoLarge = TextStyle(
@@ -215,73 +359,160 @@ object LatticeType {
         fontWeight = FontWeight.Medium,
         fontSize = 19.sp,
         lineHeight = 22.sp,
-        letterSpacing = 0.5.sp,
-        color = LatticeColors.TextPrimary
+        letterSpacing = 0.5.sp
     )
 }
 
 object LatticeShapes {
-    val Card = RoundedCornerShape(16.dp)
-    val CardSmall = RoundedCornerShape(12.dp)
-    val Chip = RoundedCornerShape(999.dp)
-    val Block = RoundedCornerShape(14.dp)
+    val Card = RoundedCornerShape(12.dp)
+    val CardSmall = RoundedCornerShape(8.dp)
+    val Chip = RoundedCornerShape(6.dp)
+    val Block = RoundedCornerShape(12.dp)
+    val Icon = RoundedCornerShape(8.dp)
+    val Button = RoundedCornerShape(10.dp)
+    val Bubble = RoundedCornerShape(16.dp)
+    val Pill = RoundedCornerShape(50)
+    val Sheet = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp)
 }
 
 /**
- * Motion matrix — every active transition keeps inertia.
+ * Motion matrix ? every transition keeps inertia. Shared by screen changes,
+ * the bottom bar, sheets, theme cross-fade and the swipe actions.
  */
 object LatticeMotion {
-    const val CARD_OPEN_MS = 280
-    const val RADAR_DROP_MS = 320
-    const val STATUS_MUTATION_MS = 220
+    const val CARD_OPEN_MS = 340
+    const val SCREEN_MS = 380
+    const val SHEET_MS = 360
+    const val RADAR_DROP_MS = 440
+    const val STATUS_MUTATION_MS = 260
+    const val THEME_MS = 560
     const val ELAPSED_TICK_MS = 1_000L
 
-    /** cubic-bezier(0.2, 0.8, 0.2, 1) */
-    val FluidEase = androidx.compose.animation.core.CubicBezierEasing(0.2f, 0.8f, 0.2f, 1f)
+    /** Emphasised decelerate: cubic-bezier(0.22, 1, 0.36, 1). */
+    val FluidEase = androidx.compose.animation.core.CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 
-    /** Fluid spring (mass 1, damping 18). */
+    /** Emphasised accelerate, for elements leaving the screen. */
+    val FluidExitEase = androidx.compose.animation.core.CubicBezierEasing(0.4f, 0f, 1f, 1f)
+
+    /** Settled spring for page and sheet movement. */
     val FluidSpring = androidx.compose.animation.core.spring<Float>(
-        dampingRatio = 0.62f,
-        stiffness = 420f
+        dampingRatio = 0.84f,
+        stiffness = 300f
     )
 
-    /** Elastic squeeze on press. */
+    /** Settled press squeeze: slowed and critically damped, never bouncy. */
     val ElasticSqueeze = androidx.compose.animation.core.spring<Float>(
-        dampingRatio = 0.42f,
-        stiffness = 520f
+        dampingRatio = 0.92f,
+        stiffness = 440f
     )
 
     /** Inertial fling for swiped rows. */
     val InertialFling = androidx.compose.animation.core.spring<Float>(
-        dampingRatio = 0.78f,
-        stiffness = 240f
+        dampingRatio = 0.82f,
+        stiffness = 260f
     )
 }
 
-private val LatticeColorScheme = darkColorScheme(
-    primary = LatticeColors.Cyan,
-    onPrimary = Color.Black,
-    primaryContainer = LatticeColors.CyanDim,
-    onPrimaryContainer = LatticeColors.Cyan,
-    secondary = LatticeColors.Amber,
-    onSecondary = Color.Black,
-    secondaryContainer = LatticeColors.AmberDim,
-    onSecondaryContainer = LatticeColors.Amber,
-    tertiary = LatticeColors.Purple,
-    onTertiary = Color.White,
-    tertiaryContainer = LatticeColors.PurpleDim,
-    onTertiaryContainer = LatticeColors.Purple,
-    background = LatticeColors.Canvas,
-    onBackground = LatticeColors.TextPrimary,
-    surface = LatticeColors.SurfaceLow,
-    onSurface = LatticeColors.TextPrimary,
-    surfaceVariant = LatticeColors.SurfaceMid,
-    onSurfaceVariant = LatticeColors.TextSecondary,
-    outline = LatticeColors.BorderStrong,
-    outlineVariant = LatticeColors.Border,
-    error = LatticeColors.Danger,
+/** User-selectable appearance. System follows the device's dark-mode setting. */
+enum class LatticeThemeMode(val storageKey: String, val label: String) {
+    SYSTEM("system", "System"),
+    LIGHT("light", "Light"),
+    DARK("dark", "Dark");
+
+    companion object {
+        fun fromKey(key: String?): LatticeThemeMode =
+            entries.firstOrNull { it.storageKey == key } ?: SYSTEM
+    }
+}
+
+/** Persists the appearance choice across launches. */
+object LatticeThemePrefs {
+    private const val PREFS = "lattice_prefs"
+    private const val KEY_THEME = "theme_mode"
+
+    fun loadMode(context: Context): LatticeThemeMode {
+        val stored = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_THEME, null)
+        return LatticeThemeMode.fromKey(stored)
+    }
+
+    fun saveMode(context: Context, mode: LatticeThemeMode) {
+        context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_THEME, mode.storageKey)
+            .apply()
+    }
+
+    fun isSystemDark(context: Context): Boolean {
+        val mode = context.applicationContext.resources.configuration.uiMode and
+            Configuration.UI_MODE_NIGHT_MASK
+        return mode == Configuration.UI_MODE_NIGHT_YES
+    }
+
+    fun resolveDark(context: Context, mode: LatticeThemeMode): Boolean = when (mode) {
+        LatticeThemeMode.SYSTEM -> isSystemDark(context)
+        LatticeThemeMode.LIGHT -> false
+        LatticeThemeMode.DARK -> true
+    }
+}
+
+/** Snap the token holder before first draw (prevents a wrong-theme flash). */
+fun applyLatticePalette(dark: Boolean) {
+    LatticeColors.setPalette(if (dark) DarkLatticePalette else LightLatticePalette)
+}
+
+private val DarkLatticeColorScheme = darkColorScheme(
+    primary = DarkLatticePalette.accent,
+    onPrimary = DarkLatticePalette.onGradient,
+    primaryContainer = DarkLatticePalette.accentDim,
+    onPrimaryContainer = DarkLatticePalette.accent,
+    secondary = DarkLatticePalette.accentSoft,
+    onSecondary = DarkLatticePalette.onGradient,
+    secondaryContainer = DarkLatticePalette.amberDim,
+    onSecondaryContainer = DarkLatticePalette.accentSoft,
+    tertiary = DarkLatticePalette.presence,
+    onTertiary = Color.Black,
+    tertiaryContainer = DarkLatticePalette.presence.copy(alpha = 0.14f),
+    onTertiaryContainer = DarkLatticePalette.presence,
+    background = DarkLatticePalette.canvas,
+    onBackground = DarkLatticePalette.textPrimary,
+    surface = DarkLatticePalette.surfaceLow,
+    onSurface = DarkLatticePalette.textPrimary,
+    surfaceVariant = DarkLatticePalette.surfaceMid,
+    onSurfaceVariant = DarkLatticePalette.textSecondary,
+    outline = DarkLatticePalette.borderStrong,
+    outlineVariant = DarkLatticePalette.border,
+    error = DarkLatticePalette.danger,
     onError = Color.White,
-    scrim = Color.Black
+    scrim = DarkLatticePalette.scrim
+)
+
+private val LightLatticeColorScheme = lightColorScheme(
+    primary = LightLatticePalette.accent,
+    onPrimary = LightLatticePalette.onGradient,
+    primaryContainer = LightLatticePalette.accentDim,
+    onPrimaryContainer = LightLatticePalette.accent,
+    secondary = LightLatticePalette.accentSoft,
+    onSecondary = LightLatticePalette.onGradient,
+    secondaryContainer = LightLatticePalette.amberDim,
+    onSecondaryContainer = LightLatticePalette.accentSoft,
+    tertiary = LightLatticePalette.presence,
+    onTertiary = Color.White,
+    tertiaryContainer = LightLatticePalette.presence.copy(alpha = 0.12f),
+    onTertiaryContainer = LightLatticePalette.presence,
+    background = LightLatticePalette.canvas,
+    onBackground = LightLatticePalette.textPrimary,
+    surface = LightLatticePalette.surfaceLow,
+    onSurface = LightLatticePalette.textPrimary,
+    surfaceVariant = LightLatticePalette.surfaceMid,
+    onSurfaceVariant = LightLatticePalette.textSecondary,
+    outline = LightLatticePalette.borderStrong,
+    outlineVariant = LightLatticePalette.border,
+    error = LightLatticePalette.danger,
+    onError = Color.White,
+    scrim = LightLatticePalette.scrim
 )
 
 private val LatticeTypography = Typography(
@@ -297,17 +528,116 @@ private val LatticeTypography = Typography(
     labelSmall = LatticeType.MonoLabel
 )
 
+/** Interpolated palette so switching appearance dissolves black into white. */
 @Composable
-fun LatticeTheme(content: @Composable () -> Unit) {
+private fun animatedToken(
+    target: LatticePalette,
+    spec: androidx.compose.animation.core.AnimationSpec<Color>,
+    label: String,
+    selector: (LatticePalette) -> Color
+): Color = animateColorAsState(
+    targetValue = selector(target),
+    animationSpec = spec,
+    label = label
+).value
+
+@Composable
+private fun rememberAnimatedPalette(dark: Boolean): LatticePalette {
+    val target = if (dark) DarkLatticePalette else LightLatticePalette
+    val spec = tween<Color>(LatticeMotion.THEME_MS, easing = LatticeMotion.FluidEase)
+
+    return LatticePalette(
+        dark = dark,
+        canvas = animatedToken(target, spec, "canvas") { it.canvas },
+        panel = animatedToken(target, spec, "panel") { it.panel },
+        surfaceLow = animatedToken(target, spec, "surfaceLow") { it.surfaceLow },
+        surfaceMid = animatedToken(target, spec, "surfaceMid") { it.surfaceMid },
+        surfaceHigh = animatedToken(target, spec, "surfaceHigh") { it.surfaceHigh },
+        border = animatedToken(target, spec, "border") { it.border },
+        borderStrong = animatedToken(target, spec, "borderStrong") { it.borderStrong },
+        textPrimary = animatedToken(target, spec, "textPrimary") { it.textPrimary },
+        textSecondary = animatedToken(target, spec, "textSecondary") { it.textSecondary },
+        textTertiary = animatedToken(target, spec, "textTertiary") { it.textTertiary },
+        gradientStart = animatedToken(target, spec, "gradientStart") { it.gradientStart },
+        gradientWarm = animatedToken(target, spec, "gradientWarm") { it.gradientWarm },
+        gradientOrange = animatedToken(target, spec, "gradientOrange") { it.gradientOrange },
+        gradientEnd = animatedToken(target, spec, "gradientEnd") { it.gradientEnd },
+        accent = animatedToken(target, spec, "accent") { it.accent },
+        accentSoft = animatedToken(target, spec, "accentSoft") { it.accentSoft },
+        accentDim = animatedToken(target, spec, "accentDim") { it.accentDim },
+        accentGhost = animatedToken(target, spec, "accentGhost") { it.accentGhost },
+        amber = animatedToken(target, spec, "amber") { it.amber },
+        amberDim = animatedToken(target, spec, "amberDim") { it.amberDim },
+        amberGhost = animatedToken(target, spec, "amberGhost") { it.amberGhost },
+        danger = animatedToken(target, spec, "danger") { it.danger },
+        dangerDim = animatedToken(target, spec, "dangerDim") { it.dangerDim },
+        presence = animatedToken(target, spec, "presence") { it.presence },
+        bubbleOutgoing = animatedToken(target, spec, "bubbleOutgoing") { it.bubbleOutgoing },
+        onGradient = animatedToken(target, spec, "onGradient") { it.onGradient },
+        scrim = animatedToken(target, spec, "scrim") { it.scrim }
+    )
+}
+
+@Composable
+fun LatticeTheme(
+    darkTheme: Boolean = true,
+    content: @Composable () -> Unit
+) {
+    val animated = rememberAnimatedPalette(darkTheme)
+    // Publish the interpolated palette; snapshot readers (including draw
+    // lambdas and Canvases) update in the same frame.
+    SideEffect { LatticeColors.setPalette(animated) }
+
+    val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestPalette = rememberUpdatedState(animated)
+    val latestDark = rememberUpdatedState(darkTheme)
+    // The palette holder is process-wide, so another LatticeTheme surface (the
+    // dark QR scanner) can overwrite it while this activity is paused. Re-publish
+    // whenever this activity comes back to the foreground so the theme, status
+    // bar ink and LocalContentColor always agree on resume.
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START || event == Lifecycle.Event.ON_RESUME) {
+                LatticeColors.setPalette(latestPalette.value)
+                if (!view.isInEditMode) {
+                    applyLatticeWindow(view, latestDark.value)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    if (!view.isInEditMode) {
+        SideEffect { applyLatticeWindow(view, darkTheme) }
+    }
+
     MaterialTheme(
-        colorScheme = LatticeColorScheme,
+        colorScheme = if (darkTheme) DarkLatticeColorScheme else LightLatticeColorScheme,
         typography = LatticeTypography,
         shapes = androidx.compose.material3.Shapes(
             small = LatticeShapes.CardSmall,
             medium = LatticeShapes.Card,
             large = LatticeShapes.Block
-        ),
-        content = content
+        )
+    ) {
+        CompositionLocalProvider(
+            LocalContentColor provides animated.textPrimary,
+            content = content
+        )
+    }
+}
+
+/** System bar ink + window backing for the active appearance. */
+private fun applyLatticeWindow(view: View, darkTheme: Boolean) {
+    val window = (view.context as? Activity)?.window ?: return
+    WindowCompat.getInsetsController(window, view).apply {
+        isAppearanceLightStatusBars = !darkTheme
+        isAppearanceLightNavigationBars = !darkTheme
+    }
+    window.setBackgroundDrawable(
+        ColorDrawable(if (darkTheme) 0xFF000000.toInt() else 0xFFFFFFFF.toInt())
     )
 }
 
@@ -356,13 +686,7 @@ class LatticeHaptics(private val view: View) {
 
     /** Subtle canvas vibration when Radar drops in. */
     fun canvasVibration() {
-        perform(
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                HapticFeedbackConstants.CLOCK_TICK
-            } else {
-                HapticFeedbackConstants.VIRTUAL_KEY
-            }
-        )
+        perform(HapticFeedbackConstants.CLOCK_TICK)
     }
 }
 
@@ -379,7 +703,17 @@ fun rememberLatticeHaptics(): LatticeHaptics {
 @Composable
 fun rememberLatticeAnimationsEnabled(): Boolean {
     val view = LocalView.current
-    return remember(view) { ValueAnimator.areAnimatorsEnabled() }
+    return remember(view) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ValueAnimator.areAnimatorsEnabled()
+        } else {
+            Settings.Global.getFloat(
+                view.context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f
+            ) != 0f
+        }
+    }
 }
 
 // ============================================================================
@@ -441,18 +775,24 @@ fun AccentChip(
 /** Pulsing status dot. */
 @Composable
 fun StatusDot(color: Color, modifier: Modifier = Modifier, pulse: Boolean = true) {
-    val animationsEnabled = rememberLatticeAnimationsEnabled()
-    val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "dot")
-    val animatedAlpha by transition.animateFloat(
-        initialValue = if (pulse) 0.35f else 1f,
-        targetValue = 1f,
-        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
-            animation = androidx.compose.animation.core.tween(1_400, easing = LatticeMotion.FluidEase),
-            repeatMode = androidx.compose.animation.core.RepeatMode.Reverse
-        ),
-        label = "dotAlpha"
-    )
-    val alpha = if (pulse && animationsEnabled) animatedAlpha else 1f
+    // Steady dots (the common case) and reduced-motion users never start an
+    // infinite animation, so long lists stay idle between frames.
+    val animationsEnabled = if (pulse) rememberLatticeAnimationsEnabled() else false
+    val alpha = if (pulse && animationsEnabled) {
+        val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "dot")
+        val animatedAlpha by transition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1f,
+            animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+                animation = androidx.compose.animation.core.tween(1_400, easing = LatticeMotion.FluidEase),
+                repeatMode = androidx.compose.animation.core.RepeatMode.Reverse
+            ),
+            label = "dotAlpha"
+        )
+        animatedAlpha
+    } else {
+        1f
+    }
     Box(
         modifier = modifier
             .size(7.dp)
@@ -466,20 +806,24 @@ fun StatusDot(color: Color, modifier: Modifier = Modifier, pulse: Boolean = true
 fun ShimmerLine(
     active: Boolean,
     modifier: Modifier = Modifier,
-    color: Color = LatticeColors.Cyan
+    color: Color = LatticeColors.Accent
 ) {
     if (!active) return
     val animationsEnabled = rememberLatticeAnimationsEnabled()
-    val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "shimmer")
-    val animatedProgress by transition.animateFloat(
-        initialValue = -1f,
-        targetValue = 2f,
-        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
-            animation = androidx.compose.animation.core.tween(1_600, easing = androidx.compose.animation.core.LinearEasing)
-        ),
-        label = "shimmerProgress"
-    )
-    val progress = if (animationsEnabled) animatedProgress else 0.5f
+    val progress = if (animationsEnabled) {
+        val transition = androidx.compose.animation.core.rememberInfiniteTransition(label = "shimmer")
+        val animatedProgress by transition.animateFloat(
+            initialValue = -1f,
+            targetValue = 2f,
+            animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+                animation = androidx.compose.animation.core.tween(1_600, easing = androidx.compose.animation.core.LinearEasing)
+            ),
+            label = "shimmerProgress"
+        )
+        animatedProgress
+    } else {
+        0.5f
+    }
     androidx.compose.foundation.Canvas(modifier = modifier.height(1.dp)) {
         val w = size.width
         val center = progress * w
@@ -534,30 +878,45 @@ fun InitialsAvatar(
     tone: Color,
     modifier: Modifier = Modifier,
     size: androidx.compose.ui.unit.Dp = 48.dp,
-    online: Boolean = false
+    online: Boolean = false,
+    photoPath: String? = null
 ) {
+    val dotSize = (size.value * 0.26f).dp
+    val photo = rememberBitmapFile(photoPath, maxDim = 384)
     Box(modifier = modifier.size(size), contentAlignment = Alignment.Center) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .clip(CircleShape)
-                .background(tone.copy(alpha = 0.16f))
-                .border(1.dp, tone.copy(alpha = 0.32f), CircleShape),
+                .background(LatticeColors.Panel)
+                .border(1.dp, tone.copy(alpha = 0.34f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = avatarInitials(name),
-                style = LatticeType.ItemTitle.copy(
-                    fontSize = if (size >= 44.dp) 17.sp else 15.sp
-                ),
-                color = tone
-            )
+            if (photo != null) {
+                androidx.compose.foundation.Image(
+                    bitmap = photo,
+                    contentDescription = "Profile photo",
+                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().clip(CircleShape)
+                )
+            } else {
+                Text(
+                    text = avatarInitials(name),
+                    style = LatticeType.ItemTitle.copy(
+                        fontSize = if (size >= 44.dp) 16.sp else 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.3.sp
+                    ),
+                    color = tone,
+                    maxLines = 1
+                )
+            }
         }
         if (online) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .size((size.value * 0.27f).dp)
+                    .size(dotSize)
                     .clip(CircleShape)
                     .background(LatticeColors.Presence)
                     .border(2.dp, LatticeColors.Canvas, CircleShape)

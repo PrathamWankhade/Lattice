@@ -43,6 +43,13 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
+The FFI crate includes a protocol-level fragmentation round trip,
+`large_direct_message_is_fragmented_and_reassembled_on_receipt`, which seals a
+payload larger than one BLE frame with an explicit `max_payload` budget, checks
+that it leaves as multiple `IS_FRAGMENT` frames, feeds them back through
+`on_bytes_received`, and confirms the recipient decrypts the original body. The
+`mesh-ffi` suite has 15 tests covering fragmentation, custody, and sync.
+
 ### SQLCipher persistence tests
 
 ```powershell
@@ -163,6 +170,11 @@ The APK should exist at:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
+Version 2.0.0 uses `versionCode = 2` and `versionName = "2.0.0"`. If native code
+under `crates/ffi` changed, rebuild the JNI libraries for all three Android ABIs
+before assembling the APK so the packaged `libmesh_ffi.so` matches the Kotlin
+interface (the fragmentation entry point added a `max_payload` parameter).
+
 Install it on an attached, authorized device:
 
 ```powershell
@@ -224,6 +236,57 @@ discovery first.
 - [ ] The conversation remains readable with Message details collapsed; opening it
       reveals packet/custody diagnostics.
 
+### Onboarding, profile, and rich chat (v2.0.0)
+
+- [ ] On a fresh install (or after clearing app data), the three onboarding pages
+      appear; page 3 requires a name, accepts an avatar from camera or gallery,
+      shows the generated `LT-XXXX-XXXX-XXXX` ID, and persists the profile.
+- [ ] Text entered in the name, about, search, and composer fields is legible in
+      both Dark and Light appearances.
+- [ ] Tapping a conversation header opens Contact info (avatar, name, Lattice ID,
+      safety number, message/media counts) and Back returns to the conversation.
+- [ ] Tapping the header of a group conversation opens Group info with group ID,
+      message/media counts, and members.
+- [ ] The attach toggle opens Camera, Photos, Location, and Live location; Emoji
+      and GIF open their respective panels.
+- [ ] Emoji-only messages render enlarged; mixed prose stays at body size.
+- [ ] A GIF sticker sends and renders as an animated sticker on the other phone.
+- [ ] A gallery or camera photo arrives on the other phone as a rendered image and
+      both sender and receiver show **Delivered** for the message.
+- [ ] Current location sends a coordinate card whose Open in Maps action works.
+- [ ] Live location shows a 15-minute countdown, updates every ~20 seconds while
+      the conversation is open, and ends cleanly.
+- [ ] Long-press reaction adds/removes an emoji pill; the reaction also appears on
+      the peer's copy of that message.
+- [ ] Settings → Appearance switches System/Light/Dark; every surface, including
+      inputs and the About icon tile, follows the palette and the launcher alias
+      updates.
+- [ ] With no nearby devices, Network shows only the calm empty state with no
+      stray radar geometry; with peers present, the topology and inspector return.
+- [ ] Remove animations in Android accessibility settings stops decorative radar
+      and GIF animation without hiding message content or state.
+
+### Recorded 2.0.0 results
+
+Device runs used two physical phones on airplane-mode-style offline tests with
+Bluetooth enabled:
+
+| Device | Android | Role in run |
+| --- | --- | --- |
+| Redmi Note 8 (`13785e23`) | 11 / API 30 | Onboarded as Pratham; sent texts, emoji, GIF, location, live location, photos, reactions |
+| Redmi 9A (`PR6DMRCEG6NBUGWC`) | 10 / API 29 | Onboarded as Tiku; received, replied, reacted, received photos |
+
+Observed on both phones before the USB connection dropped: onboarding and profile
+persistence; text contrast fix on Profile; jumbo emoji send; animated rocket GIF;
+current location (20.90659, 77.77963); live location with countdown and periodic
+updates; cross-device reactions (🔥 and ❤️); contact info and group info pages;
+and two photo messages delivered (including one that had previously stalled,
+delivered after the store-and-forward fragmentation fix). Phone 2's message
+database held 73 messages matching Phone 1, including both photos. The Network
+empty state was validated in a debug-only demo build (`lattice_demo_empty`); the
+empty-state screenshot check and camera-capture re-check were interrupted when adb
+lost both devices and should be completed on the next physical run.
+
 ## Three-phone relay test
 
 Use phones A, B, and C. Position them so A can reach B and B can reach C, while A
@@ -267,6 +330,20 @@ adb shell am start -n mesh.app/mesh.ui.MeshDiagnosticActivity `
 
 The driver waits up to 30 seconds for an eligible peer with both Ed25519 and X25519
 identity material. It is intended for development builds only.
+
+Debug builds also accept demo-mode extras for isolated UI checks. They are ignored
+in release builds:
+
+```powershell
+# Simulated peers instead of the live mesh.
+adb shell am start -n mesh.app/mesh.ui.MeshDiagnosticActivity --ez lattice_demo true
+# Simulated empty network (no discovered nodes) for the Network empty state.
+adb shell am start -n mesh.app/mesh.ui.MeshDiagnosticActivity `
+  --ez lattice_demo true --ez lattice_demo_empty true
+```
+
+Force-stop the app before launching so the new intent extras take effect. To
+restore the real mesh, force-stop and launch the activity normally.
 
 ### Capture focused logs
 

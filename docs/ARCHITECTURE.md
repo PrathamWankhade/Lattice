@@ -150,6 +150,33 @@ A 1 KiB message therefore requires approximately eight fragments before any
 additional payload overhead is considered. Android serializes writes per peer so
 fragments cannot interleave with another outbound write on the same link.
 
+### Rich chat payloads and fragmentation
+
+Plain text messages keep the original unprefixed wire format. Rich chat content
+is encoded by `LatticePayload` as `LATTICE2:` followed by compact JSON with one
+of six types: `text` (escaped plain text that happens to begin with the prefix),
+`photo` (local media ID, compact base64 JPEG thumbnail, dimensions, optional
+caption), `gif` (built-in catalog ID), `loc` (latitude, longitude, current/live
+flag, optional live ID, expiry and label), `live` (live-location update with
+target ID and coordinates), and `react` (target message ID, emoji, removal flag).
+Unknown types, malformed JSON, and unframed legacy bodies decode safely to plain
+text, and control envelopes (`live`, `react`) are excluded from chat-list
+previews and threads.
+
+Because a sealed envelope carrying a photo thumbnail or location easily exceeds
+one BLE write, `onebit_mesh_node_send_direct_message` accepts a `max_payload`
+budget. Android passes the negotiated ATT usable MTU minus the 40-byte outer
+header (minimum 32 bytes), or 185 MTU when no link is up; `0` preserves the
+legacy single-frame path. Larger payloads are split by `mesh_protocol::fragment`
+into `IS_FRAGMENT` frames carrying the original header fields and creation time.
+On receipt, non-BloomSync/non-Provisioning fragment frames are reassembled per
+peer in the FFI reassembler; when complete, the original header is rebuilt
+(`IS_FRAGMENT` cleared, original `hop_count` restored) and passed to
+`router.ingest`, so sealing, routing, custody, and acknowledgement semantics are
+unchanged. Stored bundles offered for forwarding are re-fragmented to a
+conservative 140-byte payload budget by `fragment_link_frame`, and Bloom sync
+summaries subtract the 40-byte header from the negotiated MTU.
+
 ## Sealed envelope
 
 Conceptually, the inner plaintext has the following layout:
@@ -201,6 +228,14 @@ Android Keystore or the corresponding platform facility. The hardware key wraps
 software key material; Android Keystore/StrongBox does not directly store the
 application's Ed25519 or X25519 identity keys.
 
+On Android, the local profile (name, about line, avatar path, onboarding flag)
+lives in `lattice_profile`; reactions live in `lattice_reactions`; groups and
+per-group message logs live in `lattice_groups`; and chat photos are stored as
+app-private JPEGs under `filesDir/lattice_media` with profile avatars under
+`filesDir/profile`. These local records support the UI and are not part of the
+relay protocol; inbound text and rich payloads still pass through the sealed
+envelope and the SQLCipher message history.
+
 ## Routing and synchronization
 
 The current router is epidemic: it does not yet use destination-aware forwarding.
@@ -249,11 +284,11 @@ bundle on a rotating five-minute schedule, providing an eventual recovery path.
 
 | Layer | Responsibilities |
 | --- | --- |
-| Compose UI | Chats, contacts, groups, network inspection, identity, settings, delivery states, and accessibility |
-| Foreground service | Node lifecycle, permissions-aware startup, scan/advertise restart, wake handling, peer state, and UI snapshots |
-| BLE transport | Central and peripheral roles, GATT server/client, MTU negotiation, CCCD readiness, fragmentation I/O, and per-peer write serialization |
+| Compose UI | Onboarding, chats and rich chat, contact/group info, groups, network, identity, settings, update controls, delivery states, and accessibility |
+| Foreground service | Node lifecycle, permissions-aware startup, scan/advertise restart, wake handling, peer state, MTU-sized fragmentation, and UI snapshots |
+| BLE transport | Central and peripheral roles, GATT server/client, MTU negotiation, CCCD readiness, per-peer write serialization, and fragment reassembly at the FFI boundary |
 | JNA bridge | Native-library loading, C function bindings, byte-buffer ownership, and conversion to Kotlin models |
-| Rust mesh node | Identity, beacons, sealed messages, bundle custody, receipts, synchronization, and routing |
+| Rust mesh node | Identity, beacons, sealed messages, payload fragmentation/reassembly, bundle custody, receipts, synchronization, and routing |
 
 The advertised primary packet carries the 128-bit Lattice service UUID. The scan
 response uses a compact 12-byte service-data payload (`dest_hint[8] + nonce[4]`) to
@@ -274,7 +309,12 @@ architectural improvement for reducing storage and airtime as the network grows.
 
 - Routing is epidemic rather than destination-aware.
 - Group broadcast does not provide MLS-style membership and commit ordering.
-- Wi-Fi bulk transfer and encrypted media attachments are not implemented.
+  User-created groups on Android are local fan-out lists over direct messages,
+  and group reactions stay local because device message IDs differ.
+- Wi-Fi bulk transfer is not implemented. Rich payloads are limited to photos
+  resized to at most 1280 px whose compact thumbnail fits the encrypted payload,
+  plus built-in GIF/emoji catalogs and coordinates; there is no arbitrary file
+  transfer.
 - Simulator radio and mobility are synthetic and do not establish handset battery
   or reliability guarantees.
 - iOS transport and background restoration are not implemented.

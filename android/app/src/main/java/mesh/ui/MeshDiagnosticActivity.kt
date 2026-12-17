@@ -23,7 +23,11 @@ import kotlinx.coroutines.launch
 import mesh.app.BuildConfig
 import mesh.transport.MeshForegroundService
 import mesh.ui.lattice.LatticeApp
+import mesh.ui.lattice.LatticeLauncherIcon
 import mesh.ui.lattice.LatticeTheme
+import mesh.ui.lattice.LatticeThemeMode
+import mesh.ui.lattice.LatticeThemePrefs
+import mesh.ui.lattice.applyLatticePalette
 
 class MeshDiagnosticActivity : ComponentActivity() {
 
@@ -37,6 +41,7 @@ class MeshDiagnosticActivity : ComponentActivity() {
     private val boundState = mutableStateOf(false)
     private val refreshState = mutableStateOf(0)
     private val statusState = mutableStateOf("Starting...")
+    private val themeModeState = mutableStateOf(LatticeThemeMode.SYSTEM)
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, service: IBinder) {
@@ -78,6 +83,11 @@ class MeshDiagnosticActivity : ComponentActivity() {
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
+        themeModeState.value = LatticeThemePrefs.loadMode(this)
+        // Snap the token holder before the first composition so the very first
+        // frame already uses the resolved appearance (no dark flash in light mode).
+        applyLatticePalette(LatticeThemePrefs.resolveDark(this, themeModeState.value))
+
         pendingSend = if (BuildConfig.DEBUG) {
             intent?.getStringExtra(EXTRA_SEND_BODY)?.let { body ->
                 intent.getStringExtra(EXTRA_SEND_TO) to body
@@ -96,7 +106,12 @@ class MeshDiagnosticActivity : ComponentActivity() {
         }
 
         setContent {
-            LatticeTheme {
+            val mode = themeModeState.value
+            val darkTheme = LatticeThemePrefs.resolveDark(this, mode)
+            androidx.compose.runtime.LaunchedEffect(darkTheme) {
+                LatticeLauncherIcon.sync(this@MeshDiagnosticActivity.applicationContext, darkTheme)
+            }
+            LatticeTheme(darkTheme = darkTheme) {
                 LatticeApp(
                     bound = boundState.value,
                     service = meshService,
@@ -104,10 +119,25 @@ class MeshDiagnosticActivity : ComponentActivity() {
                     refreshKey = refreshState.value,
                     onScanQr = { qrScanLauncher.launch(QrScannerActivity.newIntent(this)) },
                     onRefreshRequest = { refreshState.value++ },
-                    demo = BuildConfig.DEBUG && intent.getBooleanExtra("lattice_demo", false)
+                    demo = BuildConfig.DEBUG && intent.getBooleanExtra("lattice_demo", false),
+                    demoEmpty = BuildConfig.DEBUG && intent.getBooleanExtra("lattice_demo_empty", false),
+                    themeMode = mode,
+                    onThemeModeChange = { next ->
+                        LatticeThemePrefs.saveMode(this, next)
+                        themeModeState.value = next
+                    },
+                    updateManifestUrl = BuildConfig.UPDATE_MANIFEST_URL
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        LatticeLauncherIcon.sync(
+            applicationContext,
+            LatticeThemePrefs.resolveDark(this, themeModeState.value)
+        )
     }
 
     override fun onDestroy() {

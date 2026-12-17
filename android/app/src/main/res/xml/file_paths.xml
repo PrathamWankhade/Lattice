@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Full-resolution camera captures before they are compressed into media. -->
+    <files-path
+        name="camera_capture"
+        path="camera_capture/" />
+    <files-path
+        name="lattice_media"
+        path="lattice_media/" />
+    <cache-path
+        name="cache"
+        path="." />
+</paths>

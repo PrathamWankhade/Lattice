@@ -7,6 +7,7 @@
 **Nearby delivery over Bluetooth. Store-and-forward when contacts are out of range.<br>
 End-to-end sealed messages, verifiable identities, and no internet dependency.**
 
+[![Release v2.0.0](https://img.shields.io/badge/release-v2.0.0-FF7A24)](https://github.com/PrathamWankhade/Lattice/releases/tag/v2.0.0)
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-11151B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Android SDK 35](https://img.shields.io/badge/Android-SDK%2035-11151B?logo=android&logoColor=32D583)](android/HOW_TO_RUN.md)
 [![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose-11151B?logo=jetpackcompose&logoColor=00D5E8)](android/HOW_TO_RUN.md)
@@ -28,6 +29,27 @@ multi-node simulator**, and a **Kotlin/Jetpack Compose Android application**.
 Lattice is not an internet messenger with an offline toggle: nearby links, delayed
 delivery, and message custody are fundamental parts of the product experience.
 
+## What's new in 2.0.0
+
+Lattice 2.0.0 is the first release that feels like a complete messenger while
+staying fully offline:
+
+- **First-run onboarding** introduces what Lattice is and how nearby delivery
+  works, then creates a local identity with a display name, about line, profile
+  photo, and a stable Lattice user ID derived from the device key.
+- **WhatsApp-style conversation details** — tapping the header opens contact or
+  group info with avatar, about line, Lattice ID, safety number, shared media
+  counts, and verification actions.
+- **Rich chat** — camera and gallery photos, animated GIF stickers, an offline
+  emoji keyboard with enlarged emoji-only messages, current location and live
+  location sharing, and long-press emoji reactions that travel across devices.
+- **Smoother, calmer motion** — retuned elastic press feedback, gated radar
+  animation, a fixed empty Network state, and theme-aware true-black /
+  true-white surfaces across Android 7.0 through Android 15.
+- **MTU-aware message fragmentation** — sealed payloads larger than one BLE
+  frame are fragmented and reassembled end-to-end, including through
+  store-and-forward relays, so photos and rich payloads deliver reliably.
+
 ## Documentation
 
 | Guide | What it covers |
@@ -36,6 +58,7 @@ delivery, and message custody are fundamental parts of the product experience.
 | [System architecture](docs/ARCHITECTURE.md) | Modules, message flow, wire format, sealed envelopes, persistence, and routing |
 | [Security model](docs/SECURITY.md) | Cryptographic protections, identity verification, metadata boundaries, and limitations |
 | [Testing and validation](docs/TESTING.md) | Rust tests, simulator scenarios, recorded metrics, and physical-device checklists |
+| [Obsidian Grid design system](docs/DESIGN.md) | Visual principles, color tokens, geometric icons, screen rules, and accessibility |
 
 ## Why Lattice
 
@@ -45,6 +68,8 @@ delivery, and message custody are fundamental parts of the product experience.
 | **Delayed delivery** | Store-and-forward DTN bundles with custody, expiry, acknowledgements, and anti-entropy sync |
 | **Private content** | X25519 key agreement, ChaCha20-Poly1305 authenticated encryption, and Ed25519 signatures |
 | **Verifiable identity** | Persistent device identity, trust-on-first-use state, QR verification, and safety numbers |
+| **Local profile** | Onboarding name, about line, photo, and a stable `LT-XXXX-XXXX-XXXX` Lattice ID derived from the device key |
+| **Rich conversations** | Photos, animated GIF stickers, offline emojis with jumbo sizing, location and live location, and reactions |
 | **Sender confidentiality** | Sender identity and signature are carried inside the sealed inner envelope |
 | **Understandable delivery** | Distinct sent, waiting, delivered, and expired states rather than ambiguous offline behavior |
 | **Reproducible evaluation** | Seeded multi-node simulation using the real codec, envelope, router, and store |
@@ -152,19 +177,43 @@ troubleshooting, follow the [Android guide](android/HOW_TO_RUN.md).
 
 ## Android experience
 
-The interface is designed to make an unusual transport feel familiar without
-hiding the consequences of disconnected delivery.
+The interface uses the **Obsidian Grid** design system: a true-black foundation,
+geometric outline icons, and a restrained orange-yellow gradient for identity and
+key actions. It makes an unusual transport feel familiar without hiding the
+consequences of disconnected delivery. See [the design guide](docs/DESIGN.md) for
+screen rules and implementation tokens.
 
-- **Chats, People, Network, Groups, and Settings** provide clear primary
-  destinations.
+- **Four primary destinations** — Chats, People, Network, and Groups — with
+  Settings reached from the Chats gear and a four-tab bottom bar.
+- **First-run onboarding** introduces the app and how nearby delivery works, then
+  creates a local profile (display name, about line, avatar, and Lattice ID).
+- **Real navigation** with a back stack, predictive back, and swipe-back; the
+  Network tab is a calm topology view with a clean empty state when no peers are
+  nearby.
 - **Conversation-first hierarchy** prioritizes identity, message previews, time,
   and availability instead of packet telemetry.
 - **Progressive detail** keeps packet IDs, TTL, MTU, custody, and routing metadata
   inside Message details and the Network screen.
-- **Interactive network exploration** distinguishes connected, nearby, and cached
-  peers and exposes an explicit Message action for a selected device.
 - **Accessible status communication** pairs color with icons and text, uses
-  44–48 dp primary touch targets, and respects Android's Remove animations setting.
+  44–48 dp primary touch targets, follows the system Light/Dark appearance, and
+  respects Android's Remove animations setting.
+
+### Rich conversations
+
+Chats carry the features people expect from a modern messenger without ever
+needing a server:
+
+- **Photos** from the camera or gallery are resized to at most 1280 px, stored
+  app-privately on the sender, and sent as a compact thumbnail plus media ID so
+  the receiver renders immediately.
+- **GIF stickers** come from a built-in animated Compose catalog that is fully
+  offline.
+- **Emoji** come from an offline categorized keyboard; messages made only of a
+  few emoji render enlarged, WhatsApp-style.
+- **Location** can be shared once or as a live location for 15 minutes with
+  periodic updates and a countdown.
+- **Reactions** on any message (long-press) include the usual emoji set and sync
+  to the other device as encrypted control envelopes.
 
 ### Delivery language
 
@@ -176,8 +225,12 @@ hiding the consequences of disconnected delivery.
 | **Expired before delivery** | The bundle reached its age or hop limit before acknowledgement |
 
 Delivery states describe transport, **not whether a person has read a message**.
-Media attachments are not enabled yet; the composer states this explicitly rather
-than simulating a successful upload.
+Rich payloads use a `LATTICE2:` JSON envelope inside the same sealed message;
+unknown payload types degrade to plain text, and unframed legacy messages remain
+plain text. Photos are capped at 1280 px and the compact thumbnail travels inside
+the encrypted payload; there is no cloud upload of any kind. The app targets
+Android 7.0 (API 24) through Android 15 (API 35) and adapts to old and new
+runtime-permission models.
 
 ## Security at a glance
 
@@ -217,13 +270,18 @@ physical-device checklists are in [Testing and validation](docs/TESTING.md).
 - Rust protocol, crypto, persistence, routing, FFI, and simulator crates
 - Android dual-role BLE transport and foreground mesh service
 - Direct messages, acknowledgements, store-and-forward relay, and identity persistence
+- MTU-aware fragmentation and reassembly for rich payloads, including store-and-forward
 - QR verification and safety-number workflows
-- Conversation, contact, group-broadcast, network, and administrative UI surfaces
+- First-run onboarding, local profile, contact info, and group info
+- Rich chat: photos, GIF stickers, emoji and jumbo emoji, location and live
+  location, and cross-device reactions
+- Multiple local groups with per-group chats, a New Message sheet, and Network,
+  Settings, About, and update surfaces
 
 ### Planned
 
 - Destination-aware forwarding to reduce epidemic replication cost
-- Wi-Fi bulk transport and encrypted media attachments
+- Wi-Fi bulk transport and larger file attachments
 - Sender-key groups with explicit membership and ordering semantics
 - Additional long-duration device, battery, and delivery-latency measurements
 - iOS transport and background restoration

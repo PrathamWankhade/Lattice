@@ -148,6 +148,45 @@ fn serialize_frames(frames: &[Vec<u8>]) -> Vec<u8> {
     buf
 }
 
+/// Payload budget for frames offered during sync: fits the conservative
+/// 185-byte BLE MTU (182 usable) after the 40-byte outer header.
+const SYNC_PAYLOAD_BUDGET: usize = 140;
+
+/// Re-frame a stored bundle for a link whose writes are MTU-limited. Frames
+/// that already fit pass through untouched; larger ones are split into
+/// `IS_FRAGMENT` frames carrying the original header fields and hop count, so
+/// the receiver can rebuild the exact stored frame before ingest/forwarding.
+fn fragment_link_frame(raw: &[u8]) -> Vec<Vec<u8>> {
+    if raw.len() <= mesh_protocol::HEADER_LEN + SYNC_PAYLOAD_BUDGET {
+        return vec![raw.to_vec()];
+    }
+    let Ok(frame) = Frame::decode(raw) else {
+        return Vec::new();
+    };
+    let Ok(parts) = fragment(frame.header.packet_id, &frame.payload, SYNC_PAYLOAD_BUDGET) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        match Frame::new(
+            frame.header.packet_type,
+            frame.header.flags.with(Flags::IS_FRAGMENT),
+            frame.header.ttl,
+            frame.header.dest_hint,
+            frame.header.packet_id,
+            frame.header.created_at,
+            part,
+        ) {
+            Ok(mut frag_frame) => {
+                frag_frame.header.hop_count = frame.header.hop_count;
+                out.push(frag_frame.encode());
+            }
+            Err(_) => return Vec::new(),
+        }
+    }
+    out
+}
+
 /// Stable per-peer conversation id. Sorting the two keys means both
 /// directions on this device (and every reinstall) land in one thread.
 fn conversation_id(a: &[u8; 32], b: &[u8; 32]) -> [u8; 16] {
@@ -367,7 +406,11 @@ pub extern "C" fn onebit_mesh_node_on_peer_connected(
 
     let summary = inner.router.sync_summary();
     let encoded = summary.encode();
-    let budget = (usable_mtu as usize).max(20);
+    // usable_mtu is the ATT payload limit; leave room for the 40-byte frame
+    // header so each BloomSync fragment fits one BLE write.
+    let budget = (usable_mtu as usize)
+        .saturating_sub(mesh_protocol::HEADER_LEN)
+        .max(32);
 
     let packet_id = PacketId::derive(
         b"mesh-sync",
@@ -437,6 +480,9 @@ pub extern "C" fn onebit_mesh_node_tick_gc(node: *const MeshNode) -> u32 {
     inner.store.evict_to_cap(100 * 1024 * 1024).unwrap_or(0) as u32
 }
 
+/// `max_payload` is the largest frame payload the link can carry in one BLE
+/// write (header excluded). Payloads that do not fit are split into
+/// `IS_FRAGMENT` frames; 0 keeps the legacy single unfragmented frame.
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_send_direct_message(
     node: *const MeshNode,
@@ -447,6 +493,7 @@ pub extern "C" fn onebit_mesh_node_send_direct_message(
     body: *const u8,
     body_len: u32,
     now_ms: u64,
+    max_payload: u32,
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
@@ -516,7 +563,50 @@ pub extern "C" fn onebit_mesh_node_send_direct_message(
         let _ = inner
             .store
             .insert_message(&conv, &packet_id.0, &our_ed, &recipient.ed25519, &text, now_s);
-        let buf = serialize_frames(&[frame.encode()]);
+
+        // Rich chat payloads (photo thumbnails, location cards) are far larger
+        // than one BLE write. Split the sealed envelope into link-sized
+        // fragments wrapped in IS_FRAGMENT frames so the peer can rebuild the
+        // exact original frame before routing. Small messages keep the single
+        // unfragmented frame older builds expect.
+        let budget = (max_payload as usize).max(32);
+        let encoded = frame.encode();
+        let frames: Vec<Vec<u8>> = if max_payload == 0
+            || encoded.len() <= mesh_protocol::HEADER_LEN + budget
+        {
+            vec![encoded]
+        } else {
+            match fragment(packet_id, &frame.payload, budget) {
+                Ok(parts) => {
+                    let mut out = Vec::with_capacity(parts.len());
+                    let mut ok = true;
+                    for part in parts {
+                        match Frame::new(
+                            PacketType::Direct,
+                            frame.header.flags.with(Flags::IS_FRAGMENT),
+                            frame.header.ttl,
+                            frame.header.dest_hint,
+                            packet_id,
+                            frame.header.created_at,
+                            part,
+                        ) {
+                            Ok(frag_frame) => out.push(frag_frame.encode()),
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        out
+                    } else {
+                        vec![frame.encode()]
+                    }
+                }
+                Err(_) => vec![frame.encode()],
+            }
+        };
+        let buf = serialize_frames(&frames);
         unsafe {
             write_out(&buf, out_buf, out_buf_len);
         }
@@ -619,13 +709,55 @@ pub extern "C" fn onebit_mesh_node_on_bytes_received(
             }
         }
     } else {
+        // 0. Reassemble fragmented routed frames (for example a rich chat
+        //    payload split across several BLE writes) before the router sees
+        //    them. BloomSync fragments keep their frame-level handling below.
+        let mut reassembled: Option<Vec<u8>> = None;
+        let mut awaiting_fragments = false;
+        if let Some(frame) = frame.as_ref() {
+            if frame.header.flags.contains(Flags::IS_FRAGMENT)
+                && frame.header.packet_type != PacketType::BloomSync
+            {
+                match inner.reassembler.push(&frame.payload, now_s) {
+                    Ok(Some(complete)) => {
+                        let mut flags = frame.header.flags;
+                        flags.0 &= !Flags::IS_FRAGMENT;
+                        match Frame::new(
+                            frame.header.packet_type,
+                            flags,
+                            frame.header.ttl,
+                            frame.header.dest_hint,
+                            frame.header.packet_id,
+                            frame.header.created_at,
+                            complete,
+                        ) {
+                            Ok(mut full) => {
+                                full.header.hop_count = frame.header.hop_count;
+                                reassembled = Some(full.encode());
+                            }
+                            Err(_) => awaiting_fragments = true,
+                        }
+                    }
+                    _ => awaiting_fragments = true,
+                }
+            }
+        }
+
         // 1. Ingest the frame into the router (handles dedup, delivery, storage).
-        let outcome = inner.router.ingest(data, now_s);
+        let outcome = if awaiting_fragments {
+            None
+        } else {
+            Some(
+                inner
+                    .router
+                    .ingest(reassembled.as_deref().unwrap_or(data), now_s),
+            )
+        };
 
         // Surface delivered messages (Direct or Receipt) to Kotlin.
         use mesh_dtn::router::IngestOutcome;
         match outcome {
-            IngestOutcome::Delivered { packet_id, message } => {
+            Some(IngestOutcome::Delivered { packet_id, message }) => {
                 // Persist the plaintext locally so a restart can rebuild the
                 // thread even though the relay bundle is sealed.
                 if message.content_type == CONTENT_TEXT {
@@ -674,7 +806,9 @@ pub extern "C" fn onebit_mesh_node_on_bytes_received(
                             now_s,
                             max_frames,
                         );
-                        out_frames.extend(frames);
+                        for raw in frames {
+                            out_frames.extend(fragment_link_frame(&raw));
+                        }
                     }
                 }
             }
@@ -740,6 +874,10 @@ pub extern "C" fn onebit_mesh_node_frames_for_peer(
         now_ms / 1_000,
         max_frames as usize,
     );
+    let frames: Vec<Vec<u8>> = frames
+        .iter()
+        .flat_map(|raw| fragment_link_frame(raw))
+        .collect();
 
     let buf = serialize_frames(&frames);
     unsafe {
@@ -2556,6 +2694,7 @@ mod tests {
             body.as_ptr(),
             body.len() as u32,
             now_ms(),
+            0,
             std::ptr::null_mut(),
             &mut len,
         );
@@ -2693,6 +2832,7 @@ mod tests {
                 body.as_ptr(),
                 body.len() as u32,
                 now_ms(),
+                0,
                 send_buf.as_mut_ptr(),
                 &mut send_len,
             ),
@@ -2781,6 +2921,77 @@ mod tests {
             1,
             "the delivered receipt confirms the outgoing message"
         );
+
+        unsafe {
+            onebit_mesh_node_free(alice);
+            onebit_mesh_node_free(bob);
+        }
+        cleanup(&alice_path);
+        cleanup(&bob_path);
+    }
+
+    #[test]
+    fn large_direct_message_is_fragmented_and_reassembled_on_receipt() {
+        let (alice, alice_path) = file_node_seeded("frag-rt-alice", 61);
+        let (bob, bob_path) = file_node_seeded("frag-rt-bob", 71);
+        let bob_pub = lock(bob).identity.public();
+        let body = format!("LATTICE2:{}", "x".repeat(2000)).into_bytes();
+
+        let mut send_buf = vec![0u8; 64 * 1024];
+        let mut send_len = send_buf.len() as u32;
+        assert_eq!(
+            onebit_mesh_node_send_direct_message(
+                alice,
+                bob_pub.ed25519.as_ptr(),
+                32,
+                bob_pub.x25519.as_ptr(),
+                32,
+                body.as_ptr(),
+                body.len() as u32,
+                now_ms(),
+                120,
+                send_buf.as_mut_ptr(),
+                &mut send_len,
+            ),
+            0
+        );
+        let frames = split_frames(&send_buf[..send_len as usize]);
+        assert!(frames.len() > 1, "large payload must leave as fragments");
+        for raw in &frames {
+            let decoded = Frame::decode(raw).expect("fragment frame");
+            assert!(decoded.header.flags.contains(Flags::IS_FRAGMENT));
+            assert!(
+                decoded.payload.len() <= 120,
+                "fragment payload respects the link budget"
+            );
+        }
+
+        // Partial delivery: nothing is handed to the router until the last
+        // fragment arrives.
+        feed_frames(bob, "AA:01", &frames[..frames.len() - 1]);
+        let mut delivered = vec![0u8; 64 * 1024];
+        let mut delivered_len = delivered.len() as u32;
+        assert_eq!(
+            onebit_mesh_node_take_delivered(bob, delivered.as_mut_ptr(), &mut delivered_len),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(delivered[0..4].try_into().unwrap()),
+            0,
+            "partial fragments are not delivered"
+        );
+
+        feed_frames(bob, "AA:01", &frames[frames.len() - 1..]);
+        let mut delivered_len = delivered.len() as u32;
+        assert_eq!(
+            onebit_mesh_node_take_delivered(bob, delivered.as_mut_ptr(), &mut delivered_len),
+            0
+        );
+        let delivered = &delivered[..delivered_len as usize];
+        assert_eq!(u32::from_le_bytes(delivered[0..4].try_into().unwrap()), 1);
+        let body_len = u32::from_le_bytes(delivered[4..8].try_into().unwrap()) as usize;
+        assert_eq!(body_len, body.len());
+        assert_eq!(&delivered[9..9 + body_len], body.as_slice());
 
         unsafe {
             onebit_mesh_node_free(alice);

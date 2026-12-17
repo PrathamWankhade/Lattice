@@ -11,8 +11,15 @@ android {
         applicationId = "mesh.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "2.0.0"
+
+        // In-app update manifest (JSON). Override with
+        // -Plattice.updateManifestUrl=https://... or LATTICE_UPDATE_MANIFEST_URL.
+        def manifestUrl = (project.findProperty("lattice.updateManifestUrl")
+                ?: System.getenv("LATTICE_UPDATE_MANIFEST_URL")
+                ?: "").toString()
+        buildConfigField "String", "UPDATE_MANIFEST_URL", "\"${manifestUrl.replace('\\', '\\\\').replace('"', '\\"')}\""
     }
 
     sourceSets {

@@ -223,7 +223,7 @@ private fun PeopleSearchField(value: String, onValueChange: (String) -> Unit) {
                 value = value,
                 onValueChange = onValueChange,
                 singleLine = true,
-                textStyle = LatticeType.Body,
+                textStyle = LatticeType.Body.copy(color = LatticeColors.TextPrimary),
                 cursorBrush = SolidColor(LatticeColors.Cyan),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 modifier = Modifier.fillMaxWidth()
@@ -307,7 +307,8 @@ private fun PeopleRow(node: LiveNode, messages: List<UiMessage>, onClick: () -> 
                 if (latest != null) {
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
-                        text = (if (latest.isOutgoing) "You: " else "") + latest.body,
+                        text = (if (latest.isOutgoing) "You: " else "") +
+                            (LatticePayload.preview(latest.body) ?: "Updated live location"),
                         style = LatticeType.BodySecondary,
                         color = LatticeColors.TextSecondary,
                         maxLines = 1,

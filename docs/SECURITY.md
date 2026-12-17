@@ -31,6 +31,9 @@ device integrity, platform behavior, and the user's operational environment.
 | Identity verification | QR safety numbers let users detect identity substitution during verification |
 | Relay isolation | Relays route outer headers and ciphertext without decrypting inner messages |
 | Recipient binding | Recipient information is checked inside the ciphertext |
+| Rich content protection | Photo thumbnails, coordinates, GIF IDs, emoji, and reactions travel inside the same sealed envelopes |
+| Local data minimization | Profile, full photos, and reactions stay in app-private storage; media is re-encoded to strip EXIF |
+| Location consent | Coordinates are shared only after a per-action permission request and live sharing expires after 15 minutes |
 | Local retention control | Bundle age/hop expiry, storage caps, and eviction limit stale relay data |
 
 These mechanisms protect specific parts of the system. They do not make a
@@ -149,6 +152,33 @@ This distinction matters:
 A production deployment should verify the exact key-storage path on every supported
 Android version rather than assuming that a platform API implies a complete threat
 solution.
+
+### Local profile, media, and location
+
+The name, about line, and avatar entered during onboarding are local data stored
+in app-private SharedPreferences and files; they are not broadcast to peers.
+Contact info derives a peer's Lattice ID from its Ed25519 key and shows a local
+default about line until profiles are exchanged over the protocol.
+
+Chat photos chosen from the camera or gallery are decoded to a bitmap, resized to
+at most 1280 px, and re-encoded as JPEG, which discards EXIF metadata including
+GPS tags. The sender keeps the full file under `filesDir/lattice_media`; the
+encrypted message carries only a compact thumbnail (about 300 px) and dimensions.
+A receiver materialises that thumbnail as an app-private file and never receives
+the sender's original file. GIF stickers and emoji are built-in catalogs, so no
+third-party asset requests occur.
+
+Location sharing is opt-in per message. Tapping Current location or Live location
+requests fine/coarse location permission at that moment, reads a recent fix, and
+places the coordinates inside the sealed envelope; no location is shared in the
+background. Live location sends position updates while its conversation is open
+for at most 15 minutes, then stops, and the bubble shows an ended state. Opening
+coordinates in a maps app hands them to that external app via a `geo:` URI.
+
+Because rich payloads are larger than a plain text message, their fragment
+counts and timing remain visible to observers at the link layer, even though the
+contents are encrypted. Device backups, screenshots, and shared storage of
+exported files remain governed by the operating system and the user's choices.
 
 ## Delivery and acknowledgement semantics
 

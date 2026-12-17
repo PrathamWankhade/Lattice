@@ -3,13 +3,23 @@ package mesh.ui.lattice
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Box
@@ -25,12 +35,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,11 +49,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.UUID
 import mesh.transport.EnrollmentInfo
 import mesh.transport.DutyPlanInfo
 import mesh.transport.FragmentProgressInfo
@@ -65,6 +75,24 @@ import mesh.transport.UiMessage
 import mesh.ui.bytesToHex
 
 /**
+ * One entry on the real navigation stack. The primary tab shell stays at the
+ * root; every pushed screen (Settings, About, Identity, threads, ...) can be
+ * popped one at a time so Back always returns to the exact previous page.
+ */
+private sealed interface LatticeDestination {
+    data object Settings : LatticeDestination
+    data object About : LatticeDestination
+    data object Identity : LatticeDestination
+    data object Provisioning : LatticeDestination
+    data object Logs : LatticeDestination
+    data object Custody : LatticeDestination
+    data object Profile : LatticeDestination
+    data class NodeThread(val node: LiveNode) : LatticeDestination
+    data class GroupThread(val groupId: String) : LatticeDestination
+    data class ContactInfo(val node: LiveNode) : LatticeDestination
+    data class GroupInfo(val groupId: String) : LatticeDestination
+}
+/**
  * The Lattice shell: primary destinations, message threads and system screens.
  *
  * Messaging stays separate from People, Groups and the Network explorer, while
@@ -79,7 +107,11 @@ fun LatticeApp(
     refreshKey: Int,
     onScanQr: () -> Unit,
     onRefreshRequest: () -> Unit,
-    demo: Boolean = false
+    demo: Boolean = false,
+    demoEmpty: Boolean = false,
+    themeMode: LatticeThemeMode = LatticeThemeMode.SYSTEM,
+    onThemeModeChange: (LatticeThemeMode) -> Unit = {},
+    updateManifestUrl: String = ""
 ) {
     val now = remember { System.currentTimeMillis() }
     val demoNodes = remember {
@@ -260,7 +292,7 @@ fun LatticeApp(
     }
 
     val nodes: List<LiveNode> = if (demo) {
-        demoNodes
+        if (demoEmpty) emptyList() else demoNodes
     } else {
         service?.nodesState?.value ?: emptyList()
     }
@@ -318,54 +350,109 @@ fun LatticeApp(
         service?.fragmentsState?.value ?: emptyList()
     }
 
-    var search by remember { mutableStateOf("") }
-    var tab by remember { mutableStateOf(LatticeTab.CHATS) }
-    var settingsOpen by remember { mutableStateOf(false) }
-    var logsOpen by remember { mutableStateOf(false) }
-    var custodyOpen by remember { mutableStateOf(false) }
-    var groupOpen by remember { mutableStateOf(false) }
-    var identityOpen by remember { mutableStateOf(false) }
-    var provisionOpen by remember { mutableStateOf(false) }
-    var selectedNode by remember { mutableStateOf<LiveNode?>(null) }
-    var notice by remember { mutableStateOf<String?>(null) }
-    var demoNextId by remember { mutableStateOf(100) }
-
-    val haptics = rememberLatticeHaptics()
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-
-    // System back unwinds one level of the in-app navigation stack at a
-    // time: admin screens and overlays first, then thread/group, then the
-    // search query. Only at the inbox root does back fall through to the
-    // activity, finishing it — the standard messenger contract. Without
-    // this, back inside a conversation finished the whole activity.
-    BackHandler(
-        enabled = settingsOpen || logsOpen || custodyOpen ||
-            identityOpen || provisionOpen || groupOpen ||
-            selectedNode != null || search.isNotBlank() || tab != LatticeTab.CHATS
-    ) {
-        when {
-            custodyOpen -> custodyOpen = false
-            logsOpen -> logsOpen = false
-            identityOpen -> identityOpen = false
-            provisionOpen -> provisionOpen = false
-            settingsOpen -> {
-                settingsOpen = false
-                if (tab == LatticeTab.SETTINGS) tab = LatticeTab.CHATS
-            }
-            groupOpen -> groupOpen = false
-            selectedNode != null -> selectedNode = null
-            search.isNotBlank() -> search = ""
-            tab != LatticeTab.CHATS -> tab = LatticeTab.CHATS
+    val haptics = rememberLatticeHaptics()
+    val profileStore = remember { LatticeProfileStore(context) }
+    var profile by remember { mutableStateOf(profileStore.load()) }
+    val identityKey = if (demo) demoIdentity else service?.identityState?.value ?: ByteArray(0)
+    val userId = remember(identityKey) { LatticeUserId.of(identityKey) }
+    val updater = remember(updateManifestUrl) { LatticeUpdater(context, updateManifestUrl) }
+    DisposableEffect(updater) {
+        onDispose { updater.dispose() }
+    }
+    // Quiet automatic check shortly after launch; newer builds download and
+    // hand off to the system installer inside the app.
+    LaunchedEffect(updater) {
+        if (!demo && updater.channelConfigured) {
+            delay(1_200)
+            updater.check(silent = true)
         }
     }
 
-    // Keep the selected node fresh (new RSSI / link state) without changing key.
-    LaunchedEffect(nodes, refreshKey) {
-        val current = selectedNode ?: return@LaunchedEffect
-        val fresh = nodes.firstOrNull {
-            it.peerEd.isNotEmpty() && it.peerEd.contentEquals(current.peerEd)
+    // First launch after install/update: explain Lattice and create the local
+    // identity before the conversation shell is shown.
+    if (!profile.onboarded) {
+        OnboardingScreen(
+            store = profileStore,
+            userId = userId,
+            onComplete = { saved ->
+                profile = saved
+                haptics.softTap()
+            }
+        )
+        return
+    }
+
+    val groupStore = remember { LatticeGroupStore(context) }
+    var groups by remember { mutableStateOf(groupStore.loadGroups()) }
+    var groupMessages by remember { mutableStateOf(groupStore.loadMessages()) }
+    // Control envelopes (live-location pings) stay in the raw stream for state
+    // derivation but never appear as rows in lists or previews.
+    val visibleMessages = remember(messages) {
+        messages.filter { LatticePayload.isRenderable(it.body) }
+    }
+
+    var search by remember { mutableStateOf("") }
+    var tab by remember { mutableStateOf(LatticeTab.CHATS) }
+    var newMessageOpen by remember { mutableStateOf(false) }
+    var createGroupOpen by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    var demoNextId by remember { mutableStateOf(100) }
+    var backStack by remember { mutableStateOf<List<LatticeDestination>>(emptyList()) }
+    var activeNode by remember { mutableStateOf<LiveNode?>(null) }
+    var activeGroupId by remember { mutableStateOf(LatticeGroupStore.DEFAULT_GROUP_ID) }
+    val settingsScrollState = rememberScrollState()
+
+    fun push(destination: LatticeDestination) {
+        backStack = backStack + destination
+    }
+
+    fun pop() {
+        if (backStack.isNotEmpty()) backStack = backStack.dropLast(1)
+    }
+
+    fun openNode(node: LiveNode) {
+        activeNode = node
+        push(LatticeDestination.NodeThread(node))
+    }
+
+    fun openGroup(groupId: String) {
+        activeGroupId = groupId
+        push(LatticeDestination.GroupThread(groupId))
+    }
+
+    // System back unwinds one level of the real navigation stack at a time:
+    // overlays first, then the top pushed screen (Settings, About, Identity,
+    // thread, ...), then search, then non-Chats tabs back to Chats. Only at
+    // the Chats root does back fall through to the activity.
+    BackHandler(
+        enabled = createGroupOpen || newMessageOpen || backStack.isNotEmpty() ||
+            search.isNotBlank() || tab != LatticeTab.CHATS
+    ) {
+        when {
+            createGroupOpen -> createGroupOpen = false
+            newMessageOpen -> newMessageOpen = false
+            backStack.isNotEmpty() -> pop()
+            tab != LatticeTab.CHATS -> tab = LatticeTab.CHATS
+            search.isNotBlank() -> search = ""
         }
-        if (fresh != null) selectedNode = fresh
+    }
+
+    // Keep the active conversation node fresh (new RSSI / link state).
+    LaunchedEffect(nodes, refreshKey) {
+        val current = activeNode ?: return@LaunchedEffect
+        val fresh = nodes.firstOrNull {
+            it.peerEd.isNotEmpty() && current.peerEd.isNotEmpty() &&
+                it.peerEd.contentEquals(current.peerEd)
+        } ?: return@LaunchedEffect
+        if (fresh != current) {
+            activeNode = fresh
+            val top = backStack.lastOrNull()
+            if (top is LatticeDestination.NodeThread) {
+                backStack = backStack.dropLast(1) + LatticeDestination.NodeThread(fresh)
+            }
+        }
     }
 
     LaunchedEffect(notice) {
@@ -375,32 +462,130 @@ fun LatticeApp(
         }
     }
 
-    val screenKey = when {
-        logsOpen -> "logs"
-        custodyOpen -> "custody"
-        identityOpen -> "keys"
-        provisionOpen -> "provision"
-        groupOpen -> "group"
-        selectedNode != null -> "node"
-        else -> when (tab) {
-            LatticeTab.CHATS, LatticeTab.SETTINGS -> "inbox"
+    fun keyOf(node: LiveNode): String = bytesToHex(node.peerEd)
+
+    val groupUiMessages: Map<String, List<UiMessage>> = remember(
+        groupMessages, groups, messages, nodes, demo
+    ) {
+        val byId = groups.associateBy { it.id }
+        groupMessages.groupBy { it.groupId }.mapValues { (groupId, stored) ->
+            val group = byId[groupId]
+            stored.sortedBy { it.timestampMs }.map { saved ->
+                val confirmed = when {
+                    !saved.isOutgoing -> true
+                    demo -> saved.confirmed
+                    group == null -> false
+                    else -> {
+                        val targets = if (group.memberKeys.isEmpty()) {
+                            nodes.filter {
+                                it.connected && it.peerEd.size == 32 && it.peerX.size == 32
+                            }
+                        } else {
+                            nodes.filter {
+                                keyOf(it) in group.memberKeys &&
+                                    it.peerEd.size == 32 && it.peerX.size == 32
+                            }
+                        }
+                        targets.isNotEmpty() && targets.all { target ->
+                            messages.any { message ->
+                                message.isOutgoing &&
+                                    message.senderEd.contentEquals(target.peerEd) &&
+                                    message.body == saved.body &&
+                                    message.timestampMs >= saved.timestampMs - 1_500L &&
+                                    message.confirmed
+                            }
+                        }
+                    }
+                }
+                UiMessage(
+                    id = saved.id,
+                    senderEd = demoIdentity,
+                    body = saved.body,
+                    isOutgoing = saved.isOutgoing,
+                    confirmed = confirmed,
+                    timestampMs = saved.timestampMs
+                )
+            }
+        }
+    }
+
+    val groupSummaries: List<GroupChatSummary> = remember(
+        groups, groupUiMessages, nodes, messages, demo
+    ) {
+        groups.map { group ->
+            val conversation = groupUiMessages[group.id].orEmpty()
+            val expected = (if (group.memberKeys.isEmpty()) nodes.size else group.memberKeys.size) + 1
+            val memberCount = expected.coerceAtLeast(1)
+            val targets = if (group.memberKeys.isEmpty()) {
+                nodes.filter { it.connected }
+            } else {
+                nodes.filter { keyOf(it) in group.memberKeys }
+            }
+            val latest = conversation.lastOrNull { LatticePayload.isRenderable(it.body) }
+            val held = when {
+                latest == null -> 0
+                !latest.isOutgoing -> memberCount
+                demo -> if (latest.confirmed) {
+                    memberCount
+                } else {
+                    (1 + targets.size).coerceAtMost(memberCount)
+                }
+                else -> {
+                    val candidates = if (group.memberKeys.isEmpty()) {
+                        nodes.filter {
+                            it.connected && it.peerEd.size == 32 && it.peerX.size == 32
+                        }
+                    } else {
+                        nodes.filter {
+                            keyOf(it) in group.memberKeys &&
+                                it.peerEd.size == 32 && it.peerX.size == 32
+                        }
+                    }
+                    val delivered = candidates.count { target ->
+                        messages.any { message ->
+                            message.isOutgoing &&
+                                message.senderEd.contentEquals(target.peerEd) &&
+                                message.body == latest.body &&
+                                message.timestampMs >= latest.timestampMs - 1_500L &&
+                                message.confirmed
+                        }
+                    }
+                    (1 + delivered).coerceAtMost(memberCount)
+                }
+            }
+            GroupChatSummary(
+                id = group.id,
+                name = group.name,
+                memberCount = memberCount,
+                carriers = held,
+                latest = latest,
+                memberNames = nodes
+                    .filter { keyOf(it) in group.memberKeys }
+                    .map { it.nickname }
+            )
+        }
+    }
+
+    val topDestination = backStack.lastOrNull()
+
+    val screenKey = when (topDestination) {
+        null -> when (tab) {
+            LatticeTab.CHATS -> "inbox"
             LatticeTab.PEOPLE -> "people"
             LatticeTab.NETWORK -> "network"
             LatticeTab.GROUPS -> "groups"
         }
-    }
-
-    val threadNode = selectedNode
-    val threadMessages = when {
-        groupOpen -> messages
-        threadNode != null && threadNode.peerEd.isNotEmpty() ->
-            messages.filter { it.senderEd.contentEquals(threadNode.peerEd) }
-        else -> emptyList()
-    }
-
-    fun openNode(node: LiveNode) {
-        selectedNode = node
-        groupOpen = false
+        is LatticeDestination.Settings -> "settings"
+        is LatticeDestination.About -> "about"
+        is LatticeDestination.Identity -> "keys"
+        is LatticeDestination.Provisioning -> "provision"
+        is LatticeDestination.Logs -> "logs"
+        is LatticeDestination.Custody -> "custody"
+        is LatticeDestination.Profile -> "profile"
+        is LatticeDestination.NodeThread -> "node"
+        is LatticeDestination.GroupThread -> "group"
+        is LatticeDestination.ContactInfo -> "contact"
+        is LatticeDestination.GroupInfo -> "groupinfo"
     }
 
     fun appendDemoMessage(senderEd: ByteArray, text: String, willConfirm: Boolean): String {
@@ -437,22 +622,56 @@ fun LatticeApp(
         ) ?: false
     }
 
-    fun sendGroup(text: String): Boolean {
+    fun sendGroupMessage(group: LatticeGroup, text: String): Boolean {
+        val nowMs = System.currentTimeMillis()
+        val selectedTargets = if (group.memberKeys.isEmpty()) {
+            nodes.filter { it.connected }.ifEmpty { nodes.take(1) }
+        } else {
+            nodes.filter { keyOf(it) in group.memberKeys }
+        }
+        val ok: Boolean
+        val willConfirm: Boolean
         if (demo) {
-            val target = nodes.firstOrNull { it.connected } ?: nodes.firstOrNull()
-                ?: return false
-            appendDemoMessage(demoIdentity, text, willConfirm = target.connected)
-            return true
+            val target = selectedTargets.firstOrNull()
+            ok = if (group.memberKeys.isEmpty()) {
+                target != null
+            } else {
+                selectedTargets.isNotEmpty()
+            }
+            willConfirm = selectedTargets.any { it.connected }
+        } else {
+            val sendable = selectedTargets.filter { it.peerEd.size == 32 && it.peerX.size == 32 }
+            if (sendable.isEmpty()) return false
+            var any = false
+            for (target in sendable) {
+                any = sendToNode(target, text) || any
+            }
+            ok = any
+            willConfirm = false
         }
-        val targets = nodes.filter {
-            it.connected && it.peerEd.size == 32 && it.peerX.size == 32
+        if (!ok) return false
+
+        val localId = "group-msg-${UUID.randomUUID()}"
+        val message = LatticeGroupMessage(
+            id = localId,
+            groupId = group.id,
+            body = text,
+            isOutgoing = true,
+            confirmed = false,
+            timestampMs = nowMs
+        )
+        groupMessages = groupMessages + message
+        groupStore.saveMessages(groupMessages)
+        if (demo && willConfirm) {
+            scope.launch {
+                delay(900)
+                groupMessages = groupMessages.map { held ->
+                    if (held.id == localId) held.copy(confirmed = true) else held
+                }
+                groupStore.saveMessages(groupMessages)
+            }
         }
-        if (targets.isEmpty()) return false
-        var any = false
-        for (target in targets) {
-            any = sendToNode(target, text) || any
-        }
-        return any
+        return true
     }
 
     fun cycleStrategy() {
@@ -471,26 +690,6 @@ fun LatticeApp(
         val next = !active
         if (demo) demoEmergency = next else service?.setEmergencyBoost(next)
         notice = "POWER • ${if (next) "EMERGENCY BOOST" else "ADAPTIVE"}"
-    }
-
-    fun openTransmissionLog() {
-        logsOpen = true
-        custodyOpen = false
-        identityOpen = false
-        provisionOpen = false
-        groupOpen = false
-        selectedNode = null
-        service?.refreshTransmissionLogs()
-    }
-
-    fun openCustodyQueue() {
-        custodyOpen = true
-        logsOpen = false
-        identityOpen = false
-        provisionOpen = false
-        groupOpen = false
-        selectedNode = null
-        service?.refreshQueue()
     }
 
     /**
@@ -538,29 +737,6 @@ fun LatticeApp(
         }
     }
 
-    /**
-     * Nodes that already hold the latest group message, counting this device.
-     *
-     * The router only knows how many *peers* have handled a bundle, so this
-     * device is added back in — it obviously holds its own copy.
-     */
-    val groupCarriers = remember(messages, nodes) {
-        if (demo) {
-            7
-        } else {
-            messages.lastOrNull()?.id?.takeIf { it.length == 32 }?.let { id ->
-                val packet = ByteArray(16) { i ->
-                    id.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-                }
-                (service?.bundleCarriers(packet) ?: 0) + 1
-            } ?: 1
-        }
-    }
-
-    /** Nodes in the mesh group, counting this device. */
-    val groupMembers = remember(nodes) {
-        if (demo) 9 else nodes.size + 1
-    }
     val animationsEnabled = rememberLatticeAnimationsEnabled()
     val showsPrimaryNavigation = screenKey in setOf("inbox", "people", "network", "groups")
     val contentKey = if (showsPrimaryNavigation) "primary" else screenKey
@@ -578,7 +754,7 @@ fun LatticeApp(
     LaunchedEffect(tab, showsPrimaryNavigation) {
         if (showsPrimaryNavigation) {
             val page = primaryTabs.indexOf(tab).coerceAtLeast(0)
-            if (pagerState.currentPage != page) {
+            if (pagerState.settledPage != page) {
                 if (animationsEnabled) {
                     pagerState.animateScrollToPage(page)
                 } else {
@@ -587,9 +763,13 @@ fun LatticeApp(
             }
         }
     }
-    LaunchedEffect(pagerState.currentPage, settingsOpen) {
-        if (!settingsOpen) {
-            val destination = primaryTabs[pagerState.currentPage]
+    // Sync the bar from the page the pager has *settled* on, never the page
+    // merely passing under the viewport mid-scroll (a Chats -> Groups jump
+    // crosses People and Network first). Using currentPage here cancels the
+    // in-flight scroll and leaves the pager stranded between destinations.
+    LaunchedEffect(pagerState.settledPage, showsPrimaryNavigation) {
+        if (showsPrimaryNavigation) {
+            val destination = primaryTabs[pagerState.settledPage]
             if (tab != destination) tab = destination
         }
     }
@@ -604,18 +784,52 @@ fun LatticeApp(
         AnimatedContent(
             targetState = contentKey,
             transitionSpec = {
-                if (animationsEnabled) {
-                    (
-                        fadeIn(tween(LatticeMotion.CARD_OPEN_MS, easing = LatticeMotion.FluidEase)) +
-                            slideInVertically(
-                                animationSpec = tween(
-                                    LatticeMotion.CARD_OPEN_MS,
-                                    easing = LatticeMotion.FluidEase
-                                )
-                            ) { it / 16 }
-                        ).togetherWith(fadeOut(tween(140)))
-                } else {
+                if (!animationsEnabled) {
                     fadeIn(tween(0)).togetherWith(fadeOut(tween(0)))
+                } else {
+                    val pushedScreens = setOf(
+                        "settings", "about", "logs", "custody", "keys", "provision",
+                        "profile", "contact", "groupinfo"
+                    )
+                    val threadScreens = setOf("node", "group")
+                    val enter = when (targetState) {
+                        "primary" ->
+                            fadeIn(tween(LatticeMotion.SCREEN_MS, easing = LatticeMotion.FluidEase)) +
+                                slideInVertically(
+                                    animationSpec = tween(
+                                        LatticeMotion.SCREEN_MS,
+                                        easing = LatticeMotion.FluidEase
+                                    )
+                                ) { it / 24 }
+                        in pushedScreens ->
+                            fadeIn(tween(280, easing = LatticeMotion.FluidEase)) +
+                                slideInHorizontally(
+                                    animationSpec = tween(
+                                        LatticeMotion.SCREEN_MS,
+                                        easing = LatticeMotion.FluidEase
+                                    )
+                                ) { it / 8 }
+                        in threadScreens ->
+                            fadeIn(tween(240, easing = LatticeMotion.FluidEase)) +
+                                slideInHorizontally(
+                                    animationSpec = tween(
+                                        LatticeMotion.SCREEN_MS,
+                                        easing = LatticeMotion.FluidEase
+                                    )
+                                ) { it / 3 }
+                        else -> fadeIn(
+                            tween(LatticeMotion.SCREEN_MS, easing = LatticeMotion.FluidEase)
+                        )
+                    }
+                    val exit = if (initialState in pushedScreens || initialState in threadScreens) {
+                        fadeOut(tween(170)) +
+                            slideOutHorizontally(
+                                animationSpec = tween(260, easing = LatticeMotion.FluidExitEase)
+                            ) { -it / 12 }
+                    } else {
+                        fadeOut(tween(190))
+                    }
+                    (enter togetherWith exit).using(SizeTransform(clip = false))
                 }
             },
             label = "screen"
@@ -624,7 +838,7 @@ fun LatticeApp(
                 "primary" -> HorizontalPager(
                     state = pagerState,
                     modifier = Modifier.fillMaxSize(),
-                    userScrollEnabled = !settingsOpen
+                    userScrollEnabled = !newMessageOpen && !createGroupOpen
                 ) { page ->
                     when (page) {
                         0 -> Column(modifier = Modifier.fillMaxSize()) {
@@ -633,10 +847,11 @@ fun LatticeApp(
                             }
                             InboxScreen(
                                 nodes = nodes,
-                                messages = messages,
+                                messages = visibleMessages,
+                                groups = groupSummaries,
                                 search = search,
                                 onSearchChange = { search = it },
-                                onOpenGroup = { groupOpen = true; selectedNode = null },
+                                onOpenGroup = { groupId -> openGroup(groupId) },
                                 onOpenNode = { openNode(it) },
                                 onPing = { node ->
                                     val ok = if (demo) {
@@ -666,14 +881,16 @@ fun LatticeApp(
                                     tab = LatticeTab.NETWORK
                                     service?.refreshNodes()
                                 },
-                                groupMembers = groupMembers,
-                                groupCarriers = groupCarriers
+                                onOpenSettings = {
+                                    haptics.softTap()
+                                    push(LatticeDestination.Settings)
+                                }
                             )
                         }
 
                         1 -> PeopleScreen(
                             nodes = nodes,
-                            messages = messages,
+                            messages = visibleMessages,
                             onOpenNode = { openNode(it) },
                             onScanQr = onScanQr
                         )
@@ -693,27 +910,80 @@ fun LatticeApp(
                             health = health,
                             duty = duty,
                             convergence = convergence,
-                            fragments = fragments
+                            fragments = fragments,
+                            active = showsPrimaryNavigation && tab == LatticeTab.NETWORK
                         )
 
                         3 -> GroupsScreen(
-                            messages = messages,
-                            memberCount = groupMembers,
-                            carriers = groupCarriers,
-                            onOpenGroup = { groupOpen = true }
+                            groups = groupSummaries,
+                            nodes = nodes,
+                            onOpenGroup = { groupId -> openGroup(groupId) },
+                            onNewGroup = {
+                                haptics.softTap()
+                                createGroupOpen = true
+                            }
                         )
                     }
                 }
 
+                "settings" -> SettingsDrawer(
+                    scrollState = settingsScrollState,
+                    onDismiss = { pop() },
+                    onOpenAbout = { push(LatticeDestination.About) },
+                    onOpenIdentity = { push(LatticeDestination.Identity) },
+                    onOpenProvisioning = {
+                        service?.refreshProvisioning()
+                        push(LatticeDestination.Provisioning)
+                    },
+                    onScanQr = { onScanQr() },
+                    onRefresh = {
+                        service?.refreshNodes()
+                        onRefreshRequest()
+                        notice = "NODE FEED REFRESHED"
+                    },
+                    onRunGc = {
+                        service?.runGc()
+                        notice = "Expired bundles cleared"
+                    },
+                    strategy = health.strategy,
+                    powerLabel = duty?.label ?: "—",
+                    emergency = duty?.mode == 2,
+                    onCycleStrategy = { cycleStrategy() },
+                    onToggleEmergency = { toggleEmergency() },
+                    onOpenLogs = {
+                        service?.refreshTransmissionLogs()
+                        push(LatticeDestination.Logs)
+                    },
+                    onOpenCustody = {
+                        service?.refreshQueue()
+                        push(LatticeDestination.Custody)
+                    },
+                    convergence = convergence,
+                    onToggleConvergence = { layer -> toggleConvergence(layer) },
+                    themeMode = themeMode,
+                    onThemeModeChange = onThemeModeChange,
+                    profile = profile,
+                    userId = userId,
+                    onOpenProfile = {
+                        haptics.softTap()
+                        push(LatticeDestination.Profile)
+                    }
+                )
+
+                "about" -> AboutScreen(
+                    onBack = { pop() },
+                    updater = updater
+                )
+
                 "logs" -> TransmissionLogScreen(
                     entries = txLogs,
-                    onBack = { logsOpen = false },
+                    onBack = { pop() },
                     onRefresh = { service?.refreshTransmissionLogs() }
                 )
 
                 "custody" -> CustodyQueueScreen(
                     bundles = queuedBundles,
-                    onBack = { custodyOpen = false },
+                    onBack = { pop() },
                     onRefresh = { service?.refreshQueue() },
                     onAcceptCustody = { bundle -> acceptCustody(bundle) }
                 )
@@ -728,7 +998,7 @@ fun LatticeApp(
                             service?.computeSafetyNumber(ed) ?: ByteArray(8)
                         }
                     },
-                    onBack = { identityOpen = false },
+                    onBack = { pop() },
                     onVerify = { peer ->
                         service?.verifyPeer(peer)
                         notice = "VERIFIED • ${peer.nickname}"
@@ -776,7 +1046,7 @@ fun LatticeApp(
                                 ?.nickname
                         }
                     },
-                    onBack = { provisionOpen = false },
+                    onBack = { pop() },
                     onCreateNetwork = {
                         if (demo) {
                             val grantedAt = now / 1000L
@@ -822,32 +1092,126 @@ fun LatticeApp(
                     onNotice = { notice = it }
                 )
 
-                else -> ThreadScreen(
-                    title = if (key == "group") "Mesh Broadcast" else (threadNode?.nickname ?: "Node"),
-                    node = if (key == "group") null else threadNode,
-                    messages = threadMessages,
-                    onBack = {
-                        groupOpen = false
-                        selectedNode = null
+                "profile" -> ProfileScreen(
+                    profile = profile,
+                    userId = userId,
+                    store = profileStore,
+                    onSaved = { saved ->
+                        profile = saved
+                        pop()
+                        notice = "PROFILE SAVED"
                     },
-                    onSend = { text ->
-                        val ok = if (key == "group") {
-                            sendGroup(text)
-                        } else {
-                            threadNode?.let { sendToNode(it, text) } ?: false
+                    onBack = { pop() },
+                    onOpenIdentity = { push(LatticeDestination.Identity) }
+                )
+
+                "contact" -> {
+                    val contactNode = (topDestination as? LatticeDestination.ContactInfo)?.node
+                    val contactVisible = contactNode?.let { node ->
+                        messages.filter {
+                            it.senderEd.contentEquals(node.peerEd) &&
+                                LatticePayload.isRenderable(it.body)
                         }
-                        notice = if (ok) {
-                            "QUEUED • optimistic render"
-                        } else {
-                            "NO LIVE LINK • move within BLE range"
+                    }.orEmpty()
+                    val safety = when {
+                        contactNode == null -> ByteArray(0)
+                        demo -> ByteArray(8) { i ->
+                            ((contactNode.peerEd.getOrElse(i) { 0 } * 31 + i * 17)).toByte()
                         }
-                    },
-                    resolveSender = { ed ->
+                        else -> service?.computeSafetyNumber(contactNode.peerEd) ?: ByteArray(0)
+                    }
+                    fun updateNodeTrust(node: LiveNode, level: Int) {
+                        val updated = node.copy(trustLevel = level)
+                        if (activeNode?.peerEd?.contentEquals(node.peerEd) == true) {
+                            activeNode = updated
+                        }
+                        if (backStack.lastOrNull() is LatticeDestination.ContactInfo) {
+                            backStack = backStack.dropLast(1) + LatticeDestination.ContactInfo(updated)
+                        }
+                    }
+                    fun peerInfoOf(node: LiveNode): PeerInfo? {
+                        val source = if (demo) demoPeers else {
+                            service?.peersInfoState?.value ?: emptyList()
+                        }
+                        return source.firstOrNull { it.peerEd.contentEquals(node.peerEd) }
+                            ?: if (!demo) service?.getPeers()?.firstOrNull {
+                                it.peerEd.contentEquals(node.peerEd)
+                            } else {
+                                null
+                            }
+                    }
+                    ContactInfoScreen(
+                        node = contactNode,
+                        name = contactNode?.nickname ?: "Unknown contact",
+                        about = "Available on the Lattice mesh",
+                        safetyNumber = safety,
+                        messageCount = contactVisible.size,
+                        mediaCount = contactVisible.count { msg ->
+                            val content = LatticePayload.decode(msg.body)
+                            content is LatticePayload.Content.Photo ||
+                                content is LatticePayload.Content.Gif
+                        },
+                        onBack = { pop() },
+                        onMessage = { pop() },
+                        onVerify = {
+                            val node = contactNode
+                            if (node != null) {
+                                if (!demo) peerInfoOf(node)?.let { service?.verifyPeer(it) }
+                                updateNodeTrust(node, 3)
+                                notice = "VERIFIED • ${node.nickname}"
+                            }
+                        },
+                        onRevoke = {
+                            val node = contactNode
+                            if (node != null) {
+                                if (!demo) peerInfoOf(node)?.let { service?.revokePeer(it) }
+                                updateNodeTrust(node, 1)
+                                notice = "VERIFICATION REVOKED • ${node.nickname}"
+                            }
+                        }
+                    )
+                }
+
+                "groupinfo" -> {
+                    val targetGroupId = (topDestination as? LatticeDestination.GroupInfo)?.groupId
+                        ?: activeGroupId
+                    val group = groups.firstOrNull { it.id == targetGroupId }
+                        ?: groups.firstOrNull()
+                        ?: LatticeGroupStore.defaultGroup()
+                    val conversation = groupUiMessages[group.id].orEmpty()
+                    val renderable = conversation.filter { LatticePayload.isRenderable(it.body) }
+                    val isMeshBroadcast = group.memberKeys.isEmpty()
+                    val members = if (isMeshBroadcast) {
+                        nodes
+                    } else {
+                        nodes.filter { keyOf(it) in group.memberKeys }
+                    }
+                    val totalMembers = (
+                        if (isMeshBroadcast) nodes.size else group.memberKeys.size
+                        ) + 1
+                    GroupInfoScreen(
+                        groupName = group.name,
+                        groupId = group.id,
+                        members = members,
+                        totalMembers = totalMembers,
+                        messageCount = renderable.size,
+                        mediaCount = renderable.count { msg ->
+                            val content = LatticePayload.decode(msg.body)
+                            content is LatticePayload.Content.Photo ||
+                                content is LatticePayload.Content.Gif
+                        },
+                        onBack = { pop() },
+                        onMessage = { pop() }
+                    )
+                }
+
+                else -> {
+                    val resolveSender: (ByteArray) -> String? = { ed ->
                         nodes.firstOrNull {
                             it.peerEd.isNotEmpty() && it.peerEd.contentEquals(ed)
                         }?.nickname
-                    },
-                    carriersFor = { id ->
+                    }
+                    val carriersFor: (String) -> Int = { id ->
                         if (demo) {
                             2
                         } else if (id.length == 32) {
@@ -858,46 +1222,120 @@ fun LatticeApp(
                         } else {
                             0
                         }
-                    },
-                    fragment = fragments.firstOrNull(),
-                    onAttach = {
-                        notice = "ATTACHMENTS • not enabled in this build"
                     }
-                )
+                    if (key == "group") {
+                        val activeGroup = groups.firstOrNull { it.id == activeGroupId }
+                            ?: groups.firstOrNull()
+                            ?: LatticeGroupStore.defaultGroup()
+                        val conversation = groupUiMessages[activeGroup.id].orEmpty()
+                        val memberCount = (
+                            if (activeGroup.memberKeys.isEmpty()) {
+                                nodes.size
+                            } else {
+                                activeGroup.memberKeys.size
+                            }
+                            ) + 1
+                        val isMeshBroadcast = activeGroup.memberKeys.isEmpty()
+                        ThreadScreen(
+                            title = activeGroup.name,
+                            node = null,
+                            messages = conversation,
+                            onBack = { pop() },
+                            onSend = { text ->
+                                val content = LatticePayload.decode(text)
+                                val silent = content is LatticePayload.Content.LiveUpdate ||
+                                    content is LatticePayload.Content.Reaction
+                                val ok = sendGroupMessage(activeGroup, text)
+                                if (!silent) {
+                                    notice = if (ok) {
+                                        richSendNotice(content) ?: "QUEUED • optimistic render"
+                                    } else {
+                                        "NO LIVE LINK • move within BLE range"
+                                    }
+                                }
+                            },
+                            groupStatus = if (isMeshBroadcast) {
+                                "Mesh broadcast · $memberCount node${if (memberCount == 1) "" else "s"}"
+                            } else {
+                                "Group chat · ${memberCountLabel(memberCount)}"
+                            },
+                            resolveSender = resolveSender,
+                            carriersFor = carriersFor,
+                            fragment = fragments.firstOrNull(),
+                            onOpenInfo = { push(LatticeDestination.GroupInfo(activeGroup.id)) },
+                            onNotice = { notice = it }
+                        )
+                    } else {
+                        val threadNode = activeNode
+                        val threadMessages = if (
+                            threadNode != null && threadNode.peerEd.isNotEmpty()
+                        ) {
+                            messages.filter { it.senderEd.contentEquals(threadNode.peerEd) }
+                        } else {
+                            emptyList()
+                        }
+                        ThreadScreen(
+                            title = threadNode?.nickname ?: "Node",
+                            node = threadNode,
+                            messages = threadMessages,
+                            onBack = { pop() },
+                            onSend = { text ->
+                                val content = LatticePayload.decode(text)
+                                val silent = content is LatticePayload.Content.LiveUpdate ||
+                                    content is LatticePayload.Content.Reaction
+                                val ok = threadNode?.let { sendToNode(it, text) } ?: false
+                                if (!silent) {
+                                    notice = if (ok) {
+                                        richSendNotice(content) ?: "QUEUED • optimistic render"
+                                    } else {
+                                        "NO LIVE LINK • move within BLE range"
+                                    }
+                                }
+                            },
+                            resolveSender = resolveSender,
+                            carriersFor = carriersFor,
+                            fragment = fragments.firstOrNull(),
+                            onOpenInfo = threadNode?.let { node ->
+                                { push(LatticeDestination.ContactInfo(node)) }
+                            },
+                            onNotice = { notice = it }
+                        )
+                    }
+                }
             }
         }
 
         AnimatedVisibility(
-            visible = screenKey == "inbox" && !settingsOpen,
-            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 82.dp),
-            enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 },
-            exit = fadeOut(tween(140))
+            visible = screenKey == "inbox" && !newMessageOpen && !createGroupOpen,
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 86.dp),
+            enter = fadeIn(tween(220, easing = LatticeMotion.FluidEase)) +
+                scaleIn(tween(260, easing = LatticeMotion.FluidEase), initialScale = 0.8f),
+            exit = fadeOut(tween(150)) + scaleOut(tween(180), targetScale = 0.86f)
         ) {
             NewMessageFab(
                 onClick = {
                     haptics.lightImpact()
-                    tab = LatticeTab.PEOPLE
+                    newMessageOpen = true
                 }
             )
         }
 
-        // Five primary destinations, with Settings still using the existing
-        // drawer so the administrative controls stay out of the message flow.
+        // Four primary destinations. Settings is not a tab: it is a system
+        // surface reached from the gear in the Chats header and pushed onto
+        // the navigation stack.
         AnimatedVisibility(
-            visible = showsPrimaryNavigation,
+            visible = showsPrimaryNavigation && !newMessageOpen && !createGroupOpen,
             modifier = Modifier.align(Alignment.BottomCenter),
-            enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { it / 2 },
-            exit = fadeOut(tween(140))
+            enter = fadeIn(tween(200)) +
+                slideInVertically(tween(280, easing = LatticeMotion.FluidEase)) { it / 2 },
+            exit = fadeOut(tween(160)) +
+                slideOutVertically(tween(220, easing = LatticeMotion.FluidExitEase)) { it / 3 }
         ) {
             LatticeBottomBar(
                 selected = tab,
                 onSelect = { destination ->
                     haptics.softTap()
                     when (destination) {
-                        LatticeTab.SETTINGS -> {
-                            tab = LatticeTab.SETTINGS
-                            settingsOpen = true
-                        }
                         LatticeTab.NETWORK -> {
                             tab = destination
                             service?.refreshNodes()
@@ -909,64 +1347,55 @@ fun LatticeApp(
             )
         }
 
-        SettingsDrawer(
-            visible = settingsOpen,
-            onDismiss = {
-                settingsOpen = false
-                if (tab == LatticeTab.SETTINGS) tab = LatticeTab.CHATS
-            },
-            onOpenIdentity = {
-                settingsOpen = false
+        NewMessageOverlay(
+            visible = newMessageOpen,
+            nodes = nodes,
+            messages = visibleMessages,
+            groups = groupSummaries,
+            onDismiss = { newMessageOpen = false },
+            onPickNode = { node ->
+                newMessageOpen = false
+                haptics.softTap()
                 tab = LatticeTab.CHATS
-                identityOpen = true
-                groupOpen = false
-                provisionOpen = false
-                selectedNode = null
+                openNode(node)
             },
-            onOpenProvisioning = {
-                settingsOpen = false
+            onPickGroup = { groupId ->
+                newMessageOpen = false
+                haptics.softTap()
                 tab = LatticeTab.CHATS
-                provisionOpen = true
-                identityOpen = false
-                groupOpen = false
-                selectedNode = null
-                service?.refreshProvisioning()
+                openGroup(groupId)
             },
-            onScanQr = {
-                settingsOpen = false
+            onNewGroup = {
+                newMessageOpen = false
+                haptics.softTap()
+                // New Message is only reachable from Chats, so a group created
+                // from this sheet should return to Chats after the chat closes.
                 tab = LatticeTab.CHATS
-                onScanQr()
-            },
-            onRefresh = {
-                settingsOpen = false
-                tab = LatticeTab.CHATS
-                service?.refreshNodes()
-                onRefreshRequest()
-                notice = "NODE FEED REFRESHED"
-            },
-            onRunGc = {
-                settingsOpen = false
-                tab = LatticeTab.CHATS
-                service?.runGc()
-                notice = "Expired bundles cleared"
-            },
-            strategy = health.strategy,
-            powerLabel = duty?.label ?: "—",
-            emergency = duty?.mode == 2,
-            onCycleStrategy = { cycleStrategy() },
-            onToggleEmergency = { toggleEmergency() },
-            onOpenLogs = {
-                settingsOpen = false
-                tab = LatticeTab.CHATS
-                openTransmissionLog()
-            },
-            onOpenCustody = {
-                settingsOpen = false
-                tab = LatticeTab.CHATS
-                openCustodyQueue()
-            },
-            convergence = convergence,
-            onToggleConvergence = { layer -> toggleConvergence(layer) }
+                createGroupOpen = true
+            }
+        )
+
+        CreateGroupOverlay(
+            visible = createGroupOpen,
+            nodes = nodes,
+            onDismiss = { createGroupOpen = false },
+            onCreate = { name, memberKeys ->
+                val newGroup = LatticeGroup(
+                    id = LatticeGroupStore.newGroupId(),
+                    name = name,
+                    memberKeys = memberKeys,
+                    createdAtMs = System.currentTimeMillis()
+                )
+                val updated = groups + newGroup
+                groups = updated
+                groupStore.saveGroups(updated)
+                createGroupOpen = false
+                haptics.softTap()
+                // Keep the current tab as the back target: creating a group
+                // from Groups returns to Groups; from New Message it returns
+                // to Chats (set when the sheet opened).
+                openGroup(newGroup.id)
+            }
         )
 
         // Transient action feedback, in place of a toast.
@@ -983,7 +1412,7 @@ fun LatticeApp(
                 Text(
                     text = currentNotice,
                     style = LatticeType.MonoLabel.copy(letterSpacing = 0.6.sp),
-                    color = LatticeColors.Cyan,
+                    color = LatticeColors.Accent,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -992,29 +1421,51 @@ fun LatticeApp(
     }
 }
 
+/** Optional send feedback for rich envelopes; null keeps the default notice. */
+private fun richSendNotice(content: LatticePayload.Content): String? = when (content) {
+    is LatticePayload.Content.Photo -> "PHOTO QUEUED • sealed for delivery"
+    is LatticePayload.Content.Gif -> "GIF QUEUED • sealed for delivery"
+    is LatticePayload.Content.Location -> if (content.live) {
+        "LIVE LOCATION SHARED • ${LatticeLocation.LIVE_DURATION_MS / 60_000} min"
+    } else {
+        "LOCATION QUEUED • sealed for delivery"
+    }
+    else -> null
+}
 
 @Composable
 private fun NewMessageFab(onClick: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.92f else 1f,
+        animationSpec = LatticeMotion.ElasticSqueeze,
+        label = "fabPress"
+    )
     Box(
         modifier = Modifier
-            // The only shadow in the interface: the FAB glow.
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+            }
             .shadow(
-                elevation = 20.dp,
-                shape = CircleShape,
-                ambientColor = LatticeColors.Cyan.copy(alpha = 0.50f),
-                spotColor = LatticeColors.Cyan.copy(alpha = 0.30f)
+                elevation = 14.dp,
+                shape = LatticeShapes.Button,
+                ambientColor = LatticeColors.Accent.copy(alpha = 0.34f),
+                spotColor = LatticeColors.Accent.copy(alpha = 0.24f)
             )
             .size(56.dp)
-            .clip(CircleShape)
-            .background(LatticeColors.Cyan)
-            .clickable { onClick() },
+            .clip(LatticeShapes.Button)
+            .background(LatticeColors.BrandBrush)
+            .clickable(interactionSource = interaction, indication = null) { onClick() },
         contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = Icons.Default.Edit,
+        LatticeIcon(
+            glyph = LatticeGlyph.EDIT,
             contentDescription = "New message",
-            tint = Color.Black,
-            modifier = Modifier.size(22.dp)
+            tint = LatticeColors.OnGradient,
+            gradient = false,
+            modifier = Modifier.size(24.dp)
         )
     }
 }
