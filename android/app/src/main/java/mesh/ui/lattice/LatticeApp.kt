@@ -786,6 +786,34 @@ fun LatticeApp(
         ) ?: false
     }
 
+    /**
+     * Tell every selected member about a freshly created group so it appears
+     * on their devices right away instead of waiting for the first message.
+     * Best-effort: queued in the DTN store when a member is out of range.
+     */
+    fun announceGroup(group: LatticeGroup) {
+        if (demo) return
+        val myKey = bytesToHex(identityKey)
+        val senderName = profile.displayName.trim().ifEmpty { "Lattice user" }
+        val memberKeys = (group.memberKeys + myKey)
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (memberKeys.size <= 1) return
+        val envelope = LatticePayload.encode(
+            LatticePayload.Content.GroupCreate(
+                groupId = group.id,
+                groupName = group.name,
+                members = memberKeys,
+                senderName = senderName
+            )
+        ).toByteArray(Charsets.UTF_8)
+        for (target in nodes.filter { keyOf(it) in group.memberKeys }) {
+            if (target.peerEd.size == 32 && target.peerX.size == 32) {
+                service?.sendDirectMessage(target.peerEd, target.peerX, envelope)
+            }
+        }
+    }
+
     fun sendGroupMessage(group: LatticeGroup, text: String): Boolean {
         val nowMs = System.currentTimeMillis()
         val myKey = bytesToHex(identityKey)
@@ -1772,6 +1800,9 @@ fun LatticeApp(
                 groupStore.saveGroups(updated)
                 createGroupOpen = false
                 haptics.softTap()
+                // Existing group members should see the group immediately,
+                // even before the first message is sent.
+                announceGroup(newGroup)
                 // Keep the current tab as the back target: creating a group
                 // from Groups returns to Groups; from New Message it returns
                 // to Chats (set when the sheet opened).

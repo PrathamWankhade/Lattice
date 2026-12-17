@@ -85,6 +85,17 @@ object LatticePayload {
             val senderName: String,
             val body: String
         ) : Content
+        /**
+         * Announces a newly created group to its members so it appears on
+         * their devices before the first message is sent. Carries no chat
+         * message and never renders in a personal thread.
+         */
+        data class GroupCreate(
+            val groupId: String,
+            val groupName: String,
+            val members: List<String>,
+            val senderName: String
+        ) : Content
     }
 
     fun encodeText(text: String): String =
@@ -154,6 +165,13 @@ object LatticePayload {
                 obj.put("from", content.senderName)
                 obj.put("body", content.body)
             }
+            is Content.GroupCreate -> {
+                obj.put("t", "groupcreate")
+                obj.put("gid", content.groupId)
+                obj.put("gname", content.groupName)
+                obj.put("members", JSONArray().apply { content.members.forEach { put(it) } })
+                obj.put("from", content.senderName)
+            }
         }
         return PREFIX + obj.toString()
     }
@@ -219,6 +237,23 @@ object LatticePayload {
                         body = json.optString("body")
                     )
                 }
+                "groupcreate" -> {
+                    val membersArray = json.optJSONArray("members")
+                    val members = buildList {
+                        if (membersArray != null) {
+                            for (i in 0 until membersArray.length()) {
+                                val member = membersArray.optString(i)
+                                if (member.isNotBlank()) add(member)
+                            }
+                        }
+                    }
+                    Content.GroupCreate(
+                        groupId = json.optString("gid"),
+                        groupName = json.optString("gname"),
+                        members = members,
+                        senderName = json.optString("from")
+                    )
+                }
                 else -> Content.Text(body)
             }
         }.getOrDefault(Content.Text(body))
@@ -238,7 +273,8 @@ object LatticePayload {
         is Content.Edit,
         is Content.Delete,
         is Content.Profile,
-        is Content.GroupChat -> null
+        is Content.GroupChat,
+        is Content.GroupCreate -> null
     }
 
     /**
@@ -251,7 +287,8 @@ object LatticePayload {
         is Content.Delete -> "Deleted a message"
         is Content.Profile,
         is Content.LiveUpdate,
-        is Content.GroupChat -> null
+        is Content.GroupChat,
+        is Content.GroupCreate -> null
         else -> preview(body)
     }
 

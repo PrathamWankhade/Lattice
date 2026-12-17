@@ -961,6 +961,7 @@ private fun MessageBubble(
                     is LatticePayload.Content.Edit,
                     is LatticePayload.Content.Delete,
                     is LatticePayload.Content.Profile,
+                    is LatticePayload.Content.GroupCreate,
                     is LatticePayload.Content.GroupChat -> Unit
                 }
                 // Time and a plain-language delivery state stay inside the

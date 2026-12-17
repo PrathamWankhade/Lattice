@@ -1981,9 +1981,10 @@ class MeshForegroundService : Service() {
                 )
                 uiMessages.add(message)
                 messagesState.value = uiMessages.toList()
-                // Group-chat envelopes belong to a group conversation, not the
-                // personal thread. Recreate the group and route the inner body
-                // into it before any notification is posted.
+                // Group-create/group-chat envelopes belong to a group
+                // conversation, not the personal thread. Recreate the group
+                // (and route any inner body into it) before notifications.
+                routeGroupCreate(message)
                 routeGroupChat(message)
                 // Materialise any shared peer avatar so contact info and chat
                 // headers can show it even when the UI is not in the foreground.
@@ -2006,34 +2007,63 @@ class MeshForegroundService : Service() {
      * id, name and member list; we only accept it when this device is a member
      * (or it is the open mesh broadcast group).
      */
-    private fun routeGroupChat(message: UiMessage) {
-        val content = mesh.ui.lattice.LatticePayload.decode(message.body)
-        val group = content as? mesh.ui.lattice.LatticePayload.Content.GroupChat ?: return
-        if (group.groupId.isBlank() || group.body.isBlank()) return
-        val ourEd = meshNode?.ourPublicKey() ?: return
+    /**
+     * Create a locally unknown group on this device if the envelope names us
+     * as a member. Returns true when the group exists after this call (either
+     * newly added or already present) and the envelope is addressed to us.
+     */
+    private fun ensureGroupFromEnvelope(
+        groupId: String,
+        groupName: String,
+        members: List<String>,
+        source: String
+    ): Boolean {
+        if (groupId.isBlank()) return false
+        val ourEd = meshNode?.ourPublicKey() ?: return false
         val ourHex = ourEd.joinToString("") { "%02x".format(it) }
-        val isBroadcast =
-            group.groupId == mesh.ui.lattice.LatticeGroupStore.DEFAULT_GROUP_ID
-        if (!isBroadcast && group.members.none { it.equals(ourHex, true) }) {
-            Log.i(TAG, "Ignoring group chat ${group.groupId}: this device is not a member")
-            return
+        val isBroadcast = groupId == mesh.ui.lattice.LatticeGroupStore.DEFAULT_GROUP_ID
+        if (!isBroadcast && members.none { it.equals(ourHex, true) }) {
+            Log.i(TAG, "Ignoring $source $groupId: this device is not a member")
+            return false
         }
         val store = mesh.ui.lattice.LatticeGroupStore(this)
         val groups = store.loadGroups().toMutableList()
-        if (groups.none { it.id == group.groupId }) {
+        if (groups.none { it.id == groupId }) {
             // The app's convention is "memberKeys = the other members, not me";
             // the member count adds this device separately. Drop our own key so
             // the member side matches the admin side instead of double-counting.
-            val others = group.members.filterNot { it.equals(ourHex, true) }
+            val others = members.filterNot { it.equals(ourHex, true) }
             groups += mesh.ui.lattice.LatticeGroup(
-                id = group.groupId,
-                name = group.groupName.ifBlank { "Group" },
+                id = groupId,
+                name = groupName.ifBlank { "Group" },
                 memberKeys = others,
                 createdAtMs = System.currentTimeMillis()
             )
             store.saveGroups(groups)
-            Log.i(TAG, "Auto-created group ${group.groupId} (${group.groupName}) from an incoming chat")
+            Log.i(TAG, "Auto-created group $groupId ($groupName) from an incoming $source")
         }
+        return true
+    }
+
+    /**
+     * A newly created group announced by an admin. Show it on this member's
+     * device right away instead of waiting for the first group message.
+     */
+    private fun routeGroupCreate(message: UiMessage) {
+        val content = mesh.ui.lattice.LatticePayload.decode(message.body)
+        val create =
+            content as? mesh.ui.lattice.LatticePayload.Content.GroupCreate ?: return
+        if (ensureGroupFromEnvelope(create.groupId, create.groupName, create.members, "group creation")) {
+            groupInboxState.value++
+        }
+    }
+
+    private fun routeGroupChat(message: UiMessage) {
+        val content = mesh.ui.lattice.LatticePayload.decode(message.body)
+        val group = content as? mesh.ui.lattice.LatticePayload.Content.GroupChat ?: return
+        if (group.groupId.isBlank() || group.body.isBlank()) return
+        if (!ensureGroupFromEnvelope(group.groupId, group.groupName, group.members, "chat")) return
+        val store = mesh.ui.lattice.LatticeGroupStore(this)
         val stored = store.loadMessages().toMutableList()
         if (stored.none { it.id == message.id }) {
             stored += mesh.ui.lattice.LatticeGroupMessage(

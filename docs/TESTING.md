@@ -170,7 +170,7 @@ The APK should exist at:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Version 2.2.0 uses `versionCode = 5` and `versionName = "2.2.0"`. If native code
+Version 2.2.1 uses `versionCode = 6` and `versionName = "2.2.1"`. If native code
 under `crates/ffi` or `crates/dtn` changed, rebuild the JNI libraries for all
 three Android ABIs before assembling the APK so the packaged `libonebit_ffi.so`
 matches the Kotlin interface. v2.1.0 adds the immediate same-link receipt path,
@@ -308,6 +308,10 @@ discovery first.
       header show A's photo (not just initials).
 - [ ] The Chats header refresh button and the Network scan button show a spinner
       while refreshing.
+- [ ] Create a group on phone A and do not send a message: phone B shows the
+      new group in its Groups tab without a personal-chat entry or notification.
+- [ ] Creating a group while a member is out of range delivers the group on
+      reconnect (store-and-forward).
 
 ### Recorded 2.0.0 results
 
@@ -371,6 +375,28 @@ returned a null root, so its side was verified from the persisted group store.
 Shared profile photos and the avatar round trip were implemented and compile
 clean; live confirmation is pending because the Note 8 disconnected from USB
 during the test session.
+
+### Recorded 2.2.1 results
+
+The v2.2.1 debug build was installed on both phones (`versionName=2.2.1`). The
+v2.2.0 avatar round trip was completed first once the phones relinked: after
+the Note 8 saved its profile, the Redmi 9A downloaded the 9.5 KB profile
+envelope (queued while no link was up), logged `Delivered message ... "t":
+"profile"` and `Stored peer avatar for 8d5f7741…`, and wrote a valid 256×256
+JPEG (8,228 bytes) to `files/peer_avatars/8d5f7741…jpg`; the Note 8 logged the
+matching `Delivery confirmed` receipt.
+
+For group creation, a new group **mesh create** was created on the Note 8 with
+the Redmi 9A selected and **no message sent**. The Note 8 opened the empty
+group thread (“Start the conversation”, “Group chat · 2 members”) and its
+database recorded the outgoing `LATTICE2:{"t":"groupcreate","gid":
+"group-f5603103-…","gname":"mesh create","members":[…both keys…]}` envelope as
+delivered (`status=1`), with the Redmi 9A's `Delivery receipt` logged 17:21:37.
+The Redmi 9A disconnected from USB immediately after, so its persisted group
+store was not re-read for the auto-created group in this run; the shared
+`ensureGroupFromEnvelope` path is the same one verified in the Redmi's group
+store for group-chat envelopes in 2.2.0. The `uiautomator` dump on the Redmi 9A
+again returned a null root when attempted.
 
 ## Three-phone relay test
 

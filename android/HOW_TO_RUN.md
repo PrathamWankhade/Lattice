@@ -233,10 +233,10 @@ APK output:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The current release is **Lattice v2.2.0** (`versionCode 5`, `versionName
-"2.2.0"`), supporting Android 7.0 (API 24) through Android 15 (API 35). v2.1.0
+The current release is **Lattice v2.2.1** (`versionCode 6`, `versionName
+"2.2.1"`), supporting Android 7.0 (API 24) through Android 15 (API 35). v2.1.0
 changed the native receipt path, so rebuild the Rust libraries (step 3) before
-assembling if you pulled new `crates/dtn` or `crates/ffi` sources. v2.2.0 is
+assembling if you pulled new `crates/dtn` or `crates/ffi` sources. v2.2.x is
 pure Kotlin and needs no native rebuild.
 
 To build and install in one step with an authorized device connected:
