@@ -115,13 +115,17 @@ On completion the profile is stored locally (`lattice_profile`) and the app open
 Chats. The avatar, name, about line, and ID are editable later from the profile
 row in Settings; onboarding is shown whenever the stored profile is not marked
 complete. Input labels and typed text explicitly use `TextPrimary` so fields stay
-legible in both Obsidian and Daybreak.
+legible in both Obsidian and Daybreak. Saving a profile also sends a compact
+sealed profile envelope carrying the avatar thumbnail, so known peers can show
+the photo in contact info and chat headers.
 
 ### Chats
 
 The transparent Lattice mark and wordmark establish identity. The top-right
-action is a standard gear that opens Settings; the mesh network card opens the
-Network destination. Search and mesh status use one recessed panel each.
+actions are a refresh button that re-scans for peers and shows a spinner while
+refreshing, followed by the standard gear that opens Settings; the mesh network
+card opens the Network destination. Search and mesh status use one recessed
+panel each.
 Conversation rows use the contact's chosen profile photo when known, otherwise a
 circular initials avatar, with name, preview, delivery, and time; telemetry
 remains one level deeper. Rows are ordered by the newest renderable or control
@@ -153,12 +157,14 @@ The same creation flow is reachable from New Message.
 Groups and their per-group message logs are stored locally by
 `LatticeGroupStore` (`lattice_groups` SharedPreferences) using member Ed25519
 keys, so every group keeps its own chat and member list across restarts.
-Sending to a user-created group fans out to the selected member devices:
-demo mode appends to the local group log; the real transport calls the
-existing `sendDirectMessage` for each member because the BLE protocol has no
-group envelope. Delivery confirmation per group message is derived from the
-per-member outgoing message ACK state; incoming replies remain in their
-direct conversations since the transport carries no group id.
+Creating a group sends a sealed `groupcreate` control envelope to every selected
+member, so their device adds the group immediately before any message is sent.
+Group messages fan out as sealed `groupchat` envelopes carrying the group id,
+name, and full member list; member devices recreate the group when needed and
+file the unwrapped inner body in that group's thread, never in the personal
+conversation, and incoming group messages show the sender's profile name.
+Delivery confirmation per group message is derived from the per-member outgoing
+message ACK state.
 
 ### Contact and group info
 
@@ -311,6 +317,18 @@ fall back to Chats.
 - A changed activity republishes the animated palette (and system-bar ink) on
   `ON_START`/`ON_RESUME` so returning from the always-dark scanner never leaves
   the host screen with mixed palette state.
+
+## Screen gallery
+
+These are original physical-device captures from the Android validation runs,
+stored unmodified in [`screenshots/`](screenshots).
+
+| Screen | Screen | Screen |
+| --- | --- | --- |
+| <img src="screenshots/chats-dark.png" alt="Chats inbox in Obsidian" width="230"><br><sub>Chats · Obsidian</sub> | <img src="screenshots/network-light.png" alt="Network empty state in Daybreak" width="230"><br><sub>Network empty state · Daybreak</sub> | <img src="screenshots/identity-keys.png" alt="Identity and keys screen" width="230"><br><sub>Identity &amp; keys</sub> |
+| <img src="screenshots/groups-dark.png" alt="Groups tab in Obsidian" width="230"><br><sub>Groups</sub> | <img src="screenshots/rich-composer.png" alt="Expanded rich attachment composer" width="230"><br><sub>Rich composer</sub> | <img src="screenshots/group-thread.png" alt="Group conversation thread" width="230"><br><sub>Group conversation</sub> |
+| <img src="screenshots/contact-info.png" alt="Contact info screen" width="230"><br><sub>Contact info</sub> | <img src="screenshots/create-group.png" alt="Create group bottom sheet" width="230"><br><sub>Create group · v2.2.1</sub> | <img src="screenshots/group-info.png" alt="Group info screen" width="230"><br><sub>Group info</sub> |
+| <img src="screenshots/profile.png" alt="Profile editor with local avatar photo" width="230"><br><sub>Profile with avatar</sub> | <img src="screenshots/onboarding.png" alt="Onboarding how it works page" width="230"><br><sub>Onboarding · How Lattice works</sub> | <img src="screenshots/settings-dark.png" alt="Settings screen in Obsidian" width="230"><br><sub>Settings · Obsidian</sub> |
 
 ## Implementation
 

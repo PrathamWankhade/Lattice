@@ -44,7 +44,8 @@ considerations, see the [Security model](SECURITY.md).
 | `crates/sim` | Deterministic multi-node simulation and delivery/latency metrics |
 | `crates/ffi` | Plain C ABI exposing the mesh node to foreign-language consumers |
 | `android/` | Compose UI, Android permissions, BLE central/peripheral roles, foreground lifecycle, and JNA bridge |
-| `showcase/` | Static product showcase and generated UI preview |
+| `showcase/` | Static product showcase source (fonts and HTML mockup) |
+| `docs/screenshots/` | Original device screenshots used in the README and guides |
 
 The Android app calls `libonebit_ffi.so` through JNA. The internal package and
 native-library names are retained for compatibility; the product name is Lattice.

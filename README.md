@@ -13,7 +13,14 @@ End-to-end sealed messages, verifiable identities, and no internet dependency.**
 [![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose-11151B?logo=jetpackcompose&logoColor=00D5E8)](android/HOW_TO_RUN.md)
 [![Offline first](https://img.shields.io/badge/Network-Offline--first-11151B?logo=bluetooth&logoColor=8B7BFF)](docs/ARCHITECTURE.md)
 
-<img src="showcase/lattice_showcase.png" alt="Lattice Chats, conversation, and Network screens" width="1200">
+<p align="center">
+  <img src="docs/screenshots/chats-dark.png" alt="Lattice Chats inbox in the Obsidian dark theme" width="240">
+  &nbsp;
+  <img src="docs/screenshots/create-group.png" alt="Create group sheet in Lattice 2.2.1" width="240">
+  &nbsp;
+  <img src="docs/screenshots/profile.png" alt="Profile screen with a locally stored avatar photo" width="240">
+</p>
+<p align="center"><sub>Original physical-device screenshots from the Android validation runs.</sub></p>
 
 </div>
 
@@ -178,8 +185,8 @@ Lattice/
 │   ├── sim/            Deterministic multi-node network simulator
 │   └── ffi/            Plain C ABI used by the Android shell
 ├── android/            Kotlin app, Compose UI, BLE transport, foreground service
-├── showcase/           Product UI showcase and generated preview image
-└── docs/               Architecture, security, and validation guides
+├── showcase/           Static product UI showcase (HTML source and fonts)
+└── docs/               Architecture, security, validation guides, and screenshots
 ```
 
 ## Quick start
@@ -259,6 +266,19 @@ screen rules and implementation tokens.
 - **Accessible status communication** pairs color with icons and text, uses
   44–48 dp primary touch targets, follows the system Light/Dark appearance, and
   respects Android's Remove animations setting.
+
+### Screens
+
+All images below are original captures from the physical Android devices used in
+the validation runs (see [Testing and validation](docs/TESTING.md)).
+
+| Onboarding | Chats | Groups |
+| --- | --- | --- |
+| <img src="docs/screenshots/onboarding.png" alt="Onboarding page explaining how Lattice works" width="240"><br><sub>How nearby delivery and store-and-forward work</sub> | <img src="docs/screenshots/chats-dark.png" alt="Chats inbox in the Obsidian dark theme" width="240"><br><sub>Chats in Obsidian (dark)</sub> | <img src="docs/screenshots/groups-dark.png" alt="Groups tab with per-group chats" width="240"><br><sub>Groups with per-group threads and delivery bars</sub> |
+| **Create group** | **Group conversation** | **Rich composer** |
+| <img src="docs/screenshots/create-group.png" alt="Create group bottom sheet" width="240"><br><sub>Create a group and pick nearby members (v2.2.1)</sub> | <img src="docs/screenshots/group-thread.png" alt="Group conversation thread" width="240"><br><sub>Messages stay inside the group thread</sub> | <img src="docs/screenshots/rich-composer.png" alt="Expanded attachment composer" width="240"><br><sub>Camera, Gallery, GIF, Location, Live</sub> |
+| **Contact info** | **Network (Daybreak)** | **Settings** |
+| <img src="docs/screenshots/contact-info.png" alt="Contact info screen with safety number and Lattice ID" width="240"><br><sub>Avatar, Lattice ID, safety number, counts</sub> | <img src="docs/screenshots/network-light.png" alt="Network screen empty state in the Daybreak light theme" width="240"><br><sub>Clean empty state with Scan again refresh</sub> | <img src="docs/screenshots/settings-dark.png" alt="Settings screen in the Obsidian dark theme" width="240"><br><sub>Profile, Appearance, Security, Routing &amp; Power</sub> |
 
 ### Rich conversations
 

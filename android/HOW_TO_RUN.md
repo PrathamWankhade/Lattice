@@ -331,8 +331,9 @@ On first launch Lattice shows a three-page introduction:
    display name and about line, and note the generated Lattice ID
    (`LT-XXXX-XXXX-XXXX`). The ID is derived from this device's identity key and is
    shown in Settings → Profile and in contact info. The avatar file stays local;
-   the name and about line are shared with peers over the sealed mesh so they can
-   see profile updates.
+   a compact thumbnail is shared over sealed profile envelopes so known peers can
+   show your photo in contact info and chat headers, and the name and about line
+   propagate to peers as well.
 
 Settings → Profile lets you edit the name, about line, and photo later. Saving
 updates signed presence beacons immediately and sends a profile envelope to
@@ -340,6 +341,17 @@ known peers. Settings → Appearance switches between System, Light, and Dark.
 Settings → Backup writes or restores a user-selected JSON file containing profile,
 avatar, chat photos, groups, reactions, pins and message history; identity keys are
 not exported.
+
+### Screens
+
+Original physical-device screenshots from the validation runs are stored in
+[`docs/screenshots`](../docs/screenshots).
+
+| Onboarding | Chats | Create group |
+| --- | --- | --- |
+| <img src="../docs/screenshots/onboarding.png" alt="Onboarding page explaining how Lattice works" width="220"> | <img src="../docs/screenshots/chats-dark.png" alt="Chats inbox in Obsidian dark theme" width="220"> | <img src="../docs/screenshots/create-group.png" alt="Create group bottom sheet" width="220"> |
+| **Group conversation** | **Contact info** | **Profile** |
+| <img src="../docs/screenshots/group-thread.png" alt="Group conversation thread" width="220"> | <img src="../docs/screenshots/contact-info.png" alt="Contact info with safety number and Lattice ID" width="220"> | <img src="../docs/screenshots/profile.png" alt="Profile editor with avatar photo" width="220"> |
 
 ### Navigate
 
@@ -417,11 +429,13 @@ including when carried by relays. Plain text remains on the original wire format
 
 The Groups tab lists `Operation Alpha` and any groups you create. Create a group
 with a name and at least one discovered device; tap a group to open its own chat
-and header info. Group messages fan out over direct links, but each copy carries
-a sealed group envelope (group id, name, member list). Every member's device
-recreates the group and shows the message inside that group's thread — not as a
-private chat from the sender — so a group you create appears on each member's
-device automatically the first time they receive a group message.
+and header info. Creating a group sends a sealed `groupcreate` control envelope to
+every selected member (store-and-forward when they are out of range), so the
+group appears on each member's device immediately — even before any message is
+sent — without adding anything to a personal chat. Group messages fan out over
+direct links as sealed `groupchat` envelopes (group id, name, member list), and
+member devices file the inner body inside that group's thread rather than as a
+private chat from the sender.
 
 ## 8. Command-line tools
 

@@ -398,6 +398,15 @@ store was not re-read for the auto-created group in this run; the shared
 store for group-chat envelopes in 2.2.0. The `uiautomator` dump on the Redmi 9A
 again returned a null root when attempted.
 
+<p align="center">
+  <img src="screenshots/create-group.png" alt="Create group bottom sheet on the Note 8 running Lattice 2.2.1" width="250">
+  &nbsp;
+  <img src="screenshots/profile.png" alt="Profile editor on the Note 8 with the saved avatar photo" width="250">
+  &nbsp;
+  <img src="screenshots/avatar-received-redmi.jpg" alt="256 by 256 avatar JPEG received and stored on the Redmi 9A" width="125">
+</p>
+<p align="center"><sub>Original device captures: the group-creation sheet on the Note 8 (v2.2.1), the saved profile with its avatar, and the 256×256 avatar JPEG stored by the Redmi 9A after the sealed profile envelope arrived. More captures are in <a href="screenshots">docs/screenshots</a>.</sub></p>
+
 ## Three-phone relay test
 
 Use phones A, B, and C. Position them so A can reach B and B can reach C, while A
