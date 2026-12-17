@@ -276,16 +276,21 @@ Bluetooth enabled:
 | Redmi Note 8 (`13785e23`) | 11 / API 30 | Onboarded as Pratham; sent texts, emoji, GIF, location, live location, photos, reactions |
 | Redmi 9A (`PR6DMRCEG6NBUGWC`) | 10 / API 29 | Onboarded as Tiku; received, replied, reacted, received photos |
 
-Observed on both phones before the USB connection dropped: onboarding and profile
-persistence; text contrast fix on Profile; jumbo emoji send; animated rocket GIF;
-current location (20.90659, 77.77963); live location with countdown and periodic
-updates; cross-device reactions (🔥 and ❤️); contact info and group info pages;
-and two photo messages delivered (including one that had previously stalled,
-delivered after the store-and-forward fragmentation fix). Phone 2's message
-database held 73 messages matching Phone 1, including both photos. The Network
-empty state was validated in a debug-only demo build (`lattice_demo_empty`); the
-empty-state screenshot check and camera-capture re-check were interrupted when adb
-lost both devices and should be completed on the next physical run.
+Observed on both phones: onboarding and profile persistence; text contrast fix on
+Profile; jumbo emoji send; animated rocket GIF; current location (20.90659,
+77.77963); live location with countdown and periodic updates; cross-device
+reactions (🔥 and ❤️); contact info and group info pages; and two photo messages
+delivered (including one that had previously stalled, delivered after the
+store-and-forward fragmentation fix). Phone 2's message database held 73 messages
+matching Phone 1, including both photos.
+
+After adb reconnected, the same build was re-checked in a second session: the
+Network empty state was captured in the debug-only demo build (`lattice_demo_empty`)
+with the clean centered copy and no stray radar geometry; Phone 2 reopened the
+conversation and rendered both received photo thumbnails; Phone 1's attachment
+panel showed Camera, Gallery, GIF, Location, and Live, and Camera opened the
+system camera activity. Both phones were then left in the normal build with
+Bluetooth on and an active direct link.
 
 ## Three-phone relay test
 
