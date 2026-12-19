@@ -105,7 +105,7 @@ impl FragmentRequest {
             return None;
         }
         let mut missing = Vec::with_capacity(count);
-        for chunk in bytes[18..].chunks_exact(2) {
+        for chunk in bytes[18..].as_chunks::<2>().0 {
             missing.push(u16::from_be_bytes([chunk[0], chunk[1]]));
         }
         Some(Self { msg_id, missing })
@@ -239,7 +239,10 @@ impl Reassembler {
     /// message id up front: the set of pending ids is an internal detail of the
     /// reassembler, and a caller that only has a bundle id cannot derive it.
     pub fn pending_snapshots(&self) -> Vec<FragmentProgress> {
-        self.pending.keys().filter_map(|id| self.progress(id)).collect()
+        self.pending
+            .keys()
+            .filter_map(|id| self.progress(id))
+            .collect()
     }
 
     pub fn buffered_bytes(&self) -> usize {
@@ -443,7 +446,10 @@ mod tests {
         let progress = reassembler.progress(&msg_id).unwrap();
         assert_eq!(progress.total as usize, parts.len());
         assert_eq!(progress.missing, missing);
-        assert_eq!(progress.received.len() + progress.missing.len(), parts.len());
+        assert_eq!(
+            progress.received.len() + progress.missing.len(),
+            parts.len()
+        );
 
         let request = reassembler.request_missing(&msg_id).unwrap();
         let decoded = FragmentRequest::decode(&request.encode()).unwrap();
@@ -462,7 +468,10 @@ mod tests {
         let msg_id = id();
         let parts = fragment(msg_id, b"short", 64).unwrap();
         let mut reassembler = Reassembler::new(1024);
-        assert_eq!(reassembler.push(&parts[0], 0).unwrap(), Some(b"short".to_vec()));
+        assert_eq!(
+            reassembler.push(&parts[0], 0).unwrap(),
+            Some(b"short".to_vec())
+        );
         assert!(reassembler.request_missing(&msg_id).is_none());
     }
 }

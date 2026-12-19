@@ -1,12 +1,13 @@
 //! Cryptographic identity and the sealed-sender envelope.
 //!
-//! Key material here is plain in-process key material. On device, the 32-byte
-//! seeds are wrapped by a non-exportable AES key held in Android Keystore /
-//! iOS Secure Enclave (see README); the Secure Enclave itself cannot hold
-//! Ed25519 or X25519 keys, so it wraps rather than owns them.
+//! Key material here is plain in-process key material. On Android the 32-byte
+//! Ed25519 and X25519 seeds are persisted in plaintext in the app-private
+//! SQLite database; there is no Android Keystore or Secure Enclave wrapping.
+//! Anyone who obtains the seeds (database access or a copied recovery code) can
+//! impersonate the identity and decrypt messages addressed to it.
 
+pub mod custody;
 pub mod identity;
-pub mod sealed;
 pub mod presence;
 pub mod provision;
-pub mod custody;
+pub mod sealed;

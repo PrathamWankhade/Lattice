@@ -2,9 +2,11 @@
 
 > Reproducible core tests, network simulation, and physical-device verification.
 
-Lattice requires three complementary validation levels: Rust tests for protocol
+Lattice uses three complementary validation levels: Rust tests for protocol
 correctness, deterministic simulation for routing behavior, and physical Android
-devices for radio, lifecycle, permission, and user-interface behavior.
+devices for radio, lifecycle, permission, and user-interface behavior. Emulator
+runs can supplement these with UI, identity-recovery, and updater checks, but
+they do not exercise real BLE radio or vendor background management.
 
 ## Contents
 
@@ -13,6 +15,7 @@ devices for radio, lifecycle, permission, and user-interface behavior.
 - [Network simulation](#network-simulation)
 - [Recorded baseline](#recorded-baseline)
 - [Android build verification](#android-build-verification)
+- [Emulator validation for 2.3.0](#emulator-validation-for-230)
 - [Two-phone acceptance test](#two-phone-acceptance-test)
 - [Three-phone relay test](#three-phone-relay-test)
 - [Debug drivers and logs](#debug-drivers-and-logs)
@@ -25,6 +28,7 @@ devices for radio, lifecycle, permission, and user-interface behavior.
 | Rust unit/integration tests | Codec, crypto, store, router, and deterministic protocol behavior | Android BLE reliability, permissions, battery use, or UI behavior |
 | Multi-node simulator | Reproducible delivery, replication, starvation, and contact-budget behavior | Real radio propagation, handset limits, or background restrictions |
 | Physical-device tests | End-to-end Android discovery, connection, delivery, identity, and lifecycle | Protocol correctness across every simulated topology |
+| Emulator checks | UI flows, identity backup/restore, group/profile routing, and updater happy/rejection paths against a local test server | Real BLE range, radio reliability, vendor power management, or multi-hop delivery |
 | Long-duration device runs | Battery, reconnection, storage, and delayed-delivery behavior under a specific device matrix | Universal performance across Android vendors and environments |
 
 A successful simulator run is not a substitute for an on-device test. A successful
@@ -35,12 +39,11 @@ single handset test is not evidence of multi-hop delivery.
 Run from the repository root:
 
 ```powershell
-# Default workspace tests; no SQLCipher/OpenSSL build required.
+# Workspace tests use bundled SQLite only; no SQLCipher/OpenSSL build exists.
 cargo test --workspace
 
-# Style and lint checks.
+# Formatting check.
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 The FFI crate includes a protocol-level fragmentation round trip,
@@ -48,27 +51,17 @@ The FFI crate includes a protocol-level fragmentation round trip,
 payload larger than one BLE frame with an explicit `max_payload` budget, checks
 that it leaves as multiple `IS_FRAGMENT` frames, feeds them back through
 `on_bytes_received`, and confirms the recipient decrypts the original body. The
-`mesh-ffi` suite has 15 tests covering fragmentation, custody, and sync.
+`mesh-ffi` suite has 16 tests covering fragmentation, custody, sync,
+provisioning frames, and identity seed restore
+(`open_with_seeds_restores_identity_and_persists_it`).
 
-### SQLCipher persistence tests
-
-```powershell
-cargo test -p mesh-store --features sqlcipher
-```
-
-This feature builds vendored OpenSSL and can take approximately ten minutes on its
-first run. The build uses `no-asm`, so NASM is not required.
-
-On Windows, use a native Perl rather than Git's Cygwin Perl. One known working
-option is Strawberry Perl:
-
-```powershell
-winget install -e --id StrawberryPerl.StrawberryPerl
-$env:Path = "C:\Strawberry\perl\bin;C:\Strawberry\c\bin;$env:Path"
-```
-
-The native Perl is required because the Cygwin environment can lack
-`Locale::Maketext::Simple`, which the OpenSSL build expects.
+`cargo clippy --workspace --all-targets -- -D warnings` is not a clean gate on
+this revision: the workspace has pre-existing baseline lints (for example
+`type_complexity`, derivable impls, and FFI `not_unsafe_ptr_arg_deref`). Keep
+Clippy cleanup separate from release verification and do not report a clean
+`-D warnings` run unless the baseline has been fixed. `mesh-store` has no
+`sqlcipher` feature or dependency; persistence tests run against bundled SQLite
+with no OpenSSL build step.
 
 ## Network simulation
 
@@ -170,11 +163,20 @@ The APK should exist at:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Version 2.2.1 uses `versionCode = 6` and `versionName = "2.2.1"`. If native code
-under `crates/ffi` or `crates/dtn` changed, rebuild the JNI libraries for all
-three Android ABIs before assembling the APK so the packaged `libonebit_ffi.so`
-matches the Kotlin interface. v2.1.0 adds the immediate same-link receipt path,
-so the native library must be rebuilt when upgrading from v2.0.0.
+Version 2.3.0 uses `versionCode = 7` and `versionName = "2.3.0"`. If native code
+under `crates/ffi`, `crates/dtn`, or `crates/store` changed, rebuild the JNI
+libraries for all three Android ABIs before assembling the APK so the packaged
+`libonebit_ffi.so` matches the Kotlin interface. v2.3.0 adds
+`onebit_mesh_node_open_with_seeds` (identity restore), so the native libraries
+must be rebuilt when upgrading from v2.2.1. v2.1.0 added the immediate same-link
+receipt path, so the native library must also be rebuilt when upgrading from
+v2.0.0.
+
+For release tests, `android/app/build.gradle` accepts quoted Gradle overrides:
+`"-Plattice.versionCode=6"`, `"-Plattice.versionName=2.2.1"`, and
+`"-Plattice.updateManifestUrl=http://10.0.2.2:8765/update.json"`. These are for
+test fixture builds only; the release defaults remain `7` / `2.3.0` and the
+GitHub release manifest URL.
 
 Install it on an attached, authorized device:
 
@@ -347,7 +349,8 @@ and pin mark worked; message long-press showed reactions/Copy/Edit/Delete;
 Edit prefilled the composer; Delete-for-me removed an incoming bubble; a photo
 opened the full-screen viewer and closed on tap; a reaction updated the inbox
 preview to “Reacted ❤️ to a message”; a JSON backup was written and restored;
-and a peer deep link opened the correct thread. Rust FFI tests passed (15/15),
+and a peer deep link opened the correct thread. Rust FFI tests passed (15/15 at
+the time; the suite now has 16 tests, including identity seed restore),
 including the updated immediate-receipt round trip.
 
 On the Redmi 9A, the same build received the immediate delivery tick for a
@@ -406,6 +409,29 @@ again returned a null root when attempted.
   <img src="screenshots/avatar-received-redmi.jpg" alt="256 by 256 avatar JPEG received and stored on the Redmi 9A" width="125">
 </p>
 <p align="center"><sub>Original device captures: the group-creation sheet on the Note 8 (v2.2.1), the saved profile with its avatar, and the 256×256 avatar JPEG stored by the Redmi 9A after the sealed profile envelope arrived. More captures are in <a href="screenshots">docs/screenshots</a>.</sub></p>
+
+## Emulator validation for 2.3.0
+
+The v2.3.0 debug APK (`versionCode 7`, `versionName 2.3.0`, 35,797,745 bytes,
+SHA-256 `a91e56d91cc7b548c7f72cdfad1237dbba34b064a37f0f2420644b72b83f6582`)
+was validated on the `Pixel_4` x86_64 emulator (`emulator-5554`, API 37). The
+two physical Redmi phones were not installed on or touched during this run, as
+requested; radio, vendor background, and real-inter-device tests remain the
+recorded physical-device runs above and were not re-executed for 2.3.0.
+
+| Area | Observed result |
+| --- | --- |
+| Clean onboarding | Completed on the emulator as `Tester`; app-private database readback matched the displayed Ed25519 fingerprint `A5ABB46B…` and showed legacy `keystore_alias = "app-private"` |
+| Invalid recovery code (UI) | Typed `lattice-key:v1:1234:abcd` in **Restore keys** and tapped Restore; the dialog stayed open, the screen showed `INVALID RECOVERY CODE OR RESTORE FAILED`, and the fingerprint `A5ABB46B…` plus database files were unchanged |
+| Valid recovery code (UI + FFI) | Entered `lattice-key:v1:` with seeds `0x11`×32 Ed25519 and `0x22`×32 X25519 (144 characters) and tapped Restore; the UI fingerprint changed to `D04AB232…`, and database readback showed matching 32-byte seeds, `keystore_alias = "app-private"`, and zero peers/messages/relay bundles (the node rebuild replaced the database) |
+| Updater happy path | A v6 (`2.2.1`) test build with `-Plattice.updateManifestUrl=http://10.0.2.2:8765/update.json` auto-downloaded the v7 APK from the local test server, verified it, handed it to the system installer, and relaunched as `versionCode=7` / `versionName=2.3.0` with local data intact |
+| Updater rejection paths | Each case logged `Rejected update package` (or the manifest/download failure), left `versionCode=6`, and left no files in `files/updates`: SHA-256 mismatch, size mismatch, malformed package, wrong package name, wrong package version (fixture v8 vs manifest v7), wrong signing certificate, missing `sha256`, missing `sizeBytes`, oversized `sizeBytes`, non-local plain-HTTP `apkUrl`, redirect to an insecure URL, and oversized manifest (`Update manifest is too large`) |
+| Production default check | On first start before the release was published, the default GitHub `releases/latest/download/update.json` check logged a quiet `Update check failed: Update server returned 404` with no user-facing disruption |
+
+The API 37 emulator showed Android's 16 KB page-size compatibility notice for the
+debug APK's native libraries (including JNA and ML Kit); it did not block the
+flows above, but it is a packaging warning to address before targeting
+Android 16+ page-size requirements.
 
 ## Three-phone relay test
 

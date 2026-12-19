@@ -449,7 +449,7 @@ fun GroupInfoScreen(
                 text = if (isDefault) {
                     "Mesh broadcast · ${memberCountLabel(totalMembers)}"
                 } else {
-                    "Private group · ${memberCountLabel(totalMembers)}"
+                    "Group · ${memberCountLabel(totalMembers)}"
                 },
                 style = LatticeType.Caption,
                 color = LatticeColors.TextTertiary
@@ -463,8 +463,9 @@ fun GroupInfoScreen(
                     "Operation Alpha is the built-in mesh-wide broadcast. Messages are sealed " +
                         "individually for every connected device and delivered when paths meet."
                 } else {
-                    "A private group conversation on Lattice. Each message is sent directly to " +
-                        "the selected member devices and progresses across the mesh until delivered."
+                    "A group conversation on Lattice. Each message is encrypted " +
+                        "individually for the selected member devices and progresses across " +
+                        "the mesh until delivered. There is no group key ratchet or MLS."
                 },
                 style = LatticeType.BodySecondary.copy(fontSize = 13.sp, lineHeight = 19.sp),
                 color = LatticeColors.TextSecondary

@@ -1,6 +1,8 @@
 -- Mesh relay schema. Executed on every open; all statements are idempotent.
--- SQLCipher key is applied before this runs, so the file (including WAL) is
--- encrypted at rest.
+-- Persistence is plain app-private SQLite (bundled rusqlite); there is no
+-- SQLCipher or application-level at-rest encryption. The database file and its
+-- WAL/SHM siblings contain identity seeds, peers, and message history in the
+-- clear, relying on the Android app sandbox and device storage encryption.
 --
 -- NOTE: indexes are deliberately NOT created here. A database written by an
 -- older build may lack columns that newer indexes reference, and failing to

@@ -39,7 +39,7 @@ considerations, see the [Security model](SECURITY.md).
 | --- | --- |
 | `crates/protocol` | Outer-frame codec, UUIDv7 packet IDs, fragmentation, layered Bloom filters, and sync summaries |
 | `crates/crypto` | Ed25519/X25519 identity, key agreement, signatures, and sealed-sender encryption |
-| `crates/store` | `BundleStore` abstraction, in-memory implementation, SQLCipher schema, and SQLite repository |
+| `crates/store` | `BundleStore` abstraction, in-memory implementation, plain bundled-SQLite schema and repository |
 | `crates/dtn` | Epidemic routing, anti-entropy, deduplication, priority aging, per-link limits, custody, and eviction |
 | `crates/sim` | Deterministic multi-node simulation and delivery/latency metrics |
 | `crates/ffi` | Plain C ABI exposing the mesh node to foreign-language consumers |
@@ -209,35 +209,74 @@ ciphertext = AEAD(
 - **Header binding:** the signature scope and AEAD associated data include the
   relevant packet identifiers, so a relay cannot rebind ciphertext arbitrarily.
 
-The key schedule uses X25519 with an ephemeral sender key and the recipient's
-static key, followed by BLAKE3 key derivation. Exact validation rules are
-implemented in `crates/crypto` and exercised by the workspace tests.
+The key schedule uses X25519 with a fresh ephemeral sender key per envelope and
+the recipient's static key, followed by BLAKE3 key derivation. Each envelope
+also generates a random 96-bit ChaCha20-Poly1305 nonce from `OsRng`. Exact
+validation rules are implemented in `crates/crypto` and exercised by the
+workspace tests.
+
+The envelope has no session ratchet and no forward secrecy: the recipient's
+static X25519 key and the sender's long-term Ed25519 key remain the trust
+anchors, so compromise of an identity seed exposes captured traffic addressed to
+that identity. Outer packet IDs are deduplicated through `seen_packets` for the
+same retention window as relay bundles (`max_bundle_age_secs`); this suppresses
+duplicates but is not a cryptographic anti-replay or anti-flooding mechanism.
+There is no revocation or key-transparency protocol.
 
 ## Persistence
 
-`crates/store/schema.sql` defines the production schema. The SQLCipher-backed
-`SqliteStore` implementation:
+`crates/store/schema.sql` defines the production schema and is executed
+idempotently on every open; `SqliteStore` also applies additive `ALTER TABLE`
+migrations for older databases. The store uses bundled `rusqlite` (plain SQLite,
+no SQLCipher or OpenSSL requirement):
 
-- applies `PRAGMA key` before any read;
-- enables `journal_mode=WAL`, `synchronous=NORMAL`, and `foreign_keys=ON` for every
-  connection because these pragmas are connection-scoped;
+- opens the app-private database `databases/mesh_relay.db`;
+- enables `journal_mode=WAL`, `synchronous=NORMAL`, and `foreign_keys=ON` for
+  every connection because these pragmas are connection-scoped, plus a 5-second
+  busy timeout;
 - keeps `relay_bundles` under a byte cap by evicting low-priority, older bundles;
 - prunes `seen_packets` using the same retention horizon as bundles; and
 - preserves recipient messages separately from transient relay custody where the
   schema requires it.
 
-The 256-bit database key is intended to be wrapped by a non-exportable AES key in
-Android Keystore or the corresponding platform facility. The hardware key wraps
-software key material; Android Keystore/StrongBox does not directly store the
-application's Ed25519 or X25519 identity keys.
+**There is no SQLCipher and no Android Keystore/StrongBox wrapping.** Identity
+seeds, peers, messages, seen IDs, and queued bundles are stored as plaintext rows
+inside the app sandbox; `local_identity.keystore_alias` is legacy metadata and is
+written as `app-private`. At-rest protection relies on the Android sandbox,
+device lock, and platform file-based/full-disk encryption. The published APK is
+debug-signed/debuggable, so `run-as` is available on debuggable builds.
+
+### Identity persistence, recovery, and crash behavior
+
+- On first run, `onebit_mesh_node_open` generates an Ed25519/X25519 pair and
+  persists the raw 32-byte seeds in the `local_identity` row. On later opens it
+  reloads those seeds. Legacy rows with public keys but NULL seed columns are
+  treated as “no seeds yet” and receive a newly generated identity.
+- `onebit_mesh_node_open_with_seeds(ed_seed, x_seed, ...)` is the FFI path used
+  by Android **Restore keys**. It constructs the identity from the supplied
+  32-byte seeds, writes them into the freshly opened database, and then opens
+  the normal node; malformed lengths are rejected. The Kotlin wrapper parses
+  `lattice-key:v1:<64-hex-ed>:<64-hex-x>` (whitespace ignored, all-zero seeds
+  rejected) before invoking it.
+- Android reset/restore tears down BLE/GATT state, stops the node, deletes
+  `mesh_relay.db` plus its `-wal` and `-shm` files, clears in-memory UI and queue
+  state, and rebuilds the node (with restored seeds for recovery, or without for
+  reset). Because the delete and rebuild are separate steps, a crash or rebuild
+  failure in between can leave the app without the old database; a later normal
+  open then generates a fresh identity. Recovery from that point requires the
+  saved recovery code. SharedPreferences (profile, groups, chat metadata) and
+  media files are not deleted by this identity wipe.
+- Normal process crashes rely on SQLite WAL recovery. Multi-store operations
+  spanning SQLite, SharedPreferences, and media files are not atomic.
 
 On Android, the local profile (name, about line, avatar path, onboarding flag)
 lives in `lattice_profile`; reactions live in `lattice_reactions`; groups and
-per-group message logs live in `lattice_groups`; and chat photos are stored as
-app-private JPEGs under `filesDir/lattice_media` with profile avatars under
-`filesDir/profile`. These local records support the UI and are not part of the
-relay protocol; inbound text and rich payloads still pass through the sealed
-envelope and the SQLCipher message history.
+per-group message logs live in `lattice_groups` (SharedPreferences); chat photos
+are stored as app-private JPEGs under `filesDir/lattice_media`, profile avatars
+under the profile store, and received peer avatars under
+`filesDir/peer_avatars/<ed25519-hex>.jpg`. These local records support the UI and
+are not part of the relay protocol; inbound text and rich payloads still pass
+through the sealed envelope and the database-backed message history.
 
 ## Routing and synchronization
 
@@ -292,15 +331,33 @@ bundle on a rotating five-minute schedule, providing an eventual recovery path.
 
 | Layer | Responsibilities |
 | --- | --- |
-| Compose UI | Onboarding, chats and rich chat, pin/clear/delete and message edit/delete actions, full-screen photos, contact/group info, groups, network, identity, settings, backup/restore, update controls, delivery states, and accessibility |
-| Foreground service | Node lifecycle, permissions-aware startup, scan/advertise restart, wake handling, peer state, MTU-sized fragmentation, immediate receipt emission, message notifications, profile broadcast, and UI snapshots |
+| Compose UI | Onboarding, chats and rich chat, pin/clear/delete and message edit/delete actions, full-screen photos, contact/group info, groups, network, identity backup/restore and recovery dialog, settings, JSON backup/restore, hardened update controls, delivery states, and accessibility |
+| Foreground service | Node lifecycle, permissions-aware startup, scan/advertise restart, wake handling, peer state, MTU-sized fragmentation, immediate receipt emission, message notifications, group/profile routing, identity reset/restore teardown and wipe, and UI snapshots |
 | BLE transport | Central and peripheral roles, GATT server/client, MTU negotiation, CCCD readiness, per-peer write serialization, and fragment reassembly at the FFI boundary |
-| JNA bridge | Native-library loading, C function bindings, byte-buffer ownership, and conversion to Kotlin models |
+| JNA bridge | Native-library loading, C function bindings, byte-buffer ownership, `onebit_mesh_node_open` / `onebit_mesh_node_open_with_seeds`, and conversion to Kotlin models |
 | Rust mesh node | Identity, beacons, sealed messages, payload fragmentation/reassembly, bundle custody, receipts, synchronization, and routing |
 
 The advertised primary packet carries the 128-bit Lattice service UUID. The scan
 response uses a compact 12-byte service-data payload (`dest_hint[8] + nonce[4]`) to
 remain within the legacy 31-byte advertising limit.
+
+### Android identity, groups, and updater integration
+
+- **Identity & keys:** `LatticeApp` exposes `loadIdentitySeeds()` + `RecoveryCode`
+  for **Backup keys** and calls `MeshForegroundService.restoreIdentity()` for
+  **Restore keys**; `MeshNodeWrapper` binds the restore FFI for all three packaged
+  ABIs. The recovery dialog warns that restoring replaces the identity and wipes
+  peers/trust/queued bundles.
+- **Groups and profiles:** `LatticeApp` seals `groupcreate` when a group is
+  created and seals one `groupchat` per known member when a message is sent;
+  `MeshForegroundService` auto-creates member-side groups from those envelopes,
+  stores only the unwrapped inner body in the group thread, and materialises
+  incoming profile avatars under `filesDir/peer_avatars`. Group records live in
+  SharedPreferences (`lattice_groups`), not the SQLite DB.
+- **Updater:** `UpdateManager` in the app process handles the manifest/download/
+  verification state machine with `HttpURLConnection`, app-private `.part`
+  downloads, `PackageManager` archive/signer inspection, and a `FileProvider`
+  handoff to the system installer. Failures log under `LatticeUpdater`.
 
 ## Scalability considerations
 
@@ -315,17 +372,37 @@ architectural improvement for reducing storage and airtime as the network grows.
 
 ## Current architectural limits
 
-- Routing is epidemic rather than destination-aware.
-- Group broadcast does not provide MLS-style membership and commit ordering.
-  User-created groups on Android are local fan-out lists over direct messages,
-  and group reactions stay local because device message IDs differ.
-- Wi-Fi bulk transfer is not implemented. Rich payloads are limited to photos
-  resized to at most 1280 px whose compact thumbnail fits the encrypted payload,
-  plus built-in GIF/emoji catalogs and coordinates; there is no arbitrary file
-  transfer.
-- Simulator radio and mobility are synthetic and do not establish handset battery
-  or reliability guarantees.
-- iOS transport and background restoration are not implemented.
+- **Epidemic routing cost:** routing is epidemic rather than destination-aware.
+  The recorded simulator baseline delivered 96.4% but left most nodes storing
+  most bundles (average relay queue 1,564 bundles / 530 KiB), and every contact
+  spends airtime on Bloom summaries and transfers. Destination-aware forwarding
+  remains the primary planned optimization.
+- **Group security and fan-out:** group chat does not provide MLS, sender keys,
+  group forward secrecy, commit ordering, or cryptographic membership/revocation.
+  Android groups are local fan-out lists: each message is sealed separately for
+  every known member (O(members) envelopes, airtime, and relay storage), carries
+  the full member list inside the payload, and derives delivery progress only
+  from acknowledgements observed by the sender. There is no post-creation
+  membership UI; group reactions stay local because device message IDs differ.
+- **Identity and storage:** identity seeds and history are plaintext in
+  app-private SQLite without SQLCipher or Keystore wrapping; recovery codes are
+  raw seeds copied to the clipboard; restore/reset wipes only the database and
+  in-memory node state (not SharedPreferences/media); there is no forward
+  secrecy, key rotation protocol, revocation broadcast, or key transparency.
+- **BLE background reliability:** opportunistic BLE delivery depends on the
+  foreground service and vendor/OS power policy; Doze, permission revocation, or
+  process death pauses discovery/forwarding and there is no server wake-up or
+  delivery guarantee.
+- **Transports and payloads:** Wi-Fi bulk transfer is not implemented. Rich
+  payloads are limited to photos resized to at most 1280 px whose compact
+  thumbnail fits the encrypted payload, plus built-in GIF/emoji catalogs and
+  coordinates; there is no arbitrary file transfer.
+- **Simulator and platforms:** simulator radio and mobility are synthetic and do
+  not establish handset battery or reliability guarantees; iOS transport and
+  background restoration are not implemented.
+- **Updates:** the manifest is fetched over HTTPS/GitHub without a detached
+  signature and verification trusts the installed signing certificate; the
+  current release is debug-signed and there is no rollback/downgrade flow.
 
 ---
 

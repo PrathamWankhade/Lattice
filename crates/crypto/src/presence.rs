@@ -50,9 +50,7 @@ impl PresenceBeacon {
         body.extend_from_slice(&timestamp_ms.to_be_bytes());
 
         // Signature covers packet_id || dest_hint || packet_type || body
-        let mut sig_input = Vec::with_capacity(
-            PRESENCE_CONTEXT.len() + 16 + 8 + 1 + body.len(),
-        );
+        let mut sig_input = Vec::with_capacity(PRESENCE_CONTEXT.len() + 16 + 8 + 1 + body.len());
         sig_input.extend_from_slice(PRESENCE_CONTEXT);
         sig_input.extend_from_slice(packet_id.as_bytes());
         sig_input.extend_from_slice(&dest_hint.0);
@@ -84,7 +82,9 @@ impl PresenceBeacon {
         signature.copy_from_slice(signature_bytes);
 
         let sender_ed: [u8; 32] = body[0..32].try_into().map_err(|_| CryptoError::Malformed)?;
-        let sender_x: [u8; 32] = body[32..64].try_into().map_err(|_| CryptoError::Malformed)?;
+        let sender_x: [u8; 32] = body[32..64]
+            .try_into()
+            .map_err(|_| CryptoError::Malformed)?;
         let nickname_len = body[64] as usize;
         if body.len() < 65 + nickname_len + 8 {
             return Err(CryptoError::Malformed);
@@ -99,16 +99,17 @@ impl PresenceBeacon {
         );
 
         // Reconstruct the signature input
-        let mut sig_input = Vec::with_capacity(
-            PRESENCE_CONTEXT.len() + 16 + 8 + 1 + body.len(),
-        );
+        let mut sig_input = Vec::with_capacity(PRESENCE_CONTEXT.len() + 16 + 8 + 1 + body.len());
         sig_input.extend_from_slice(PRESENCE_CONTEXT);
         sig_input.extend_from_slice(packet_id.as_bytes());
         sig_input.extend_from_slice(&dest_hint.0);
         sig_input.push(packet_type);
         sig_input.extend_from_slice(body);
 
-        let sender = PublicIdentity { ed25519: sender_ed, x25519: sender_x };
+        let sender = PublicIdentity {
+            ed25519: sender_ed,
+            x25519: sender_x,
+        };
         if !verify(&PeerId(sender_ed), &sig_input, &signature) {
             return Err(CryptoError::BadSignature);
         }

@@ -514,7 +514,7 @@ private fun QrScannerSurface(
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = "KEYS STAY ON THIS DEVICE",
+                        text = "VERIFY IN PERSON",
                         style = LatticeType.MonoLabel.copy(letterSpacing = 1.2.sp),
                         color = LatticeColors.GradientWarm
                     )

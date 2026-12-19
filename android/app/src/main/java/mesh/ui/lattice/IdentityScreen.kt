@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ContentCopy
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NoEncryption
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
@@ -40,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -71,12 +74,15 @@ fun IdentityScreen(
     onRevoke: (PeerInfo) -> Unit,
     onReset: () -> Boolean,
     recoveryCode: () -> String?,
+    onRestore: (String) -> Boolean,
     onNotice: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
     val haptics = rememberLatticeHaptics()
     var confirmReset by remember { mutableStateOf(false) }
+    var showRestore by remember { mutableStateOf(false) }
+    var restoreCode by remember { mutableStateOf("") }
     var dragAccum by remember { mutableStateOf(0f) }
 
     val ourHex = remember(ourEd) { bytesToHex(ourEd) }
@@ -164,11 +170,15 @@ fun IdentityScreen(
                         haptics.softTap()
                         val code = recoveryCode()
                         if (code == null) {
-                            onNotice("KEYSTORE NOT READY")
+                            onNotice("IDENTITY NOT READY")
                         } else {
                             clipboard.setText(AnnotatedString(code))
-                            onNotice("RECOVERY CODE COPIED • KEEP OFFLINE")
+                            onNotice("RECOVERY CODE COPIED — TREAT IT LIKE A PRIVATE KEY")
                         }
+                    },
+                    onRestoreClick = {
+                        haptics.softTap()
+                        showRestore = true
                     }
                 )
             }
@@ -250,6 +260,79 @@ fun IdentityScreen(
             }
         )
     }
+
+    if (showRestore) {
+        AlertDialog(
+            onDismissRequest = { showRestore = false },
+            containerColor = LatticeColors.SurfaceHigh,
+            titleContentColor = LatticeColors.TextPrimary,
+            textContentColor = LatticeColors.TextSecondary,
+            title = { Text("Restore identity?", style = LatticeType.Title) },
+            text = {
+                Column {
+                    Text(
+                        "Paste a recovery code copied from an earlier Backup keys action. " +
+                            "Restoring replaces the current identity and wipes all local peers, " +
+                            "verification state and queued bundles; contacts must re-verify the restored key.",
+                        style = LatticeType.BodySecondary
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(LatticeShapes.CardSmall)
+                            .background(LatticeColors.SurfaceLow)
+                            .padding(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        BasicTextField(
+                            value = restoreCode,
+                            onValueChange = { restoreCode = it },
+                            singleLine = false,
+                            maxLines = 4,
+                            textStyle = LatticeType.MonoMetric.copy(
+                                color = LatticeColors.TextPrimary,
+                                fontFamily = FontFamily.Monospace
+                            ),
+                            cursorBrush = SolidColor(LatticeColors.Cyan),
+                            modifier = Modifier.fillMaxWidth(),
+                            decorationBox = { innerTextField ->
+                                if (restoreCode.isEmpty()) {
+                                    Text(
+                                        text = "lattice-key:v1:...",
+                                        style = LatticeType.MonoMetric.copy(
+                                            color = LatticeColors.TextTertiary,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    )
+                                }
+                                innerTextField()
+                            }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    haptics.doubleSoftTap()
+                    val ok = onRestore(restoreCode)
+                    if (ok) {
+                        showRestore = false
+                        restoreCode = ""
+                        onNotice("IDENTITY RESTORED — LOCAL DATA WIPED")
+                    } else {
+                        onNotice("INVALID RECOVERY CODE OR RESTORE FAILED")
+                    }
+                }) {
+                    Text("Restore", color = LatticeColors.Cyan)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRestore = false }) {
+                    Text("Cancel", color = LatticeColors.TextSecondary)
+                }
+            }
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -262,7 +345,8 @@ private fun SelfIdentityCard(
     short: String,
     qr: androidx.compose.ui.graphics.ImageBitmap?,
     onCopy: () -> Unit,
-    onBackup: () -> Unit
+    onBackup: () -> Unit,
+    onRestoreClick: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -314,7 +398,7 @@ private fun SelfIdentityCard(
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = "Private keys never leave this device.",
+                text = "Keys live in app-private storage; Backup keys copies the raw seed to the clipboard.",
                 style = LatticeType.BodySecondary,
                 color = LatticeColors.TextTertiary
             )
@@ -351,6 +435,21 @@ private fun SelfIdentityCard(
                 onClick = onBackup
             )
         }
+        Spacer(modifier = Modifier.height(8.dp))
+        PillButton(
+            label = "Restore keys",
+            icon = {
+                Icon(
+                    Icons.Default.Restore,
+                    null,
+                    tint = LatticeColors.Cyan,
+                    modifier = Modifier.size(13.dp)
+                )
+            },
+            color = LatticeColors.Cyan,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = onRestoreClick
+        )
     }
 }
 
@@ -387,6 +486,15 @@ private fun KeyModelCard() {
             title = "Safety number",
             detail = "BLAKE3 of both keys, 60 bits. Compare it in person or scan the QR.",
             tone = LatticeColors.Amber
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = "Keys and message history are stored in app-private SQLite without app-level " +
+                "database encryption. There is no forward secrecy or group key ratchet yet, so a " +
+                "stolen identity key can decrypt old captured payloads and impersonate this device. " +
+                "Rotate the identity if a device may be compromised.",
+            style = LatticeType.Caption,
+            color = LatticeColors.TextTertiary
         )
     }
 }

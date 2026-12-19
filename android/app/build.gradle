@@ -11,14 +11,15 @@ android {
         applicationId = "mesh.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 6
-        versionName = "2.2.1"
+        versionCode = (project.findProperty("lattice.versionCode") ?: "7").toString().toInteger()
+        versionName = (project.findProperty("lattice.versionName") ?: "2.3.0").toString()
 
         // In-app update manifest (JSON). Override with
         // -Plattice.updateManifestUrl=https://... or LATTICE_UPDATE_MANIFEST_URL.
+        // Empty disables startup checks while still allowing explicit overrides.
         def manifestUrl = (project.findProperty("lattice.updateManifestUrl")
                 ?: System.getenv("LATTICE_UPDATE_MANIFEST_URL")
-                ?: "").toString()
+                ?: "https://github.com/PrathamWankhade/Lattice/releases/latest/download/update.json").toString()
         buildConfigField "String", "UPDATE_MANIFEST_URL", "\"${manifestUrl.replace('\\', '\\\\').replace('"', '\\"')}\""
     }
 
@@ -83,9 +84,6 @@ dependencies {
 
     // JNA: binds the plain C ABI exported by libonebit_ffi.so
     implementation("net.java.dev.jna:jna:5.14.0@aar")
-
-    // Hardware-backed key storage helper
-    implementation 'androidx.security:security-crypto:1.1.0-alpha06'
 
     // QR code generation
     implementation 'com.google.zxing:core:3.5.3'

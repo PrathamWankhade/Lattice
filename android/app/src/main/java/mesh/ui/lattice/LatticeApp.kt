@@ -374,11 +374,12 @@ fun LatticeApp(
         onDispose { updater.dispose() }
     }
     // Quiet automatic check shortly after launch; newer builds download and
-    // hand off to the system installer inside the app.
+    // hand off to the system installer inside the app. Disabling automatic
+    // updates skips this launch check; manual Check stays available.
     LaunchedEffect(updater) {
-        if (!demo && updater.channelConfigured) {
+        if (!demo && updater.channelConfigured && updater.autoUpdate) {
             delay(1_200)
-            updater.check(silent = true)
+            if (updater.autoUpdate) updater.check(silent = true)
         }
     }
 
@@ -1364,7 +1365,23 @@ fun LatticeApp(
                     onReset = { service?.resetIdentity() ?: false },
                     recoveryCode = {
                         service?.loadIdentitySeeds()?.let { (ed, x) ->
-                            "lattice-key:v1:${bytesToHex(ed)}:${bytesToHex(x)}"
+                            try {
+                                RecoveryCode.encode(ed, x)
+                            } finally {
+                                ed.fill(0)
+                                x.fill(0)
+                            }
+                        }
+                    },
+                    onRestore = { code ->
+                        val seeds = RecoveryCode.parse(code)
+                        if (seeds == null) {
+                            false
+                        } else {
+                            val ok = service?.restoreIdentity(seeds.first, seeds.second) ?: false
+                            seeds.first.fill(0)
+                            seeds.second.fill(0)
+                            ok
                         }
                     },
                     onNotice = { notice = it }

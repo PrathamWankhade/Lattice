@@ -1786,12 +1786,33 @@ class MeshForegroundService : Service() {
     /**
      * Rotate the local identity: tear the node down, delete the on-device
      * database (identity seeds, peers, trust, queued bundles) and rebuild a
-     * fresh node. This is destructive and intentionally wipes history so no
-     * stale verification data survives the key change.
+     * fresh node.
      */
     fun resetIdentity(): Boolean {
+        if (!teardownForIdentityChange()) return false
+        Log.w(TAG, "Rotating identity - wiping local database")
+        val ok = startRebuiltNode(null)
+        if (ok) Log.i(TAG, "Identity rotated; new fingerprint generated")
+        return ok
+    }
+
+    /**
+     * Restore a previously exported Ed25519/X25519 seed pair. Mirrors
+     * [resetIdentity]: tears the node down, wipes the local database so no
+     * peers, trust state, or queued bundles from the replaced identity remain,
+     * then opens a fresh node persisted with the supplied seeds.
+     */
+    fun restoreIdentity(edSeed: ByteArray, xSeed: ByteArray): Boolean {
+        if (edSeed.size != 32 || xSeed.size != 32) return false
+        if (!teardownForIdentityChange()) return false
+        Log.w(TAG, "Restoring identity - wiping local database")
+        val ok = startRebuiltNode(edSeed to xSeed)
+        if (ok) Log.i(TAG, "Identity restored from recovery code")
+        return ok
+    }
+
+    private fun teardownForIdentityChange(): Boolean {
         val node = meshNode ?: return false
-        Log.w(TAG, "Rotating identity — wiping local database")
 
         try { scanner?.stopScan(scanCallback) } catch (_: Throwable) {}
         try { advertiser?.stopAdvertising(advertiseCallback) } catch (_: Throwable) {}
@@ -1823,20 +1844,24 @@ class MeshForegroundService : Service() {
         dbFile.delete()
         File(dbFile.path + "-wal").delete()
         File(dbFile.path + "-shm").delete()
+        return true
+    }
 
+    private fun startRebuiltNode(restoredSeeds: Pair<ByteArray, ByteArray>?): Boolean {
         return try {
-            meshNode = MeshNodeWrapper.init(this, listener!!)
+            meshNode = MeshNodeWrapper.init(this, listener!!, restoredSeeds = restoredSeeds)
             setupGattServer()
             startAdvertising()
             startScanning()
             restoreMessages()
             refreshNodes()
             meshNode?.saveIdentity()
-            Log.i(TAG, "Identity rotated; new fingerprint generated")
             publishProvisioningState()
             true
         } catch (t: Throwable) {
-            Log.e(TAG, "Identity rotation failed", t)
+            Log.e(TAG, "Identity change failed", t)
+            try { meshNode?.shutdown() } catch (_: Throwable) {}
+            meshNode = null
             false
         }
     }

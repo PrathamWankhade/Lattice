@@ -19,6 +19,7 @@ Linux with the corresponding shell and SDK paths.
 - [6. First-run permissions](#6-first-run-permissions)
 - [7. Use the app](#7-use-the-app)
 - [8. Command-line tools](#8-command-line-tools)
+- [9. In-app updates and release assets](#9-in-app-updates-and-release-assets)
 - [Troubleshooting](#troubleshooting)
 - [Next steps](#next-steps)
 
@@ -74,8 +75,10 @@ The first build needs internet access to download Rust crates, Gradle, and Andro
 dependencies. Once installed, **Lattice itself does not require internet access to
 exchange messages**.
 
-> A physical Bluetooth LE device is required for meaningful transport testing.
-> Emulator-only verification is limited to build and user-interface checks.
+A physical Bluetooth LE device is required for meaningful transport testing.
+Emulator-only verification is limited to build, user-interface, identity
+recovery, and updater checks; it does not validate radio range, vendor
+background policy, or multi-hop delivery.
 
 ## 1. Configure JDK 17
 
@@ -233,11 +236,18 @@ APK output:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The current release is **Lattice v2.2.1** (`versionCode 6`, `versionName
-"2.2.1"`), supporting Android 7.0 (API 24) through Android 15 (API 35). v2.1.0
-changed the native receipt path, so rebuild the Rust libraries (step 3) before
-assembling if you pulled new `crates/dtn` or `crates/ffi` sources. v2.2.x is
-pure Kotlin and needs no native rebuild.
+The current release is **Lattice v2.3.0** (`versionCode 7`, `versionName
+"2.3.0"`), supporting Android 7.0 (API 24) through Android 15 (API 35). v2.3.0
+adds the `onebit_mesh_node_open_with_seeds` restore FFI call, so rebuild the
+Rust libraries (step 3) before assembling if you are upgrading from v2.2.1 or
+older. v2.1.0 changed the native receipt path for older upgrades; v2.2.x was
+pure Kotlin.
+
+For test builds, Gradle accepts quoted overrides such as
+`"-Plattice.versionCode=6"`, `"-Plattice.versionName=2.2.1"`, and
+`"-Plattice.updateManifestUrl=http://10.0.2.2:8765/update.json"`. The checked-in
+defaults are `versionCode 7`, `versionName "2.3.0"`, and the GitHub
+`update.json` URL described in section 9.
 
 To build and install in one step with an authorized device connected:
 
@@ -330,17 +340,66 @@ On first launch Lattice shows a three-page introduction:
 3. **Create your identity** — choose an avatar (camera or gallery), enter a
    display name and about line, and note the generated Lattice ID
    (`LT-XXXX-XXXX-XXXX`). The ID is derived from this device's identity key and is
-   shown in Settings → Profile and in contact info. The avatar file stays local;
-   a compact thumbnail is shared over sealed profile envelopes so known peers can
-   show your photo in contact info and chat headers, and the name and about line
-   propagate to peers as well.
+   shown in Settings → Profile and in contact info. The original avatar file
+   stays local; a compact JPEG thumbnail is carried inside sealed profile
+   envelopes so known peers can show your photo in contact info and chat
+   headers, and the name and about line propagate to peers as well.
 
 Settings → Profile lets you edit the name, about line, and photo later. Saving
 updates signed presence beacons immediately and sends a profile envelope to
 known peers. Settings → Appearance switches between System, Light, and Dark.
 Settings → Backup writes or restores a user-selected JSON file containing profile,
-avatar, chat photos, groups, reactions, pins and message history; identity keys are
-not exported.
+avatar, chat photos, groups, reactions, pins and message history; identity keys
+and recovery codes are not exported.
+
+### Identity backup, restore, and reset
+
+Onboarding generates an Ed25519/X25519 identity and stores its raw 32-byte
+seeds as plaintext rows in the app-private SQLite database
+(`databases/mesh_relay.db`). The app does **not** use SQLCipher or Android
+Keystore/StrongBox wrapping; at-rest protection depends on the Android app
+sandbox, device lock, and platform file-based/full-disk encryption. The
+published APK is debug-signed, so `adb`/`run-as` can read app data on debuggable
+builds.
+
+- **Settings → Identity & keys → Backup keys** copies
+  `lattice-key:v1:<64-hex-ed25519-seed>:<64-hex-x25519-seed>` to the Android
+  clipboard and shows “treat it like a private key.” Anyone who reads the code
+  can impersonate this identity and decrypt captured payloads addressed to it;
+  clipboard managers, keyboards, or other apps with clipboard access can observe
+  it, so store it offline and clear the clipboard afterward.
+- **Restore keys** opens a dialog that accepts the code (whitespace ignored;
+  both 64-hex fields and non-zero seeds required). A malformed code is rejected
+  with `INVALID RECOVERY CODE OR RESTORE FAILED` without changing the current
+  identity. A valid restore tears down the BLE service/node, deletes
+  `mesh_relay.db` plus its `-wal`/`-shm` files, and reopens the node with the
+  restored seeds through `onebit_mesh_node_open_with_seeds`. This wipes peers,
+  verification state, database-backed message history, seen IDs, and queued
+  bundles from the replaced identity; SharedPreferences (profile, local group
+  records, chat metadata) and media files are not deleted by this wipe.
+  Contacts see a changed key and must re-verify the restored identity.
+- **Reset identity** uses the same teardown/delete/rebuild path without seeded
+  keys and generates a fresh identity. There is no key-rotation protocol,
+  revocation broadcast, forward secrecy, or MLS group ratchet; a stolen old
+  identity key can still decrypt previously captured traffic.
+
+### Storage, groups, and background limits
+
+- Plain app-private SQLite stores identity seeds, peers, messages, seen packet
+  IDs, and queued relay bundles. Relay storage, bundle age/hops, and the
+  `seen_packets` dedup horizon are bounded, but there is no anti-replay or
+  anti-flooding protocol beyond that finite duplicate window.
+- Groups are local fan-out lists, not a group-key protocol. `groupcreate` and
+  `groupchat` envelopes carry the group ID, name, and full member list inside
+  each sealed point-to-point envelope, sealed separately for each member
+  (O(members) traffic and storage). Every member can see the full member list;
+  there is no MLS-style membership/ordering or cryptographic revocation, and
+  group delivery bars reflect acknowledgements the sender has observed.
+- The mesh runs in an Android foreground service (`connectedDevice`) with a wake
+  lock, but Doze, vendor battery managers, revoked Bluetooth/Nearby/Location
+  permissions, or process death can pause scanning, advertising, or delivery.
+  There is no push server, internet wake-up, or delivery guarantee; queued
+  bundles are opportunistic and expire by age or hop limit.
 
 ### Screens
 
@@ -485,6 +544,67 @@ BLE liveness: ... restarting
 Development logs can contain raw Bluetooth addresses, identity prefixes, and message
 fragments. Review them before sharing publicly.
 
+## 9. In-app updates and release assets
+
+Builds from v2.3.0 onward default to checking
+
+```text
+https://github.com/PrathamWankhade/Lattice/releases/latest/download/update.json
+```
+
+at startup (quietly) unless the user disables **Automatic updates** on the About
+page. That toggle gates the launch check and automatic download; manual Check
+still contacts the configured channel. A failed manual check offers Retry, while
+automatic failures stay silent. Override the manifest for a local test build with
+`"-Plattice.updateManifestUrl=http://10.0.2.2:8765/update.json"` (cleartext is
+allowed only for `localhost`, `127.0.0.1`, `::1`, and the emulator host alias
+`10.0.2.2`) or `LATTICE_UPDATE_MANIFEST_URL`; an empty value disables the
+startup check and makes manual Check report that no channel is configured.
+
+Each release publishes two assets on the matching GitHub release:
+
+- `Lattice-v<version>-debug.apk` — the debug-signed APK.
+- `update.json` — the manifest:
+
+```json
+{
+  "versionCode": 7,
+  "versionName": "2.3.0",
+  "apkUrl": "https://github.com/PrathamWankhade/Lattice/releases/download/v2.3.0/Lattice-v2.3.0-debug.apk",
+  "sha256": "<64 lowercase hex characters>",
+  "sizeBytes": 35797745,
+  "notes": "optional release notes"
+}
+```
+
+The updater requires HTTPS (except the local aliases above), re-validates every
+redirect (up to five), caps the manifest at 64 KiB, the APK at 200 MiB, and
+`notes` at 2,000 characters, and requires `versionCode`, `versionName`,
+`apkUrl`, a 64-hex `sha256`, and positive `sizeBytes`. It streams to an
+app-private `.part` file under internal `filesDir/updates` (not external or
+shared storage), checks `Content-Length` and the exact written byte count, then
+verifies SHA-256, the archive's package name (`mesh.app`), its `versionCode`
+matching the manifest and being newer than the installed app, and that its
+signing certificate set matches the installed app's current signer. Only then
+does it expose that one file through `FileProvider` to the system installer.
+Rejected or incomplete packages are deleted and logged under `LatticeUpdater`.
+
+Requirements and limits:
+
+- The manifest is not separately signed; its integrity rests on GitHub/TLS.
+  The signing-certificate match against the installed app is the final barrier.
+- Future updates must be signed with the same certificate. The v2.3.0 release
+  APK uses the standard debug keystore; protect that keystore and verify the
+  published SHA-256. A different signing key requires uninstall and loses
+  app-private data unless backed up.
+- **v2.2.1 and earlier cannot discover v2.3.0 in-app** because their compiled
+  `UPDATE_MANIFEST_URL` was empty. v2.3.0 requires a one-time manual install
+  (or `adb install -r Lattice-v2.3.0-debug.apk`), after which automatic checks
+  work. Installs signed by the same debug key keep existing data.
+- Automatic startup failures (offline, DNS, or an unpublished manifest 404)
+  are silent and leave the previous UI state. Manual Check reports errors and
+  offers Retry. There is no downgrade/rollback flow.
+
 ## Troubleshooting
 
 | Symptom | Resolution |
@@ -495,7 +615,7 @@ fragments. Review them before sharing publicly.
 | `cargo ndk` is not recognized | Run `cargo install cargo-ndk` and add `$env:USERPROFILE\.cargo\bin` to `PATH` |
 | Rust target is missing | Run the `rustup target add ...` command in step 3 |
 | NDK cannot be found | Install NDK r27+ and set `ANDROID_NDK_HOME` to the versioned NDK directory |
-| `libonebit_ffi.so` missing or `UnsatisfiedLinkError` | Rebuild the native libraries, confirm the device ABI artifact exists, then clean/rebuild the Android app |
+| `libonebit_ffi.so` missing or `UnsatisfiedLinkError` | Rebuild the native libraries, confirm the device ABI artifact exists, then clean/rebuild the Android app. Upgrading from v2.2.1 to v2.3.0 also needs rebuilt libs for `onebit_mesh_node_open_with_seeds` |
 | App crashes immediately | Capture `adb logcat -s AndroidRuntime:E OneBitMeshBLE:V MeshNodeWrapper:V` and check native-library loading and permissions |
 | No peers appear | Enable Bluetooth, grant Nearby devices, keep both apps open, and wait about 30 seconds. On Android 11 and earlier, also grant Location and enable Location services |
 | Service remains disconnected | Check Bluetooth state and runtime permissions, then inspect `OneBitMeshBLE` logs for permission or adapter failures |
@@ -506,6 +626,10 @@ fragments. Review them before sharing publicly.
 | Gradle sync downloads for a long time | Initial setup requires internet for Gradle and Compose dependencies. Later builds can reuse the local caches |
 | ADB shows `unauthorized` | Unlock the phone and accept the USB-debugging authorization prompt |
 | Relay test does not use a relay | Increase A–C separation so they cannot form a direct link, then repeat the controlled A–B–C contact sequence |
+| App updates say no channel is configured | This build was compiled with an empty update manifest URL; rebuild with a URL (or the default) |
+| App updates fail with a network/HTTP error | Confirm connectivity and that the release has both `update.json` and the APK asset; automatic startup checks fail silently while manual Check shows the error |
+| Restore keys says invalid recovery code | Paste the full `lattice-key:v1:<64hex>:<64hex>` text with non-zero seeds; a failed parse does not change the current identity |
+| Update rejected as wrong key/package/version/digest | Ensure the manifest matches the release APK's `versionCode`, `sha256`, `sizeBytes`, package name and signing key; rejected files are deleted |
 
 ## Next steps
 

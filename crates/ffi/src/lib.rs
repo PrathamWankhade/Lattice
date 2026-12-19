@@ -1,6 +1,6 @@
 //! # MeshNode FFI boundary (C ABI)
 //!
-//! Kotlin owns BLE, permissions, Keystore, and UI. Rust owns the deterministic
+//! Kotlin owns BLE, permissions, and UI. Rust owns the deterministic
 //! state machine: codec, sealed-sender crypto, DTN router, and SQLite store.
 //! All data crosses the boundary as raw bytes via C-compatible ABI functions.
 //!
@@ -28,11 +28,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mesh_crypto::identity::{Identity, PublicIdentity};
 use mesh_crypto::presence::PresenceBeacon;
-use mesh_crypto::sealed::{CONTENT_RECEIPT, CONTENT_TEXT};
 use mesh_crypto::provision::{
     self, factory_tag_for, network_id_for, open_grant, seal_grant, Enrollment, ProvisionAck,
     ProvisionGrant, ProvisionInvite, ProvisionedPeer, TRUST_PROVISIONED, TRUST_TOFU,
 };
+use mesh_crypto::sealed::{CONTENT_RECEIPT, CONTENT_TEXT};
 use mesh_dtn::convergence::{ConvergenceManager, LinkKind};
 use mesh_dtn::duty::{self, DutyInput};
 use mesh_dtn::router::{Router, RouterConfig};
@@ -224,24 +224,75 @@ pub extern "C" fn onebit_mesh_node_open(
         None => return std::ptr::null_mut(),
     };
     let _ = nickname; // Persisted via save_identity_seeds on first run.
+    open_node(db_path, None)
+}
 
+/// Open a node with an explicit Ed25519/X25519 seed pair, replacing any
+/// identity already stored in the database. The Android recovery flow tears the
+/// old node down and wipes the local database before calling this, so the
+/// restored identity starts with no carried-over peers, trust, or bundles.
+/// Returns null for invalid arguments or store errors.
+#[no_mangle]
+pub extern "C" fn onebit_mesh_node_open_with_seeds(
+    db_path: *const u8,
+    db_path_len: u32,
+    nickname: *const u8,
+    nickname_len: u32,
+    ed_seed: *const u8,
+    x_seed: *const u8,
+) -> *mut MeshNode {
+    let db_path = match unsafe { str_from(db_path, db_path_len) } {
+        Some(s) => s,
+        None => return std::ptr::null_mut(),
+    };
+    let nickname = match unsafe { str_from(nickname, nickname_len) } {
+        Some(s) => s,
+        None => return std::ptr::null_mut(),
+    };
+    let _ = nickname;
+    if ed_seed.is_null() || x_seed.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut ed = [0u8; 32];
+    let mut x = [0u8; 32];
+    unsafe {
+        std::ptr::copy_nonoverlapping(ed_seed, ed.as_mut_ptr(), 32);
+        std::ptr::copy_nonoverlapping(x_seed, x.as_mut_ptr(), 32);
+    }
+    open_node(db_path, Some((ed, x)))
+}
+
+fn open_node(db_path: &str, restored: Option<([u8; 32], [u8; 32])>) -> *mut MeshNode {
     let mut store = match SqliteStore::open(db_path) {
         Ok(s) => s,
         Err(_) => return std::ptr::null_mut(),
     };
 
-    // Reuse persisted identity seeds if present; otherwise generate and save.
-    let identity = match store.get_identity_seeds() {
-        Ok(Some((ed_seed, x_seed))) => Identity::from_seeds(ed_seed, x_seed),
-        _ => {
-            let generated = Identity::generate();
-            let (ed_seed, x_seed) = generated.seeds();
-            let pub_id = generated.public();
-            let _ = store.save_identity_seeds(
-                &ed_seed, &x_seed, &pub_id.ed25519, &pub_id.x25519,
-            );
-            generated
+    // Use the explicitly restored seeds, otherwise reuse persisted seeds, and
+    // generate new ones only for a first run.
+    let identity = match restored {
+        Some((ed_seed, x_seed)) => {
+            let restored = Identity::from_seeds(ed_seed, x_seed);
+            let pub_id = restored.public();
+            if store
+                .save_identity_seeds(&ed_seed, &x_seed, &pub_id.ed25519, &pub_id.x25519)
+                .is_err()
+            {
+                return std::ptr::null_mut();
+            }
+            restored
         }
+        None => match store.get_identity_seeds() {
+            Ok(Some((ed_seed, x_seed))) => Identity::from_seeds(ed_seed, x_seed),
+            _ => {
+                let generated = Identity::generate();
+                let (ed_seed, x_seed) = generated.seeds();
+                let pub_id = generated.public();
+                let _ =
+                    store.save_identity_seeds(&ed_seed, &x_seed, &pub_id.ed25519, &pub_id.x25519);
+                generated
+            }
+        },
     };
     let nonce = rand::random::<u32>();
     let _ = store.store_nonce(nonce);
@@ -371,7 +422,9 @@ pub extern "C" fn onebit_mesh_node_on_scan_result(
     // The peer table is a wall-clock table: `last_seen_at` is compared against
     // `System.currentTimeMillis()` on the Android side, so it stays in
     // milliseconds and must not be mixed with the DTN clock.
-    let _ = inner.store.record_encounter(&peer_key, &hint_bytes, rssi, now);
+    let _ = inner
+        .store
+        .record_encounter(&peer_key, &hint_bytes, rssi, now);
 
     if let Some(&last) = inner.cooldowns.get(peer_addr) {
         if now.saturating_sub(last) < SCAN_COOLDOWN_MS {
@@ -560,9 +613,14 @@ pub extern "C" fn onebit_mesh_node_send_direct_message(
         let our_ed = inner.identity.public().ed25519;
         let conv = conversation_id(&our_ed, &recipient.ed25519);
         let text = String::from_utf8_lossy(body);
-        let _ = inner
-            .store
-            .insert_message(&conv, &packet_id.0, &our_ed, &recipient.ed25519, &text, now_s);
+        let _ = inner.store.insert_message(
+            &conv,
+            &packet_id.0,
+            &our_ed,
+            &recipient.ed25519,
+            &text,
+            now_s,
+        );
 
         // Rich chat payloads (photo thumbnails, location cards) are far larger
         // than one BLE write. Split the sealed envelope into link-sized
@@ -571,41 +629,40 @@ pub extern "C" fn onebit_mesh_node_send_direct_message(
         // unfragmented frame older builds expect.
         let budget = (max_payload as usize).max(32);
         let encoded = frame.encode();
-        let frames: Vec<Vec<u8>> = if max_payload == 0
-            || encoded.len() <= mesh_protocol::HEADER_LEN + budget
-        {
-            vec![encoded]
-        } else {
-            match fragment(packet_id, &frame.payload, budget) {
-                Ok(parts) => {
-                    let mut out = Vec::with_capacity(parts.len());
-                    let mut ok = true;
-                    for part in parts {
-                        match Frame::new(
-                            PacketType::Direct,
-                            frame.header.flags.with(Flags::IS_FRAGMENT),
-                            frame.header.ttl,
-                            frame.header.dest_hint,
-                            packet_id,
-                            frame.header.created_at,
-                            part,
-                        ) {
-                            Ok(frag_frame) => out.push(frag_frame.encode()),
-                            Err(_) => {
-                                ok = false;
-                                break;
+        let frames: Vec<Vec<u8>> =
+            if max_payload == 0 || encoded.len() <= mesh_protocol::HEADER_LEN + budget {
+                vec![encoded]
+            } else {
+                match fragment(packet_id, &frame.payload, budget) {
+                    Ok(parts) => {
+                        let mut out = Vec::with_capacity(parts.len());
+                        let mut ok = true;
+                        for part in parts {
+                            match Frame::new(
+                                PacketType::Direct,
+                                frame.header.flags.with(Flags::IS_FRAGMENT),
+                                frame.header.ttl,
+                                frame.header.dest_hint,
+                                packet_id,
+                                frame.header.created_at,
+                                part,
+                            ) {
+                                Ok(frag_frame) => out.push(frag_frame.encode()),
+                                Err(_) => {
+                                    ok = false;
+                                    break;
+                                }
                             }
                         }
+                        if ok {
+                            out
+                        } else {
+                            vec![frame.encode()]
+                        }
                     }
-                    if ok {
-                        out
-                    } else {
-                        vec![frame.encode()]
-                    }
+                    Err(_) => vec![frame.encode()],
                 }
-                Err(_) => vec![frame.encode()],
-            }
-        };
+            };
         let buf = serialize_frames(&frames);
         unsafe {
             write_out(&buf, out_buf, out_buf_len);
@@ -788,13 +845,14 @@ pub extern "C" fn onebit_mesh_node_on_bytes_received(
                         out_frames.extend(fragment_link_frame(&raw));
                     }
                 }
-                let kind = if message.content_type == CONTENT_RECEIPT { 1u8 } else { 0u8 };
-                inner.delivered_messages.push((
-                    packet_id,
-                    message.sender,
-                    message.body,
-                    kind,
-                ));
+                let kind = if message.content_type == CONTENT_RECEIPT {
+                    1u8
+                } else {
+                    0u8
+                };
+                inner
+                    .delivered_messages
+                    .push((packet_id, message.sender, message.body, kind));
             }
             _ => {}
         }
@@ -880,12 +938,10 @@ pub extern "C" fn onebit_mesh_node_frames_for_peer(
     };
 
     let mut inner = node.inner.lock().unwrap();
-    let frames = inner.router.frames_for_peer(
-        peer_hint,
-        &summary,
-        now_ms / 1_000,
-        max_frames as usize,
-    );
+    let frames =
+        inner
+            .router
+            .frames_for_peer(peer_hint, &summary, now_ms / 1_000, max_frames as usize);
     let frames: Vec<Vec<u8>> = frames
         .iter()
         .flat_map(|raw| fragment_link_frame(raw))
@@ -924,7 +980,9 @@ pub extern "C" fn onebit_mesh_node_take_delivered(
         buf.extend_from_slice(packet_id.as_bytes());
     }
 
-    unsafe { write_out(&buf, out_buf, out_buf_len); }
+    unsafe {
+        write_out(&buf, out_buf, out_buf_len);
+    }
     0
 }
 
@@ -1121,10 +1179,14 @@ pub extern "C" fn onebit_mesh_node_upsert_peer(
     let dest_hint = DestHint::of(&mesh_protocol::ids::PeerId(peer_ed_arr));
 
     let mut inner = node.inner.lock().unwrap();
-    match inner
-        .store
-        .upsert_peer(&peer_ed_arr, &dest_hint.0, &peer_x_arr, nickname_str, trust_level, now_ms)
-    {
+    match inner.store.upsert_peer(
+        &peer_ed_arr,
+        &dest_hint.0,
+        &peer_x_arr,
+        nickname_str,
+        trust_level,
+        now_ms,
+    ) {
         Ok(()) => {
             // Keep the x25519 key in memory for this session so safety-number
             // and direct-message flows can use it immediately.
@@ -1249,7 +1311,10 @@ pub extern "C" fn onebit_mesh_node_save_identity(node: *const MeshNode) -> i32 {
     let mut inner = node.inner.lock().unwrap();
     let (ed_seed, x_seed) = inner.identity.seeds();
     let pub_id = inner.identity.public();
-    match inner.store.save_identity_seeds(&ed_seed, &x_seed, &pub_id.ed25519, &pub_id.x25519) {
+    match inner
+        .store
+        .save_identity_seeds(&ed_seed, &x_seed, &pub_id.ed25519, &pub_id.x25519)
+    {
         Ok(()) => 0,
         Err(_) => -1,
     }
@@ -1357,7 +1422,9 @@ fn handle_provision_payload(
     now: u64,
     out_frames: &mut Vec<Vec<u8>>,
 ) {
-    let Some(&tag) = payload.first() else { return; };
+    let Some(&tag) = payload.first() else {
+        return;
+    };
     let body = &payload[1..];
 
     match tag {
@@ -1426,7 +1493,9 @@ fn handle_provision_payload(
             if inner.store.put_enrollment(&enrollment).is_err() {
                 return;
             }
-            inner.provision_events.push(ProvisionEvent::Enrolled(enrollment));
+            inner
+                .provision_events
+                .push(ProvisionEvent::Enrolled(enrollment));
 
             // Acknowledge with a signature over the grant id, addressed to the
             // authority that sealed the grant.
@@ -1435,10 +1504,8 @@ fn handle_provision_payload(
             let mut ack_payload = Vec::with_capacity(ack_body.len() + 1);
             ack_payload.push(provision::TAG_ACK);
             ack_payload.extend_from_slice(&ack_body);
-            let ack_packet_id = PacketId::derive(
-                b"mesh/provision/ack",
-                &[&grant.grant_id, &public.ed25519],
-            );
+            let ack_packet_id =
+                PacketId::derive(b"mesh/provision/ack", &[&grant.grant_id, &public.ed25519]);
             let ack_hint = DestHint::of(&PeerId(grant.granted_by));
             out_frames.extend(provision_frames(
                 ack_packet_id,
@@ -1709,7 +1776,9 @@ pub extern "C" fn onebit_mesh_node_create_network(
     if inner.store.put_enrollment(&enrollment).is_err() {
         return -1;
     }
-    inner.provision_events.push(ProvisionEvent::Enrolled(enrollment));
+    inner
+        .provision_events
+        .push(ProvisionEvent::Enrolled(enrollment));
     0
 }
 
@@ -2488,11 +2557,7 @@ mod tests {
         let identity = Identity::from_seeds([seed; 32], [seed.wrapping_add(1); 32]);
         let router_identity = Identity::from_seeds([seed; 32], [seed.wrapping_add(1); 32]);
         let store = SqliteStore::open(&path).expect("store");
-        let router = Router::new(
-            router_identity,
-            Box::new(store),
-            RouterConfig::default(),
-        );
+        let router = Router::new(router_identity, Box::new(store), RouterConfig::default());
         let second_store = SqliteStore::open(&path).expect("second store");
 
         let node = Box::into_raw(Box::new(MeshNode {
@@ -2651,9 +2716,7 @@ mod tests {
             assert!(inner.router.store_frame(&frame, now_s, 50));
         }
 
-        let listed = read_export(|buf, len| {
-            onebit_mesh_node_queued_bundles(node, 16, buf, len)
-        });
+        let listed = read_export(|buf, len| onebit_mesh_node_queued_bundles(node, 16, buf, len));
         assert_eq!(u32::from_le_bytes(listed[0..4].try_into().unwrap()), 1);
         assert_eq!(&listed[4..20], packet_id.as_bytes());
         // ttl, max_hops, hop_count, priority, status, custody
@@ -2666,9 +2729,7 @@ mod tests {
             1
         );
 
-        let listed = read_export(|buf, len| {
-            onebit_mesh_node_queued_bundles(node, 16, buf, len)
-        });
+        let listed = read_export(|buf, len| onebit_mesh_node_queued_bundles(node, 16, buf, len));
         let count = u32::from_le_bytes(listed[0..4].try_into().unwrap()) as usize;
         let custody = listed[4..]
             .chunks_exact(50)
@@ -2716,9 +2777,7 @@ mod tests {
         // The bundle must live for the full 24 h window. With a millisecond
         // clock compared against `max_bundle_age_secs` it would have expired
         // after 86.4 seconds, and the garbage collector would have dropped it.
-        let listed = read_export(|buf, len| {
-            onebit_mesh_node_queued_bundles(node, 16, buf, len)
-        });
+        let listed = read_export(|buf, len| onebit_mesh_node_queued_bundles(node, 16, buf, len));
         assert_eq!(
             u32::from_le_bytes(listed[0..4].try_into().unwrap()),
             1,
@@ -2737,9 +2796,7 @@ mod tests {
         // A GC tick at the current wall clock must not evict it.
         let evicted = onebit_mesh_node_tick_gc(node);
         assert_eq!(evicted, 0);
-        let listed = read_export(|buf, len| {
-            onebit_mesh_node_queued_bundles(node, 16, buf, len)
-        });
+        let listed = read_export(|buf, len| onebit_mesh_node_queued_bundles(node, 16, buf, len));
         assert_eq!(
             u32::from_le_bytes(listed[0..4].try_into().unwrap()),
             1,
@@ -2856,9 +2913,15 @@ mod tests {
         // Bob receives the text and answers on the same link. The receipt must
         // not wait for the periodic Bloom sync.
         let reply = feed_frames(bob, "AA:01", &frames);
-        assert!(!reply.is_empty(), "the delivery receipt is returned immediately");
+        assert!(
+            !reply.is_empty(),
+            "the delivery receipt is returned immediately"
+        );
         let confirmed_frames = feed_frames(alice, "BB:02", &reply);
-        assert!(confirmed_frames.is_empty(), "a receipt never acknowledges itself");
+        assert!(
+            confirmed_frames.is_empty(),
+            "a receipt never acknowledges itself"
+        );
 
         let mut immediate_ack_buf = vec![0u8; 64 * 1024];
         let mut immediate_ack_len = immediate_ack_buf.len() as u32;
@@ -2871,17 +2934,16 @@ mod tests {
             0
         );
         let immediate_ack = &immediate_ack_buf[..immediate_ack_len as usize];
-        assert_eq!(u32::from_le_bytes(immediate_ack[0..4].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(immediate_ack[0..4].try_into().unwrap()),
+            1
+        );
         assert_eq!(immediate_ack[8], 1, "kind 1 = delivery receipt");
 
         let mut delivered_buf = vec![0u8; 64 * 1024];
         let mut delivered_len = delivered_buf.len() as u32;
         assert_eq!(
-            onebit_mesh_node_take_delivered(
-                bob,
-                delivered_buf.as_mut_ptr(),
-                &mut delivered_len,
-            ),
+            onebit_mesh_node_take_delivered(bob, delivered_buf.as_mut_ptr(), &mut delivered_len,),
             0
         );
         let delivered = &delivered_buf[..delivered_len as usize];
@@ -2900,7 +2962,8 @@ mod tests {
         assert_eq!(u32::from_le_bytes(bob_rows[0..4].try_into().unwrap()), 1);
         assert_eq!(bob_rows[4 + 16 + 32 + 32], 0, "Bob's copy is incoming");
 
-        let alice_rows = read_export(|buf, len| onebit_mesh_node_get_messages(alice, 100, buf, len));
+        let alice_rows =
+            read_export(|buf, len| onebit_mesh_node_get_messages(alice, 100, buf, len));
         assert_eq!(u32::from_le_bytes(alice_rows[0..4].try_into().unwrap()), 1);
         assert_eq!(alice_rows[4 + 16 + 32 + 32], 1, "Alice's copy is outgoing");
         assert_eq!(
@@ -3149,7 +3212,11 @@ mod tests {
         );
 
         // The node installed the grant.
-        let enrollment = node.store.get_enrollment().expect("store").expect("enrolled");
+        let enrollment = node
+            .store
+            .get_enrollment()
+            .expect("store")
+            .expect("enrolled");
         assert_eq!(enrollment.network_id, network);
         assert_eq!(enrollment.grant_id, grant.grant_id);
         assert_eq!(enrollment.granted_by, authority.public().ed25519);
@@ -3202,7 +3269,11 @@ mod tests {
         }
 
         // Only the first authority got through; the enrollment stayed pinned.
-        let enrollment = node.store.get_enrollment().expect("store").expect("enrolled");
+        let enrollment = node
+            .store
+            .get_enrollment()
+            .expect("store")
+            .expect("enrolled");
         assert_eq!(enrollment.granted_by, authority.public().ed25519);
     }
 
@@ -3241,7 +3312,11 @@ mod tests {
             &mut out_frames,
         );
 
-        let enrollment = node.store.get_enrollment().expect("store").expect("enrolled");
+        let enrollment = node
+            .store
+            .get_enrollment()
+            .expect("store")
+            .expect("enrolled");
         assert_eq!(enrollment.network_id, network);
         assert_eq!(enrollment.granted_by, public.ed25519);
     }
@@ -3382,5 +3457,78 @@ mod tests {
             .expect("peer row");
         assert_eq!(peer.4, TRUST_PROVISIONED);
     }
-}
 
+    #[test]
+    fn open_with_seeds_restores_identity_and_persists_it() {
+        let path = std::env::temp_dir().join(format!(
+            "onebit-ffi-restore-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        let path_str = path.to_string_lossy().into_owned();
+        let path_bytes = path_str.as_bytes();
+        let nick = b"restore";
+        let ed = [0x11u8; 32];
+        let x = [0x22u8; 32];
+
+        let node = onebit_mesh_node_open_with_seeds(
+            path_bytes.as_ptr(),
+            path_bytes.len() as u32,
+            nick.as_ptr(),
+            nick.len() as u32,
+            ed.as_ptr(),
+            x.as_ptr(),
+        );
+        assert!(!node.is_null(), "restore open must succeed");
+
+        let mut out_ed = [0u8; 32];
+        let mut out_x = [0u8; 32];
+        assert_eq!(
+            onebit_mesh_node_load_identity(node, out_ed.as_mut_ptr(), out_x.as_mut_ptr()),
+            0
+        );
+        assert_eq!(out_ed, ed);
+        assert_eq!(out_x, x);
+        let expected = Identity::from_seeds(ed, x).public();
+        let mut pub_ed = [0u8; 32];
+        onebit_mesh_node_our_public_key(node, pub_ed.as_mut_ptr());
+        assert_eq!(pub_ed, expected.ed25519);
+        onebit_mesh_node_free(node);
+
+        // A normal reopen keeps the restored identity instead of generating one.
+        let reopened = onebit_mesh_node_open(
+            path_bytes.as_ptr(),
+            path_bytes.len() as u32,
+            nick.as_ptr(),
+            nick.len() as u32,
+        );
+        assert!(!reopened.is_null());
+        let mut again_ed = [0u8; 32];
+        let mut again_x = [0u8; 32];
+        assert_eq!(
+            onebit_mesh_node_load_identity(reopened, again_ed.as_mut_ptr(), again_x.as_mut_ptr()),
+            0
+        );
+        assert_eq!(again_ed, ed);
+        assert_eq!(again_x, x);
+        onebit_mesh_node_free(reopened);
+
+        // Null seed pointers are rejected.
+        assert!(onebit_mesh_node_open_with_seeds(
+            path_bytes.as_ptr(),
+            path_bytes.len() as u32,
+            nick.as_ptr(),
+            nick.len() as u32,
+            std::ptr::null(),
+            x.as_ptr(),
+        )
+        .is_null());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+}

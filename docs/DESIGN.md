@@ -248,8 +248,13 @@ Profile, Backup, Appearance, Security, Routing & Power, optional Convergence
 Layers, Maintenance, and an About row. Rows use standard outlined icons and
 separators rather than individual cards. Gradients mark QR verification,
 active emergency mode, and enabled convergence layers. Backup exposes explicit
-**Back up data** and **Restore backup** document-picker actions; identity keys
-are never included.
+**Back up data** and **Restore backup** document-picker actions for profile,
+media, groups, reactions, pins and history; identity private keys and recovery
+codes are never included. **Security** contains **Identity &amp; keys**, whose
+self-identity card offers **Copy QR**, **Backup keys** and **Restore keys** beside
+the fingerprint, plus a storage note stating that keys and history live in
+plain app-private SQLite without app-level database encryption, forward secrecy,
+or a group key ratchet.
 
 **Appearance** offers System / Light / Dark as a segmented selector; every token
 cross-fades between the Obsidian and Daybreak palettes, and the launcher icon
@@ -268,23 +273,51 @@ the in-app update controls described below.
 **App updates** lives on the dedicated About page and runs entirely in-app:
 
 - `UpdateManager.kt` fetches a JSON manifest (`versionCode`, `versionName`,
-  `apkUrl`, optional `sha256`, `notes`, `sizeBytes`) from
-  `BuildConfig.UPDATE_MANIFEST_URL`. The URL is supplied at build time with
+  `apkUrl`, required 64-hex `sha256`, `sizeBytes`, optional `notes`) from
+  `BuildConfig.UPDATE_MANIFEST_URL`. Since v2.3.0 the default is
+  `https://github.com/PrathamWankhade/Lattice/releases/latest/download/update.json`,
+  overridable at build time with
   `-Plattice.updateManifestUrl=https://…` or the environment variable
   `LATTICE_UPDATE_MANIFEST_URL`; when blank, manual Check reports that no
-  channel is configured and no background check runs.
-- When a newer `versionCode` exists, the APK downloads to the app's external
-  files directory, a percentage/progress row is shown, and SHA-256 is verified
-  before anything is handed off.
-- The system package installer is opened through
-  `FileProvider` (`${applicationId}.updates`, `res/xml/update_paths.xml`) and
-  `ACTION_VIEW`; no browser or GitHub handoff. Missing “install unknown apps”
-  permission opens the system grant page and the row reports
-  `PermissionRequired` until Install is tapped again.
-- Automatic updates (default on, persisted) runs a quiet check shortly after
-  launch and downloads automatically when an update exists. Silent checks fail
-  quietly on offline devices. Manual CHECK/UPDATE/RETRY and the progress row
-  are always available on the About page.
+  channel is configured and no automatic startup check runs.
+- Manifest and package URLs must be HTTPS; plain HTTP is accepted only for
+  `localhost`, `127.0.0.1`, `::1`, and the Android emulator host alias
+  `10.0.2.2`. Redirects are followed manually (up to five) and every hop is
+  re-validated. The manifest response is capped at 64 KiB, the APK at 200 MiB,
+  and `notes` is rejected above 2,000 characters.
+- When a newer `versionCode` exists, the APK streams to an app-private `.part`
+  file under internal `filesDir/updates` (not external or shared storage), with
+  progress shown in the update row. The updater enforces `sizeBytes` against
+  `Content-Length` and the written bytes, verifies SHA-256, and requires the
+  archive's package name (`mesh.app`), `versionCode`, and signing certificate
+  set to match the manifest and the installed app before anything is handed
+  off. Rejected or incomplete packages are deleted, and failures are logged
+  under `LatticeUpdater`.
+- Only a verified package is exposed through the app's own `FileProvider`
+  (`${applicationId}.updates`, `res/xml/update_paths.xml`) with a temporary read
+  grant and opened via `ACTION_VIEW` with the system package installer; no
+  browser or GitHub handoff. Missing “install unknown apps” permission opens
+  the system grant page and the row reports `PermissionRequired` until Install
+  is tapped again.
+- Automatic startup updates (default on, persisted) run a quiet check shortly
+  after launch and download automatically when an update exists. Turning
+  **Automatic updates** off skips the launch check and automatic download;
+  manual Check stays available. Silent check failures (including offline devices
+  or a missing published manifest) leave the previous UI state and do not show
+  an error banner. Manual CHECK/UPDATE/RETRY and the progress/error row are
+  always available on the About page.
+
+**Identity &amp; keys** on the Security screen offers **Copy QR**, **Backup
+keys**, and **Restore keys**. Backup writes
+`lattice-key:v1:<64-hex-ed25519-seed>:<64-hex-x25519-seed>` (raw seed material)
+to the clipboard and reports that it should be treated like a private key.
+Restore opens a dialog that accepts a pasted/typed code, validates its prefix
+and 64-hex seed fields (whitespace ignored, all-zero seeds rejected), and on
+confirmation tears down the node, wipes the identity database and queued
+bundles, and rebuilds with the restored seeds; malformed input is rejected with
+an “invalid recovery code” notice and leaves the current identity unchanged.
+Contacts must re-verify the restored key, and the backup JSON export never
+includes identity keys.
 
 ## Navigation and back
 
@@ -354,7 +387,9 @@ stored unmodified in [`screenshots/`](screenshots).
 | `android/app/src/main/java/mesh/ui/lattice/AboutScreen.kt` | Dedicated About page with theme-aware app icon, version/build and update controls |
 | `android/app/src/main/java/mesh/ui/lattice/LatticeGroups.kt` | Local group model, per-group message persistence, and summary labels |
 | `android/app/src/main/java/mesh/ui/lattice/GroupsScreen.kt` | Groups list, per-group cards, and create-group bottom sheet |
-| `android/app/src/main/java/mesh/ui/lattice/UpdateManager.kt` | Manifest check, in-app APK download, SHA-256 verification, installer handoff |
+| `android/app/src/main/java/mesh/ui/lattice/UpdateManager.kt` | HTTPS/GitHub manifest check, bounded in-app APK download to internal `filesDir/updates`, size and SHA-256 checks, package name/version/signing-certificate verification, and installer handoff |
+| `android/app/src/main/java/mesh/ui/lattice/RecoveryCode.kt` | `lattice-key:v1:<64-hex-ed25519>:<64-hex-x25519>` encoding and strict parsing (whitespace ignored, zero seeds rejected) |
+| `android/app/src/main/java/mesh/ui/lattice/IdentityScreen.kt` | Self identity QR/fingerprint, **Copy QR** / **Backup keys** / **Restore keys** dialog, configurable trust rows, and destructive **Reset identity** |
 | `android/app/src/main/java/mesh/ui/lattice/NewMessageScreen.kt` | New Message bottom sheet (search, avatars, group list, new-group action) |
 | `android/app/src/main/java/mesh/ui/QrScannerActivity.kt` | CameraX + ML Kit scanner with Compose Obsidian overlay |
 | `android/app/src/main/res/xml/update_paths.xml` | FileProvider paths for downloaded update packages |

@@ -187,12 +187,7 @@ impl Router {
             receipt.encode(),
         ) {
             let origin = self.identity.dest_hint();
-            self.store_frame_from(
-                &frame,
-                now,
-                BundlePriority::Expedited.code(),
-                origin,
-            );
+            self.store_frame_from(&frame, now, BundlePriority::Expedited.code(), origin);
         }
         true
     }
@@ -410,8 +405,7 @@ impl Router {
                     };
                 }
             };
-            self.store
-                .set_custody(&receipt.packet_id, true);
+            self.store.set_custody(&receipt.packet_id, true);
             self.store
                 .set_status(&receipt.packet_id, BundleStatus::InTransit.code());
             self.log_tx(
@@ -720,9 +714,7 @@ impl Router {
     pub fn take_receipts_for(&mut self, peer_hint: DestHint, now: u64) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         for bundle in self.store.due(now, 64) {
-            if bundle.packet_type != PacketType::Receipt.as_u8()
-                || bundle.dest_hint != peer_hint
-            {
+            if bundle.packet_type != PacketType::Receipt.as_u8() || bundle.dest_hint != peer_hint {
                 continue;
             }
             self.stats.frames_out += 1;

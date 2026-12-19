@@ -158,7 +158,7 @@ fun AboutScreen(
                 SettingsAction(
                     glyph = LatticeGlyph.AUTO,
                     title = "Automatic updates",
-                    subtitle = "Download new builds in the background and prompt to install",
+                    subtitle = "Check at launch and download new builds in the background",
                     active = updater.autoUpdate,
                     trailing = if (updater.autoUpdate) "ON" else "OFF",
                     onClick = { updater.setAutoUpdateEnabled(!updater.autoUpdate) }
@@ -184,7 +184,8 @@ fun AboutScreen(
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "Keys and messages stay on this device.",
+            text = "Chat data is stored locally without an account. Automatic update checks " +
+                "contact GitHub only while enabled; Backup keys copies the raw seed to the clipboard.",
             style = LatticeType.Caption,
             color = LatticeColors.TextTertiary,
             modifier = Modifier.padding(start = 26.dp)
@@ -285,7 +286,7 @@ private fun updateCopy(
     )
     is UpdateState.Verifying -> UpdateCopy(
         title = "Verifying ${state.info.versionName}",
-        subtitle = "Checking the package digest before installing…",
+        subtitle = "Checking size, SHA-256, package name, version, and signing certificate…",
         action = "VERIFYING",
         actionEnabled = false,
         progress = null,

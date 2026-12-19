@@ -3,9 +3,7 @@ use std::collections::{HashMap, HashSet};
 use mesh_protocol::bundle::BundleStatus;
 use mesh_protocol::ids::{DestHint, PacketId};
 
-use crate::model::{
-    BundleStore, NeighborRecord, StoreError, StoredBundle, TransmissionEntry,
-};
+use crate::model::{BundleStore, NeighborRecord, StoreError, StoredBundle, TransmissionEntry};
 
 #[derive(Default)]
 pub struct MemoryStore {
@@ -105,7 +103,9 @@ impl BundleStore for MemoryStore {
         let mut live: Vec<StoredBundle> = self
             .bundles
             .values()
-            .filter(|bundle| bundle.expires_at > now && bundle.status != BundleStatus::Delivered.code())
+            .filter(|bundle| {
+                bundle.expires_at > now && bundle.status != BundleStatus::Delivered.code()
+            })
             .cloned()
             .collect();
         live.sort_by(|a, b| {
@@ -121,7 +121,9 @@ impl BundleStore for MemoryStore {
         let mut live: Vec<StoredBundle> = self
             .bundles
             .values()
-            .filter(|bundle| bundle.expires_at > now && bundle.status != BundleStatus::Delivered.code())
+            .filter(|bundle| {
+                bundle.expires_at > now && bundle.status != BundleStatus::Delivered.code()
+            })
             .cloned()
             .collect();
         live.sort_by(|a, b| {
@@ -223,7 +225,11 @@ impl BundleStore for MemoryStore {
 
     fn transmission_logs(&self, limit: usize) -> Vec<TransmissionEntry> {
         let mut out = self.logs.clone();
-        out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.log_id.cmp(&a.log_id)));
+        out.sort_by(|a, b| {
+            b.timestamp
+                .cmp(&a.timestamp)
+                .then_with(|| b.log_id.cmp(&a.log_id))
+        });
         out.truncate(limit);
         out
     }
@@ -235,19 +241,21 @@ impl BundleStore for MemoryStore {
         rssi: i32,
         now: u64,
     ) -> Result<f32, StoreError> {
-        let record = self.neighbors.entry(*peer_id).or_insert_with(|| NeighborRecord {
-            peer_id: *peer_id,
-            dest_hint: DestHint(*dest_hint),
-            nickname: String::new(),
-            trust_level: 0,
-            last_seen_at: now,
-            last_rssi: rssi,
-            encounter_count: 0,
-            delivery_predictability: 0.0,
-        });
+        let record = self
+            .neighbors
+            .entry(*peer_id)
+            .or_insert_with(|| NeighborRecord {
+                peer_id: *peer_id,
+                dest_hint: DestHint(*dest_hint),
+                nickname: String::new(),
+                trust_level: 0,
+                last_seen_at: now,
+                last_rssi: rssi,
+                encounter_count: 0,
+                delivery_predictability: 0.0,
+            });
         // PRoPHET transitivity update: P = P + (1 - P) * P_init.
-        let next = (record.delivery_predictability
-            + (1.0 - record.delivery_predictability) * 0.75)
+        let next = (record.delivery_predictability + (1.0 - record.delivery_predictability) * 0.75)
             .min(1.0);
         record.delivery_predictability = next;
         record.dest_hint = DestHint(*dest_hint);
@@ -342,12 +350,15 @@ mod tests {
         store.insert(travelled).unwrap();
         assert_eq!(store.evict_lowest(1), 1);
         assert_eq!(store.len(), 1);
-        assert_eq!(store.due(0, 10)[0].packet_id, PacketId({
-            let mut id = [0u8; 16];
-            id[0] = 1;
-            id[1] = 50;
-            id
-        }));
+        assert_eq!(
+            store.due(0, 10)[0].packet_id,
+            PacketId({
+                let mut id = [0u8; 16];
+                id[0] = 1;
+                id[1] = 50;
+                id
+            })
+        );
     }
 
     #[test]

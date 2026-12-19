@@ -233,11 +233,7 @@ impl ProvisionGrant {
         let provisioner_ed = provisioner.public().ed25519;
         let grant_id = PacketId::derive(
             b"mesh/provision/grant",
-            &[
-                &node_ed25519,
-                &provisioner_ed,
-                &issued_at.to_be_bytes(),
-            ],
+            &[&node_ed25519, &provisioner_ed, &issued_at.to_be_bytes()],
         )
         .0;
 
@@ -487,10 +483,7 @@ pub fn seal_grant(
     grant: &ProvisionGrant,
     now_ms: u64,
 ) -> Result<(PacketId, Vec<u8>), CryptoError> {
-    let packet_id = PacketId::derive(
-        b"mesh/provision/seal",
-        &[&grant.grant_id, &node.ed25519],
-    );
+    let packet_id = PacketId::derive(b"mesh/provision/seal", &[&grant.grant_id, &node.ed25519]);
     let dest_hint = node.dest_hint();
     let body = grant.encode();
     let envelope = seal(
@@ -709,10 +702,7 @@ mod tests {
         let decoded = ProvisionGrant::verify_and_decode(&grant.encode()).unwrap();
         assert_eq!(decoded, grant);
         assert_eq!(decoded.granted_by, provisioner.public().ed25519);
-        assert!(decoded.is_for(
-            &target.public().ed25519,
-            &target.public().x25519
-        ));
+        assert!(decoded.is_for(&target.public().ed25519, &target.public().x25519));
     }
 
     #[test]
@@ -802,15 +792,8 @@ mod tests {
         let target = node(3);
         let grant = grant_for(&provisioner, &target);
         let node_pub = target.public();
-        let (packet_id, sealed) =
-            seal_grant(&provisioner, &node_pub, &grant, 1_500).unwrap();
-        let opened = open_grant(
-            &target,
-            packet_id,
-            node_pub.dest_hint(),
-            &sealed,
-        )
-        .unwrap();
+        let (packet_id, sealed) = seal_grant(&provisioner, &node_pub, &grant, 1_500).unwrap();
+        let opened = open_grant(&target, packet_id, node_pub.dest_hint(), &sealed).unwrap();
         assert_eq!(opened, grant);
     }
 
@@ -822,8 +805,7 @@ mod tests {
         let grant = grant_for(&provisioner, &target);
         let (packet_id, sealed) =
             seal_grant(&provisioner, &target.public(), &grant, 1_500).unwrap();
-        let err = open_grant(&stranger, packet_id, stranger.dest_hint(), &sealed)
-            .unwrap_err();
+        let err = open_grant(&stranger, packet_id, stranger.dest_hint(), &sealed).unwrap_err();
         assert!(matches!(err, ProvisionError::Crypto(_)));
     }
 

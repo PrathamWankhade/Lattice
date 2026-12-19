@@ -2,6 +2,10 @@
 //!
 //! `PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON` are
 //! reapplied on every open (they are per-connection, not persistent).
+//!
+//! There is no SQLCipher or application-level encryption: identity seeds and
+//! message history are stored in plaintext inside the app-private database,
+//! protected only by the Android app sandbox and device storage encryption.
 
 use std::path::Path;
 use std::time::Duration;
@@ -11,9 +15,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use mesh_crypto::provision::{Enrollment, ProvisionedPeer};
 use mesh_protocol::ids::{DestHint, PacketId};
 
-use crate::model::{
-    BundleStore, NeighborRecord, StoreError, StoredBundle, TransmissionEntry,
-};
+use crate::model::{BundleStore, NeighborRecord, StoreError, StoredBundle, TransmissionEntry};
 
 const SCHEMA: &str = include_str!("../schema.sql");
 
@@ -69,8 +71,12 @@ impl SqliteStore {
         );
         match row {
             Ok((Some(ed), Some(x))) => {
-                let ed_arr: [u8; 32] = ed.try_into().map_err(|_| StoreError::Other("bad ed25519 seed length".into()))?;
-                let x_arr: [u8; 32] = x.try_into().map_err(|_| StoreError::Other("bad x25519 seed length".into()))?;
+                let ed_arr: [u8; 32] = ed
+                    .try_into()
+                    .map_err(|_| StoreError::Other("bad ed25519 seed length".into()))?;
+                let x_arr: [u8; 32] = x
+                    .try_into()
+                    .map_err(|_| StoreError::Other("bad x25519 seed length".into()))?;
                 Ok(Some((ed_arr, x_arr)))
             }
             Ok(_) => Ok(None),
@@ -79,7 +85,9 @@ impl SqliteStore {
         }
     }
 
-    /// Persist identity seeds and public keys.
+    /// Persist raw identity seeds in plaintext. The `keystore_alias` column is
+    /// legacy metadata and is written as `app-private` (no Keystore wrapping
+    /// exists in the current implementation).
     pub fn save_identity_seeds(
         &mut self,
         ed_seed: &[u8; 32],
@@ -101,7 +109,7 @@ impl SqliteStore {
                 x25519_seed = excluded.x25519_seed",
             params![
                 &ed_pub[..], &x_pub[..], &ed_seed[..], &x_seed[..],
-                "android-keystore", "mesh-device", now,
+                "app-private", "mesh-device", now,
             ],
         )?;
         Ok(())
@@ -121,8 +129,12 @@ impl SqliteStore {
         );
         match row {
             Ok((ed, x, name)) => {
-                let ed_arr: [u8; 32] = ed.try_into().map_err(|_| StoreError::Other("bad ed25519 length".into()))?;
-                let x_arr: [u8; 32] = x.try_into().map_err(|_| StoreError::Other("bad x25519 length".into()))?;
+                let ed_arr: [u8; 32] = ed
+                    .try_into()
+                    .map_err(|_| StoreError::Other("bad ed25519 length".into()))?;
+                let x_arr: [u8; 32] = x
+                    .try_into()
+                    .map_err(|_| StoreError::Other("bad x25519 length".into()))?;
                 Ok(Some((ed_arr, x_arr, name)))
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
@@ -151,7 +163,7 @@ impl SqliteStore {
             params![
                 &ed_pub[..],
                 &x_pub[..],
-                "android-keystore",
+                "app-private",
                 nickname,
                 now,
             ],
@@ -244,10 +256,7 @@ impl SqliteStore {
     /// The newest `limit` rows are selected first and then reversed so a long
     /// history still shows the most recent conversation without loading the
     /// whole database.
-    pub fn get_messages(
-        &self,
-        limit: usize,
-    ) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>, String, i64, i64)> {
+    pub fn get_messages(&self, limit: usize) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>, String, i64, i64)> {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT msg_id, sender_id, peer_id, COALESCE(body_text, ''), status, created_at
              FROM messages
@@ -299,7 +308,10 @@ impl SqliteStore {
     /// by a self-beacon stored by an older build.
     pub fn delete_peer(&mut self, peer_id: &[u8; 32]) -> usize {
         self.conn
-            .execute("DELETE FROM peers WHERE peer_id = ?1", params![&peer_id[..]])
+            .execute(
+                "DELETE FROM peers WHERE peer_id = ?1",
+                params![&peer_id[..]],
+            )
             .unwrap_or(0)
     }
 
@@ -848,7 +860,8 @@ impl SqliteStore {
 
     /// Forget this device's network enrollment (identity rotation, revoke).
     pub fn clear_enrollment(&mut self) -> Result<(), StoreError> {
-        self.conn.execute("DELETE FROM enrollment WHERE id = 1", [])?;
+        self.conn
+            .execute("DELETE FROM enrollment WHERE id = 1", [])?;
         Ok(())
     }
 
@@ -964,7 +977,10 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
 
     let bundle_columns = table_columns(conn, "relay_bundles")?;
     for (name, ddl) in [
-        ("source_hint", "source_hint BLOB NOT NULL DEFAULT x'0000000000000000'"),
+        (
+            "source_hint",
+            "source_hint BLOB NOT NULL DEFAULT x'0000000000000000'",
+        ),
         ("max_hops", "max_hops INTEGER NOT NULL DEFAULT 7"),
         ("status", "status INTEGER NOT NULL DEFAULT 0"),
         ("custody", "custody INTEGER NOT NULL DEFAULT 0"),
@@ -981,7 +997,10 @@ fn migrate(conn: &Connection) -> Result<(), StoreError> {
             "x25519_pub BLOB NOT NULL DEFAULT \
              x'0000000000000000000000000000000000000000000000000000000000000000'",
         ),
-        ("encounter_count", "encounter_count INTEGER NOT NULL DEFAULT 0"),
+        (
+            "encounter_count",
+            "encounter_count INTEGER NOT NULL DEFAULT 0",
+        ),
         (
             "delivery_predictability",
             "delivery_predictability REAL NOT NULL DEFAULT 0",
@@ -1203,12 +1222,7 @@ mod tests {
     }
 
     /// One transmission record, for the carrier-count tests.
-    fn log_entry(
-        packet_id: PacketId,
-        peer_hint: u8,
-        action: u8,
-        log_id: u8,
-    ) -> TransmissionEntry {
+    fn log_entry(packet_id: PacketId, peer_hint: u8, action: u8, log_id: u8) -> TransmissionEntry {
         TransmissionEntry {
             log_id: [log_id; 16],
             packet_id,
@@ -1284,7 +1298,10 @@ mod tests {
         let cutoff = 1_700_000_000u64 * 100;
         assert_eq!(store.drop_bundles_created_after(cutoff), 1);
         assert_eq!(store.len(), 1);
-        assert_eq!(store.get(&fresh_id).expect("kept").created_at, 1_700_000_000);
+        assert_eq!(
+            store.get(&fresh_id).expect("kept").created_at,
+            1_700_000_000
+        );
     }
 
     #[test]

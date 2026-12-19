@@ -277,6 +277,15 @@ interface MeshLib : Library {
         nicknameLen: Int
     ): Pointer?
 
+    fun onebit_mesh_node_open_with_seeds(
+        dbPath: ByteArray,
+        dbPathLen: Int,
+        nickname: ByteArray,
+        nicknameLen: Int,
+        edSeed: ByteArray,
+        xSeed: ByteArray
+    ): Pointer?
+
     fun onebit_mesh_node_advertising_payload_len(): Int
     fun onebit_mesh_node_advertising_payload(node: Pointer, out: ByteArray)
 
@@ -581,7 +590,8 @@ class MeshNodeWrapper private constructor(
         fun init(
             context: Context,
             listener: Listener,
-            scope: CoroutineScope = CoroutineScope(Dispatchers.Default)
+            scope: CoroutineScope = CoroutineScope(Dispatchers.Default),
+            restoredSeeds: Pair<ByteArray, ByteArray>? = null
         ): MeshNodeWrapper {
             return synchronized(this) {
                 instance ?: run {
@@ -592,9 +602,19 @@ class MeshNodeWrapper private constructor(
 
                     val dbBytes = dbPath.toByteArray(Charsets.UTF_8)
                     val nickBytes = nickname.toByteArray(Charsets.UTF_8)
-                    val ptr = lib.onebit_mesh_node_open(
-                        dbBytes, dbBytes.size, nickBytes, nickBytes.size
-                    ) ?: throw IllegalStateException(
+                    val ptr = if (restoredSeeds == null) {
+                        lib.onebit_mesh_node_open(
+                            dbBytes, dbBytes.size, nickBytes, nickBytes.size
+                        )
+                    } else {
+                        require(
+                            restoredSeeds.first.size == 32 && restoredSeeds.second.size == 32
+                        ) { "identity seeds must be 32 bytes" }
+                        lib.onebit_mesh_node_open_with_seeds(
+                            dbBytes, dbBytes.size, nickBytes, nickBytes.size,
+                            restoredSeeds.first, restoredSeeds.second
+                        )
+                    } ?: throw IllegalStateException(
                         "Failed to create MeshNode (db=$dbPath)"
                     )
 

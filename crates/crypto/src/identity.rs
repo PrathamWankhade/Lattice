@@ -40,8 +40,8 @@ impl Identity {
         }
     }
 
-    /// Reconstruct from raw seeds. On device these seeds arrive decrypted from
-    /// the platform key wrapper.
+    /// Reconstruct from raw seeds. On device these seeds come from app-private
+    /// SQLite storage or an explicit recovery-code restore.
     pub fn from_seeds(ed25519_seed: [u8; 32], x25519_seed: [u8; 32]) -> Self {
         Self {
             signing: SigningKey::from_bytes(&ed25519_seed),
@@ -72,8 +72,8 @@ impl Identity {
         &self.dh
     }
 
-    /// Export raw seeds for the platform key wrapper. Callers must zeroize the
-    /// returned buffers after wrapping.
+    /// Export raw seeds for backup/recovery. Callers must treat the returned
+    /// buffers as secret key material and zeroize them when finished.
     pub fn seeds(&self) -> ([u8; 32], [u8; 32]) {
         (self.signing.to_bytes(), self.dh.to_bytes())
     }

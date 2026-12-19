@@ -647,8 +647,8 @@ private fun OnboardingIdentityPage(
         }
         Spacer(modifier = Modifier.height(12.dp))
         Text(
-            text = "Your identity keys stay in this device's protected storage. " +
-                "You can edit your name, photo and about later in Settings.",
+            text = "Your identity keys are stored in app-private storage on this device. " +
+                "You can export or restore them later in Settings.",
             style = LatticeType.Caption.copy(fontSize = 11.sp),
             color = LatticeColors.TextTertiary,
             textAlign = TextAlign.Center

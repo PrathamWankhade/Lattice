@@ -211,7 +211,8 @@ impl ConvergenceManager {
     }
 
     pub fn register(&mut self, layer: Box<dyn ConvergenceLayer>) {
-        self.layers.retain(|existing| existing.kind() != layer.kind());
+        self.layers
+            .retain(|existing| existing.kind() != layer.kind());
         self.layers.push(layer);
     }
 

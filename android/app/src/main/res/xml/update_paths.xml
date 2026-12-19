@@ -1,9 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- APKs downloaded in-app for the built-in updater. -->
-    <external-files-path
-        name="update_packages_external"
-        path="Download/" />
+    <!-- Verified APKs downloaded in-app for the built-in updater. -->
     <files-path
         name="update_packages_internal"
         path="updates/" />
