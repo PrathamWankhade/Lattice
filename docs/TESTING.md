@@ -412,26 +412,41 @@ again returned a null root when attempted.
 
 ## Emulator validation for 2.3.0
 
-The v2.3.0 debug APK (`versionCode 7`, `versionName 2.3.0`, 35,797,745 bytes,
-SHA-256 `a91e56d91cc7b548c7f72cdfad1237dbba34b064a37f0f2420644b72b83f6582`)
-was validated on the `Pixel_4` x86_64 emulator (`emulator-5554`, API 37). The
-two physical Redmi phones were not installed on or touched during this run, as
-requested; radio, vendor background, and real-inter-device tests remain the
-recorded physical-device runs above and were not re-executed for 2.3.0.
+The final v2.3.0 debug APK (`versionCode 7`, `versionName 2.3.0`, 35,797,745
+bytes, SHA-256
+`a91e56d91cc7b548c7f72cdfad1237dbba34b064a37f0f2420644b72b83f6582`) was
+validated on the `Pixel_4` x86_64 emulator (`emulator-5554`, API 37). Onboarding
+and the first recovery-code UI pass ran on an earlier v7 build from the same
+review branch; the local HTTP updater happy-path and rejection sweep ran on v6
+(`2.2.1`) test builds from the review branch. After the launch-check gating and
+manifest/validation tightening were added, the final hash above was revalidated
+for production auto-update, invalid and valid recovery-code UI flows, About
+copy/toggle behavior, and data retention as noted below. The two physical Redmi
+phones were not installed on or touched during this run, as requested; radio,
+vendor background, and real-inter-device tests remain the recorded
+physical-device runs above and were not re-executed for 2.3.0.
 
 | Area | Observed result |
 | --- | --- |
 | Clean onboarding | Completed on the emulator as `Tester`; app-private database readback matched the displayed Ed25519 fingerprint `A5ABB46B…` and showed legacy `keystore_alias = "app-private"` |
-| Invalid recovery code (UI) | Typed `lattice-key:v1:1234:abcd` in **Restore keys** and tapped Restore; the dialog stayed open, the screen showed `INVALID RECOVERY CODE OR RESTORE FAILED`, and the fingerprint `A5ABB46B…` plus database files were unchanged |
-| Valid recovery code (UI + FFI) | Entered `lattice-key:v1:` with seeds `0x11`×32 Ed25519 and `0x22`×32 X25519 (144 characters) and tapped Restore; the UI fingerprint changed to `D04AB232…`, and database readback showed matching 32-byte seeds, `keystore_alias = "app-private"`, and zero peers/messages/relay bundles (the node rebuild replaced the database) |
-| Updater happy path | A v6 (`2.2.1`) test build with `-Plattice.updateManifestUrl=http://10.0.2.2:8765/update.json` auto-downloaded the v7 APK from the local test server, verified it, handed it to the system installer, and relaunched as `versionCode=7` / `versionName=2.3.0` with local data intact |
+| Invalid recovery code (UI) | Typed `lattice-key:v1:1234:abcd` in **Restore keys** and tapped Restore; the dialog stayed open, the screen showed `INVALID RECOVERY CODE OR RESTORE FAILED`, and the fingerprint `A5ABB46B…` plus database files were unchanged. The final APK kept the dialog open with unchanged fingerprint `D04AB232…` and database file sizes/timestamps after the same invalid input |
+| Valid recovery code (UI + FFI) | Entered `lattice-key:v1:` with seeds `0x11`×32 Ed25519 and `0x22`×32 X25519 (144 characters) and tapped Restore; initially the UI fingerprint changed from `A5ABB46B…` to `D04AB232…` with matching seed readback. Re-running on the final APK with the same seeds succeeded, replaced the database files, and readback showed matching 32-byte seeds, `keystore_alias = "app-private"`, and zero peers/messages/relay bundles |
+| Updater happy path (local HTTP) | A v6 (`2.2.1`) test build with `-Plattice.updateManifestUrl=http://10.0.2.2:8765/update.json` auto-downloaded the v7 APK from the local test server, verified it, handed it to the system installer, and relaunched as `versionCode=7` / `versionName=2.3.0` with local data intact |
 | Updater rejection paths | Each case logged `Rejected update package` (or the manifest/download failure), left `versionCode=6`, and left no files in `files/updates`: SHA-256 mismatch, size mismatch, malformed package, wrong package name, wrong package version (fixture v8 vs manifest v7), wrong signing certificate, missing `sha256`, missing `sizeBytes`, oversized `sizeBytes`, non-local plain-HTTP `apkUrl`, redirect to an insecure URL, and oversized manifest (`Update manifest is too large`) |
-| Production default check | On first start before the release was published, the default GitHub `releases/latest/download/update.json` check logged a quiet `Update check failed: Update server returned 404` with no user-facing disruption |
+| Production default check (pre-release) | On first start before the release was published, the default GitHub `releases/latest/download/update.json` check logged a quiet `Update check failed: Update server returned 404` with no user-facing disruption |
+| Production auto-update (final APK) | A v6 (`2.2.1`) test build compiled from the final source with `versionCode 6` and the default production manifest URL was installed over a prior v7 build (`adb install -r -d`). Launch logged `Update available: 2.3.0 (7)`, `Verified update package: 2.3.0 (7)`, and `Opening system installer for 2.3.0`; after Play Protect reported the app safe and the installer completed (`App updated`), `dumpsys package mesh.app` showed `versionCode=7` / `versionName=2.3.0` and the identity seeds/preferences survived |
+| Automatic updates toggle (final APK) | About showed `Automatic updates` ON with the new launch-check subtitle and privacy copy. Toggling OFF persisted `auto_update=false` in `lattice_prefs.xml`; force-stop and relaunch left `last_update_check` unchanged, confirming the launch check was skipped. Toggling back ON persisted `auto_update=true` |
 
 The API 37 emulator showed Android's 16 KB page-size compatibility notice for the
 debug APK's native libraries (including JNA and ML Kit); it did not block the
 flows above, but it is a packaging warning to address before targeting
-Android 16+ page-size requirements.
+Android 16+ page-size requirements. During the production installation the
+emulator's Google Play Protect also showed its standard "App scan recommended"
+interstitial for the previously unseen debug-signed package, completed the scan
+with "This app looks safe", and then allowed the install. The final-review
+bounds on `versionName` (nonblank, at most 128 characters) and `notes` (at most
+2,000 characters) were covered by code review and the valid production update,
+not by separate negative fixtures.
 
 ## Three-phone relay test
 

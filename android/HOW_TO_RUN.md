@@ -604,6 +604,10 @@ Requirements and limits:
 - Automatic startup failures (offline, DNS, or an unpublished manifest 404)
   are silent and leave the previous UI state. Manual Check reports errors and
   offers Retry. There is no downgrade/rollback flow.
+- On devices with Google Play Protect, installing the debug-signed release (or
+  a downloaded update) may show Play Protect's standard scan interstitial for an
+  app it has not seen before. Let the scan finish and confirm installation; if
+  downloading manually, verify the APK's SHA-256 against the release manifest.
 
 ## Troubleshooting
 
