@@ -182,7 +182,7 @@ fn simulate(cfg: &SimConfig) -> SimResult {
             if let Ok(frame) = frame {
                 let id = frame.header.packet_id;
                 let router = nodes[i].router.as_mut().expect("router present");
-                if router.store_frame(&frame, now, 50) {
+                if router.store_frame(&frame, now, 50).unwrap_or(false) {
                     metrics.generated_ids.insert(id);
                 }
             }
@@ -247,8 +247,12 @@ fn exchange(a: &mut Router, b: &mut Router, now: u64, max_frames: usize, metrics
     metrics.summary_bytes += summary_bytes;
     metrics.bytes += summary_bytes;
 
-    let a_to_b = a.frames_for_peer(b.identity.dest_hint(), &b_summary, now, max_frames);
-    let b_to_a = b.frames_for_peer(a.identity.dest_hint(), &a_summary, now, max_frames);
+    let a_to_b = a
+        .frames_for_peer(b.identity.dest_hint(), &b_summary, now, max_frames)
+        .unwrap_or_default();
+    let b_to_a = b
+        .frames_for_peer(a.identity.dest_hint(), &a_summary, now, max_frames)
+        .unwrap_or_default();
 
     for frame in a_to_b {
         metrics.frames += 1;
@@ -274,7 +278,8 @@ fn absorb(outcome: IngestOutcome, now: u64, metrics: &mut Metrics) {
         IngestOutcome::Duplicate { .. } => metrics.duplicates += 1,
         IngestOutcome::Stored { .. }
         | IngestOutcome::Dropped { .. }
-        | IngestOutcome::Custody { .. } => {}
+        | IngestOutcome::Custody { .. }
+        | IngestOutcome::StorageFailure { .. } => {}
     }
 }
 

@@ -15,6 +15,7 @@ they do not exercise real BLE radio or vendor background management.
 - [Network simulation](#network-simulation)
 - [Recorded baseline](#recorded-baseline)
 - [Android build verification](#android-build-verification)
+- [Emulator validation for v2.4.1 hardening](#emulator-validation-for-v241-hardening)
 - [Emulator validation for 2.4.0](#emulator-validation-for-240)
 - [Emulator validation for 2.3.0](#emulator-validation-for-230)
 - [Two-phone acceptance test](#two-phone-acceptance-test)
@@ -52,24 +53,49 @@ The FFI crate includes a protocol-level fragmentation round trip,
 payload larger than one BLE frame with an explicit `max_payload` budget, checks
 that it leaves as multiple `IS_FRAGMENT` frames, feeds them back through
 `on_bytes_received`, and confirms the recipient decrypts the original body. The
-`mesh-ffi` suite has 18 tests covering fragmentation, custody, sync,
-provisioning frames, identity seed restore
-(`open_with_seeds_restores_identity_and_persists_it`), first-run seed export,
-and fail-closed open when protected seeds are missing.
+v2.4.1 source's `mesh-ffi` suite has 21 tests (18 in published
+v2.4.0), covering fragmentation, custody, sync, provisioning frames, identity
+seed restore (`open_with_seeds_restores_identity_and_persists_it`), first-run
+seed export, fail-closed open when protected seeds are missing, the rotating
+BLE advertising token, signed-profile verification/tamper rejection, and scans
+never creating placeholder peers.
 
-The security regression suites include:
+The security regression suites in the v2.4.1 source are:
 
-- `mesh-store`: `legacy_plaintext_data_and_seeds_are_encrypted_and_cleared_after_migration`
+- `mesh-store` (30 tests; 25 in published v2.4.0):
+  `legacy_plaintext_data_and_seeds_are_encrypted_and_cleared_after_migration`
   and `encrypted_database_hides_plaintext_in_db_and_wal` verify ciphertext at
-  rest, plaintext/WAL/key failure, and legacy migration cleanup.
-- `mesh-dtn`: `dropped_unauthenticated_packets_are_not_advertised_as_seen`,
+  rest, plaintext/WAL/key failure, and legacy migration cleanup;
+  `atomic_delivery_rolls_back_as_a_unit_on_late_storage_failure`,
+  `receipt_confirmation_rolls_back_and_commits_atomically`, and
+  `local_send_commit_survives_reopen_and_duplicate_gate_rolls_back` cover
+  single-transaction delivery/receipt/local-send accounting; and
+  `placeholder_peer_rows_are_purged` covers stale scan-placeholder cleanup.
+- `mesh-dtn` (28 tests):
+  `dropped_unauthenticated_packets_are_not_advertised_as_seen`,
   `malformed_and_expired_frames_do_not_poison_destination_dedup`,
   `relay_seen_cache_is_bounded_temporary_and_not_persisted`, and
   `expired_and_malformed_frames_do_not_suppress_relay_forwarding` cover
   packet-ID poisoning and bounded relay dedup.
-- `mesh-ffi`: `existing_identity_without_protected_seeds_fails_closed` and
+- `mesh-protocol` (31 tests; 27 in published v2.4.0):
+  `rejects_fragment_from_a_different_peer_without_touching_pending`,
+  `enforces_per_peer_and_global_message_quotas`,
+  `enforces_aggregate_metadata_cap`, and `prune_reclaims_all_accounting` cover
+  bounded reassembly and link-peer origin binding.
+- `mesh-ffi` (21 tests; 18 in published v2.4.0):
+  `existing_identity_without_protected_seeds_fails_closed` and
   `first_run_exports_seeds_that_reopen_the_same_identity` cover identity storage
-  lifecycle at the FFI boundary.
+  lifecycle at the FFI boundary; `advertising_token_rotates_and_hides_routing_hint`,
+  `profile_signatures_verify_and_reject_tampering`, and
+  `scanning_never_creates_placeholder_peers` cover v2.4.1 hardening. All 50
+  exported `extern "C"` bodies were inspected for `ffi_guard` panic boundaries
+  and poisoned-lock fail-closed behavior; no sanitizer or fuzzing run was done.
+
+Total workspace Rust tests in the v2.4.1 source: 145 (`mesh-crypto`
+33, `mesh-dtn` 28, `mesh-ffi` 21, `mesh-protocol` 31, `mesh-sim` 2,
+`mesh-store` 30), all passing via
+`cargo test --workspace -- --test-threads=4`. The historical v2.4.0 counts were
+133 (`mesh-ffi` 18, `mesh-protocol` 27, `mesh-store` 25).
 
 `cargo clippy --workspace --all-targets -- -D warnings` is not a clean gate on
 this revision: the workspace has pre-existing baseline lints (for example
@@ -177,19 +203,40 @@ The APK should exist at:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Version 2.4.0 uses `versionCode = 8` and `versionName = "2.4.0"`. It replaces the
-bundled SQLite backend with bundled SQLCipher + LibTomCrypt through the vendored
-`libsqlite3-sys` patch and changes the native lifecycle, so rebuild the JNI
-libraries for all three Android ABIs (step 3 uses
+The source declares version **2.4.1** (`versionCode = 9`); the latest published
+release remains v2.4.0 (`versionCode = 8`, `versionName = "2.4.0"`), and no
+v2.4.1 release has been published. Version 2.4.0 replaces the bundled SQLite
+backend with bundled SQLCipher + LibTomCrypt through
+the vendored `libsqlite3-sys` patch and changes the native lifecycle, so rebuild
+the JNI libraries for all three Android ABIs (step 3 uses
 `cargo ndk --platform 24 ...`) before assembling the APK so the packaged
-`libonebit_ffi.so` matches the Kotlin interface. Earlier notes: v2.3.0 added
-`onebit_mesh_node_open_with_seeds` (identity restore), v2.1.0 changed the native
-receipt path, and v2.2.x was pure Kotlin.
+`libonebit_ffi.so` matches the Kotlin interface. The v2.4.1 source also adds
+profile sign/verify FFI exports and must likewise be rebuilt for all three ABIs.
+Earlier notes: v2.3.0 added `onebit_mesh_node_open_with_seeds` (identity
+restore), v2.1.0 changed the native receipt path, and v2.2.x was pure Kotlin.
+
+Android JVM tests in the v2.4.1 source run with
+`:app:testDebugUnitTest` (13 passing: `RecoveryCodeTest` 5,
+`LatticeProfileFreshnessTest` 5, `LatticeProfileSigningTest` 3).
+
+### Release signing configuration (v2.4.1 source gate)
+
+`android/app/build.gradle` intentionally has no release debug-signing fallback.
+Release signing material must be supplied externally through Gradle properties
+`lattice.release.storeFile`, `lattice.release.storePassword`,
+`lattice.release.keyAlias`, `lattice.release.keyPassword`, or the environment
+variables `LATTICE_RELEASE_STORE_FILE`, `LATTICE_RELEASE_STORE_PASSWORD`,
+`LATTICE_RELEASE_KEY_ALIAS`, `LATTICE_RELEASE_KEY_PASSWORD`. A `taskGraph.whenReady`
+gate fails any `:app` release task graph before work if any value is missing or
+`project.file(releaseStoreFile)` is not an existing file. The published v2.4.0
+APK remains debug-signed and debuggable; no external release keystore exists in
+the repository, and no release build, certificate rotation, or publishing has
+been performed.
 
 For release tests, `android/app/build.gradle` accepts quoted Gradle overrides:
 `"-Plattice.versionCode=7"`, `"-Plattice.versionName=2.3.0"`, and
 `"-Plattice.updateManifestUrl=http://10.0.2.2:8765/update.json"`. These are for
-test fixture builds only; the release defaults remain `8` / `2.4.0` and the
+test fixture builds only; the release defaults remain `9` / `2.4.1` and the
 GitHub release manifest URL.
 
 Install it on an attached, authorized device:
@@ -423,6 +470,56 @@ again returned a null root when attempted.
   <img src="screenshots/avatar-received-redmi.jpg" alt="256 by 256 avatar JPEG received and stored on the Redmi 9A" width="125">
 </p>
 <p align="center"><sub>Original device captures: the group-creation sheet on the Note 8 (v2.2.1), the saved profile with its avatar, and the 256×256 avatar JPEG stored by the Redmi 9A after the sealed profile envelope arrived. More captures are in <a href="screenshots">docs/screenshots</a>.</sub></p>
+
+## Emulator validation for v2.4.1 hardening
+
+The v2.4.1 code-hardening work is in source: the source declares `versionCode 9` /
+`versionName 2.4.1`. The emulator pass below ran on the hardening build before
+the version-only bump from 2.4.0 / `versionCode 8` to 2.4.1 / `versionCode 9`;
+the Gradle build and JVM tests were re-run after the bump. No v2.4.1 release has
+been published, and the latest published release remains v2.4.0. Validation
+used the `Pixel_4` x86_64 emulator (`emulator-5554`, API 37) only. The two
+physical Redmi phones were not installed on or touched; real BLE radio,
+duplicate-link behavior across epochs, vendor background policy, battery
+behavior, and multi-device relay tests were not re-run.
+
+Workspace checks before the emulator pass:
+
+- `cargo fmt --all -- --check` passed.
+- `cargo test --workspace -- --test-threads=4` passed: `mesh-crypto` 33,
+  `mesh-dtn` 28, `mesh-ffi` 21, `mesh-protocol` 31, `mesh-sim` 2,
+  `mesh-store` 30.
+- Android `:app:testDebugUnitTest` passed 13 tests: `RecoveryCodeTest` 5,
+  `LatticeProfileFreshnessTest` 5, `LatticeProfileSigningTest` 3.
+- `:app:compileDebugKotlin` and `:app:assembleDebug` succeeded with rebuilt JNI
+  libraries for `arm64-v8a` (3,391,952 bytes), `armeabi-v7a` (3,086,896 bytes),
+  and `x86_64` (3,399,320 bytes); exported symbols were inspected with
+  `llvm-nm`.
+- Release-signing gate checks: a release task graph with no configuration
+  failed with an explicit missing-configuration message; a configured but
+  nonexistent keystore failed with
+  `Configured release keystore file does not exist`; temporary test keystores
+  supplied through Gradle properties and through `LATTICE_RELEASE_*`
+  environment variables passed `:app:validateSigningRelease`. Both temporary
+  keystores were deleted afterward; no real/production keystore, release build,
+  certificate rotation, or publishing was performed.
+
+| Area | Observed result |
+| --- | --- |
+| Signed profile revisions | Saving a profile on the emulator wrote `profile_revision=1` in `lattice_profile.xml` and logged `Broadcasting signed profile rev=1 to 0 stored peers` |
+| Passphrase-encrypted recovery v2 | **Backup keys** produced a `lattice-key:v2:...` code; restoring it with its passphrase restored fingerprint `A0BC3206C5E1E1986C364CB6268DB7D6A6B4B73F6ABCC003487852B8F84530A3`. A wrong passphrase was rejected without changing preferences or data |
+| Identity-change wipe | Injected stale preference sidecars and files were removed while `lattice_profile/onboarded_v2` was preserved. Resetting identity generated a fresh fingerprint with no wipe-failure, `FATAL`, or `UnsatisfiedLinkError` logs; restoring the saved v2 code afterward succeeded |
+| Legacy recovery import | A synthetic `lattice-key:v1:` code restored its identity and went through the same identity-change wipe path |
+| In-place upgrade from published v2.4.0 | `adb install -r` of the hardening debug APK (before the version-only 2.4.1 bump) over the published v2.4.0 install (`Legacy240User`) preserved the profile name, identity fingerprint `2EE9652273A1669644E24C600BD613C6B39B746E843B2B0EB07439B0D48B656E`, and `Operation Alpha` group data. Saving the profile afterward wrote `profile_revision=1` and logged the signed broadcast |
+| API 37 emulator quirks | The emulator displayed its Android App Compatibility / 16 KB page-size dialog during install or launch and flows completed after dismissal; hardware StrongBox was not exercised (this emulator environment falls back to the standard Keystore key) |
+
+Not validated in this pass: physical BLE/background behavior, vendor power
+management, hardware StrongBox, sanitizer/fuzz testing, an independent
+cryptographic/protocol/FFI/Android security review, or production release
+signing with a real external keystore and certificate migration plan. Emulator
+validation does not establish real BLE radio or background reliability. Source
+declares version 2.4.1 / `versionCode 9`; no v2.4.1 release has been published,
+and published v2.4.0 assets remain untouched and debug-signed.
 
 ## Emulator validation for 2.4.0
 

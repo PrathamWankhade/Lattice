@@ -3,6 +3,27 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+// Release signing material is always external/private: provide it through
+// Gradle properties (-Plattice.release.*) or environment variables. Nothing
+// here falls back to the debug keystore, so a release build either uses the
+// configured external keystore or fails explicitly.
+def releaseValue = { String propertyName, String envName ->
+    def value = project.findProperty(propertyName) ?: System.getenv(envName)
+    value == null ? "" : value.toString()
+}
+def releaseStoreFile = releaseValue("lattice.release.storeFile", "LATTICE_RELEASE_STORE_FILE").trim()
+def releaseStorePassword = releaseValue("lattice.release.storePassword", "LATTICE_RELEASE_STORE_PASSWORD")
+def releaseKeyAlias = releaseValue("lattice.release.keyAlias", "LATTICE_RELEASE_KEY_ALIAS").trim()
+def releaseKeyPassword = releaseValue("lattice.release.keyPassword", "LATTICE_RELEASE_KEY_PASSWORD")
+def releaseSigningValues = [
+    "lattice.release.storeFile / LATTICE_RELEASE_STORE_FILE": releaseStoreFile,
+    "lattice.release.storePassword / LATTICE_RELEASE_STORE_PASSWORD": releaseStorePassword,
+    "lattice.release.keyAlias / LATTICE_RELEASE_KEY_ALIAS": releaseKeyAlias,
+    "lattice.release.keyPassword / LATTICE_RELEASE_KEY_PASSWORD": releaseKeyPassword
+]
+def releaseSigningMissing = releaseSigningValues.findAll { !it.value }.collect { it.key }
+def releaseSigningConfigured = releaseSigningMissing.isEmpty()
+
 android {
     namespace = "mesh.app"
     compileSdk = 35
@@ -11,8 +32,8 @@ android {
         applicationId = "mesh.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = (project.findProperty("lattice.versionCode") ?: "8").toString().toInteger()
-        versionName = (project.findProperty("lattice.versionName") ?: "2.4.0").toString()
+        versionCode = (project.findProperty("lattice.versionCode") ?: "9").toString().toInteger()
+        versionName = (project.findProperty("lattice.versionName") ?: "2.4.1").toString()
 
         // In-app update manifest (JSON). Override with
         // -Plattice.updateManifestUrl=https://... or LATTICE_UPDATE_MANIFEST_URL.
@@ -29,10 +50,26 @@ android {
         }
     }
 
+    // Only create the release signing config when every external value is
+    // present. There is deliberately no debug signing fallback for release.
+    signingConfigs {
+        if (releaseSigningConfigured) {
+            release {
+                storeFile project.file(releaseStoreFile)
+                storePassword releaseStorePassword
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled = false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (releaseSigningConfigured) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 
@@ -96,4 +133,31 @@ dependencies {
 
     // ML Kit barcode scanning
     implementation 'com.google.mlkit:barcode-scanning:17.3.0'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20231013'
+}
+
+// Fail before any release work runs when external signing material is missing
+// or the configured keystore file does not exist. Debug-only task graphs never
+// hit this gate.
+gradle.taskGraph.whenReady { graph ->
+    def releaseRequested = graph.allTasks.any { task ->
+        task.project.path == project.path &&
+            task.name.toLowerCase(Locale.ROOT).contains("release")
+    }
+    if (!releaseRequested) return
+    if (!releaseSigningConfigured) {
+        throw new GradleException(
+            "Release signing is not configured. Set all of: " +
+                releaseSigningMissing.join(", ") +
+                " via Gradle properties (-Plattice.release.*) or environment variables. " +
+                "Debug signing is never used for release builds."
+        )
+    }
+    if (!project.file(releaseStoreFile).isFile()) {
+        throw new GradleException(
+            "Configured release keystore file does not exist: ${releaseStoreFile}"
+        )
+    }
 }

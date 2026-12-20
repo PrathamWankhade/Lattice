@@ -115,9 +115,11 @@ On completion the profile is stored locally (`lattice_profile`) and the app open
 Chats. The avatar, name, about line, and ID are editable later from the profile
 row in Settings; onboarding is shown whenever the stored profile is not marked
 complete. Input labels and typed text explicitly use `TextPrimary` so fields stay
-legible in both Obsidian and Daybreak. Saving a profile also sends a compact
-sealed profile envelope carrying the avatar thumbnail, so known peers can show
-the photo in contact info and chat headers.
+legible in both Obsidian and Daybreak. Saving a profile allocates a monotonic
+`profile_revision` and signs canonical `mesh/profile/v1` bytes (in the
+v2.4.1 source); it also sends a compact sealed profile envelope
+carrying the avatar thumbnail, so known peers can show the photo in contact info
+and chat headers while verifying revision freshness.
 
 ### Chats
 
@@ -308,16 +310,25 @@ the in-app update controls described below.
   always available on the About page.
 
 **Identity &amp; keys** on the Security screen offers **Copy QR**, **Backup
-keys**, and **Restore keys**. Backup writes
-`lattice-key:v1:<64-hex-ed25519-seed>:<64-hex-x25519-seed>` (raw seed material)
-to the clipboard and reports that it should be treated like a private key.
-Restore opens a dialog that accepts a pasted/typed code, validates its prefix
-and 64-hex seed fields (whitespace ignored, all-zero seeds rejected), and on
-confirmation tears down the node, wipes the identity database and queued
-bundles, and rebuilds with the restored seeds; malformed input is rejected with
-an “invalid recovery code” notice and leaves the current identity unchanged.
-Contacts must re-verify the restored key, and the backup JSON export never
-includes identity keys.
+keys**, and **Restore keys**. In the v2.4.1 source, **Backup keys**
+prompts for a non-empty passphrase (with confirmation and masked fields) and
+writes a passphrase-encrypted
+`lattice-key:v2:pbkdf2-sha256-aes-256-gcm:<iterations>:<salt_hex>:<nonce_hex>:<ciphertext_hex>`
+code (PBKDF2-HMAC-SHA256 default 120,000 iterations, 10,000–300,000 accepted;
+16-byte salt, 12-byte nonce, AES-256-GCM with 128-bit tag and AAD
+`lattice-key:v2`) to the clipboard, marking it sensitive on Android 13+ where
+supported and reporting that it should be treated like a private key. **Restore
+keys** accepts a pasted/typed v2 code plus its passphrase or a legacy
+`lattice-key:v1:<64-hex-ed25519-seed>:<64-hex-x25519-seed>` code (whitespace
+ignored, all-zero seeds rejected). Invalid/malformed input, a wrong passphrase,
+or tampered fields are rejected with an invalid-code/passphrase notice and leave
+the current identity unchanged. On confirmation, restore tears down the node,
+runs `IdentityChangeWipe` to remove the database and sidecars, identity-scoped
+profile/peer/group/chat preferences and sidecars, app-private media/files/caches,
+and wrapped Keystore blobs/key (preserving only
+`lattice_profile/onboarded_v2`), then rebuilds with the restored seeds. Contacts
+must re-verify the restored key, and the backup JSON export never includes
+identity keys.
 
 ## Navigation and back
 
@@ -379,7 +390,8 @@ stored unmodified in [`screenshots/`](screenshots).
 | `android/app/src/main/java/mesh/ui/lattice/ChatContentViews.kt` | Photo bubble, animated GIF sticker, location card, reaction pills |
 | `android/app/src/main/java/mesh/ui/lattice/LatticeChatPayload.kt` | Payload codec, emoji/GIF catalogs, media store, reaction store, location helper |
 | `android/app/src/main/java/mesh/ui/lattice/OnboardingScreen.kt` | First-run swipeable intro and identity creation |
-| `android/app/src/main/java/mesh/ui/lattice/LatticeProfile.kt` | Local profile prefs, Lattice ID derivation, bitmap/EXIF helpers |
+| `android/app/src/main/java/mesh/ui/lattice/LatticeProfile.kt` | Local profile prefs (including monotonic `profile_revision`), Lattice ID derivation, bitmap/EXIF helpers |
+| `android/app/src/main/java/mesh/ui/lattice/LatticeProfileSigning.kt` | Canonical `mesh/profile/v1` profile bytes, SHA-256 content digest, and JNA binding helpers for profile sign/verify |
 | `android/app/src/main/java/mesh/ui/lattice/ProfileScreen.kt` | Edit display name, about line, and avatar |
 | `android/app/src/main/java/mesh/ui/lattice/ContactInfoScreen.kt` | Contact details, ID, safety number, media counts, actions, and group info |
 | `android/app/src/main/java/mesh/ui/lattice/RadarScreen.kt` | Network topology and empty state |
@@ -388,8 +400,9 @@ stored unmodified in [`screenshots/`](screenshots).
 | `android/app/src/main/java/mesh/ui/lattice/LatticeGroups.kt` | Local group model, per-group message persistence, and summary labels |
 | `android/app/src/main/java/mesh/ui/lattice/GroupsScreen.kt` | Groups list, per-group cards, and create-group bottom sheet |
 | `android/app/src/main/java/mesh/ui/lattice/UpdateManager.kt` | HTTPS/GitHub manifest check, bounded in-app APK download to internal `filesDir/updates`, size and SHA-256 checks, package name/version/signing-certificate verification, and installer handoff |
-| `android/app/src/main/java/mesh/ui/lattice/RecoveryCode.kt` | `lattice-key:v1:<64-hex-ed25519>:<64-hex-x25519>` encoding and strict parsing (whitespace ignored, zero seeds rejected) |
-| `android/app/src/main/java/mesh/ui/lattice/IdentityScreen.kt` | Self identity QR/fingerprint, **Copy QR** / **Backup keys** / **Restore keys** dialog, configurable trust rows, and destructive **Reset identity** |
+| `android/app/src/main/java/mesh/ui/lattice/RecoveryCode.kt` | Passphrase-encrypted `lattice-key:v2:pbkdf2-sha256-aes-256-gcm:...` encoding/parsing with iteration bounds, plus legacy `lattice-key:v1:<64-hex-ed25519>:<64-hex-x25519>` import (whitespace ignored, zero seeds rejected) |
+| `android/app/src/main/java/mesh/transport/IdentityChangeWipe.kt` | Complete identity-change wipe of database/sidecars, identity-scoped preferences/sidecars, app-private files/caches, and wrapped Keystore blobs/key; preserves `lattice_profile/onboarded_v2` |
+| `android/app/src/main/java/mesh/ui/lattice/IdentityScreen.kt` | Self identity QR/fingerprint, **Copy QR** / **Backup keys** (passphrase prompt) / **Restore keys** (v2 passphrase or legacy v1) dialog, configurable trust rows, and destructive **Reset identity** |
 | `android/app/src/main/java/mesh/ui/lattice/NewMessageScreen.kt` | New Message bottom sheet (search, avatars, group list, new-group action) |
 | `android/app/src/main/java/mesh/ui/QrScannerActivity.kt` | CameraX + ML Kit scanner with Compose Obsidian overlay |
 | `android/app/src/main/res/xml/update_paths.xml` | FileProvider paths for downloaded update packages |

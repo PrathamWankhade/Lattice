@@ -395,7 +395,8 @@ fun LatticeApp(
                     service?.broadcastProfile(
                         saved.displayName,
                         saved.about,
-                        LatticeAvatarTransport.encode(saved.photoPath)
+                        LatticeAvatarTransport.encode(saved.photoPath),
+                        saved.profileRevision
                     )
                 }
                 haptics.softTap()
@@ -496,7 +497,9 @@ fun LatticeApp(
     val visibleMessages = remember(messages) {
         messages.filter { LatticePayload.isRenderable(it.body) }
     }
-    val peerProfiles = remember(messages) { latestPeerProfiles(messages) }
+    val peerProfiles = remember(messages) {
+        latestPeerProfiles(messages) { hex -> peerProfileStore.acceptedProfile(hex) }
+    }
 
     fun presentedFor(
         threadKey: String,
@@ -1362,25 +1365,42 @@ fun LatticeApp(
                         service?.revokePeer(peer)
                         notice = "VERIFICATION REVOKED • ${peer.nickname}"
                     },
-                    onReset = { service?.resetIdentity() ?: false },
-                    recoveryCode = {
+                    onReset = {
+                        val ok = service?.resetIdentity() ?: false
+                        if (ok) {
+                            profile = profileStore.load()
+                            groups = groupStore.loadGroups()
+                            groupMessages = groupStore.loadMessages()
+                            refreshThreadMeta()
+                        }
+                        ok
+                    },
+                    recoveryCode = { passphrase ->
                         service?.loadIdentitySeeds()?.let { (ed, x) ->
                             try {
-                                RecoveryCode.encode(ed, x)
+                                runCatching {
+                                    RecoveryCode.encodeEncrypted(ed, x, passphrase)
+                                }.getOrNull()
                             } finally {
                                 ed.fill(0)
                                 x.fill(0)
                             }
                         }
                     },
-                    onRestore = { code ->
-                        val seeds = RecoveryCode.parse(code)
+                    onRestore = { code, passphrase ->
+                        val seeds = runCatching { RecoveryCode.parse(code, passphrase) }.getOrNull()
                         if (seeds == null) {
                             false
                         } else {
                             val ok = service?.restoreIdentity(seeds.first, seeds.second) ?: false
                             seeds.first.fill(0)
                             seeds.second.fill(0)
+                            if (ok) {
+                                profile = profileStore.load()
+                                groups = groupStore.loadGroups()
+                                groupMessages = groupStore.loadMessages()
+                                refreshThreadMeta()
+                            }
                             ok
                         }
                     },
@@ -1473,7 +1493,8 @@ fun LatticeApp(
                             service?.broadcastProfile(
                                 saved.displayName,
                                 saved.about,
-                                LatticeAvatarTransport.encode(saved.photoPath)
+                                LatticeAvatarTransport.encode(saved.photoPath),
+                                saved.profileRevision
                             )
                         }
                         pop()

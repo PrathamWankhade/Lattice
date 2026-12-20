@@ -424,6 +424,32 @@ interface MeshLib : Library {
 
     fun onebit_mesh_node_our_public_key(node: Pointer, out: ByteArray)
 
+    fun onebit_mesh_node_sign_profile(
+        node: Pointer,
+        revision: Long,
+        displayName: ByteArray,
+        displayNameLen: Int,
+        about: ByteArray,
+        aboutLen: Int,
+        photo: ByteArray,
+        photoLen: Int,
+        outSig: ByteArray
+    ): Int
+
+    fun onebit_mesh_verify_profile(
+        peerEd: ByteArray,
+        peerEdLen: Int,
+        revision: Long,
+        displayName: ByteArray,
+        displayNameLen: Int,
+        about: ByteArray,
+        aboutLen: Int,
+        photo: ByteArray,
+        photoLen: Int,
+        signature: ByteArray,
+        signatureLen: Int
+    ): Int
+
     // ── Provisioning ──
 
     fun onebit_mesh_node_compose_provision_invite(
@@ -798,6 +824,61 @@ class MeshNodeWrapper private constructor(
         return out
     }
 
+    // ── Signed profile revisions ──
+
+    /**
+     * Sign the canonical profile revision bytes with this node's Ed25519
+     * identity. Returns the raw 64-byte signature, or null on failure.
+     */
+    fun signProfile(
+        revision: Long,
+        displayName: String,
+        about: String,
+        photoBytes: ByteArray
+    ): ByteArray? {
+        if (revision <= 0L) return null
+        val name = displayName.toByteArray(Charsets.UTF_8)
+        val aboutBytes = about.toByteArray(Charsets.UTF_8)
+        val out = ByteArray(64)
+        val status = runCatching {
+            lib.onebit_mesh_node_sign_profile(
+                node(), revision,
+                name, name.size,
+                aboutBytes, aboutBytes.size,
+                photoBytes, photoBytes.size,
+                out
+            )
+        }.getOrNull() ?: return null
+        return if (status == 0) out else null
+    }
+
+    /**
+     * Verify a peer's detached profile signature over the canonical revision
+     * bytes (domain `mesh/profile/v1`). Returns false on any malformed input.
+     */
+    fun verifyProfile(
+        peerEd: ByteArray,
+        revision: Long,
+        displayName: String,
+        about: String,
+        photoBytes: ByteArray,
+        signature: ByteArray
+    ): Boolean {
+        if (peerEd.size != 32 || revision <= 0L || signature.size != 64) return false
+        val name = displayName.toByteArray(Charsets.UTF_8)
+        val aboutBytes = about.toByteArray(Charsets.UTF_8)
+        return runCatching {
+            lib.onebit_mesh_verify_profile(
+                peerEd, peerEd.size,
+                revision,
+                name, name.size,
+                aboutBytes, aboutBytes.size,
+                photoBytes, photoBytes.size,
+                signature, signature.size
+            ) == 0
+        }.getOrDefault(false)
+    }
+
     // ── Provisioning ──
 
     /**
@@ -1138,7 +1219,11 @@ class MeshNodeWrapper private constructor(
 
     // ── BLE transport ──
 
-    /** 28-byte advertising payload: service tag(16) + destHint(8) + nonce(4). */
+    /**
+     * 12-byte rotating scan-response token. It is derived from the identity
+     * hint, a per-process nonce and the current advertising epoch, and exposes
+     * no stable routing hint or public key over the air.
+     */
     fun advertisingPayload(): ByteArray {
         val len = lib.onebit_mesh_node_advertising_payload_len()
         if (len <= 0) return ByteArray(0)

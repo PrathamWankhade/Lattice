@@ -39,10 +39,10 @@ considerations, see the [Security model](SECURITY.md).
 | --- | --- |
 | `crates/protocol` | Outer-frame codec, UUIDv7 packet IDs, fragmentation, layered Bloom filters, and sync summaries |
 | `crates/crypto` | Ed25519/X25519 identity, key agreement, signatures, and sealed-sender encryption |
-| `crates/store` | `BundleStore` abstraction, in-memory implementation, plain bundled-SQLite schema and repository |
+| `crates/store` | `BundleStore` abstraction, in-memory backend, atomic `StoreOp` batches, and SQLCipher repository |
 | `crates/dtn` | Epidemic routing, anti-entropy, deduplication, priority aging, per-link limits, custody, and eviction |
 | `crates/sim` | Deterministic multi-node simulation and delivery/latency metrics |
-| `crates/ffi` | Plain C ABI exposing the mesh node to foreign-language consumers |
+| `crates/ffi` | Plain C ABI exposing the mesh node, with panic boundaries, fail-closed locking, bounded inputs, fragmentation reassembly, and profile sign/verify exports |
 | `android/` | Compose UI, Android permissions, BLE central/peripheral roles, foreground lifecycle, and JNA bridge |
 | `showcase/` | Static product showcase source (fonts and HTML mockup) |
 | `docs/screenshots/` | Original device screenshots used in the README and guides |
@@ -64,6 +64,15 @@ native-library names are retained for compatibility; the product name is Lattice
 7. The originating UI changes from awaiting receipt to **Delivered** only after
    that acknowledgement arrives. The receipt also remains in the store for the
    normal anti-entropy path if the immediate link write fails.
+
+In the v2.4.1 source, durable delivery, message insert, packet
+status, authenticated seen-ID, custody, transmission-log, queued-receipt,
+receipt-confirmation, and local-send mutations are expressed as `StoreOp`
+batches and applied atomically in one SQLite transaction (`apply_atomic`).
+Conflicts or storage errors roll back the whole batch; router mutators return
+errors and restore limiter state on failure, and FFI returns failure instead of
+partial success. This hardens local bookkeeping without changing the transport
+acknowledgement semantics.
 
 ### Store-and-forward delivery
 
@@ -176,7 +185,14 @@ On receipt, non-BloomSync/non-Provisioning fragment frames are reassembled per
 peer in the FFI reassembler; when complete, the original header is rebuilt
 (`IS_FRAGMENT` cleared, original `hop_count` restored) and passed to
 `router.ingest`, so sealing, routing, custody, and acknowledgement semantics are
-unchanged. Stored bundles offered for forwarding are re-fragmented to a
+unchanged. In the v2.4.1 source, reassembly is bounded by
+`ReassemblyLimits`: an aggregate data-plus-metadata byte cap, a per-message
+metadata cap bounded by `min(max_bytes, 1 MiB)`, `MAX_FRAGMENTS = 4096`, and by
+default 16 pending messages per origin peer and 64 globally. Each partial message
+is bound to its originating link `PeerId`; a fragment arriving from a different
+peer is rejected with `PeerMismatch`, and `prune` reclaims all data and metadata
+accounting. The FFI layer derives that origin from the link address. Stored
+bundles offered for forwarding are re-fragmented to a
 conservative 140-byte payload budget by `fragment_link_frame`, and Bloom sync
 summaries subtract the 40-byte header from the negotiated MTU.
 
@@ -256,6 +272,11 @@ The plaintext file and its `-wal`/`-shm`/`-journal` siblings are deleted.
 Legacy `ed25519_seed`/`x25519_seed` columns are extracted once during migration,
 moved to Keystore-wrapped storage, and then cleared (`NULL`).
 
+In the v2.4.1 source, `StoreOp` batches commit in a single SQLite
+transaction and roll back as a unit on storage error or conflict; other profile,
+group, chat-metadata, media, and SharedPreferences updates that span stores remain
+non-atomic.
+
 ### Identity persistence, recovery, and crash behavior
 
 - On first run Android generates an Ed25519/X25519 pair in `KeystoreHelper`,
@@ -275,25 +296,48 @@ moved to Keystore-wrapped storage, and then cleared (`NULL`).
   in Keystore, open fails (null native handle) and the service refuses to
   silently mint a replacement identity. Recovery requires **Restore keys** or
   an explicit **Reset identity**.
-- Android reset/restore tears down BLE/GATT state, stops the node, deletes
-  `mesh_relay.db` plus its `-wal`, `-shm` and journal siblings, **clears all
-  wrapped Keystore blobs and deletes the wrapping-key alias**, clears in-memory
-  UI and queue state, and rebuilds the node (with restored seeds for recovery,
-  or fresh seeds generated and wrapped before opening for reset). The database
-  key is generated/wrapped on the next open. Recovery from a crash mid-rebuild
-  requires the saved recovery code. SharedPreferences (profile, groups, chat
-  metadata) and media files are not deleted by this identity wipe.
-- Normal process crashes rely on SQLite WAL recovery. Multi-store operations
-  spanning SQLite, SharedPreferences, and media files are not atomic.
+- Android reset/restore tears down BLE/GATT state, stops the node, and calls
+  `IdentityChangeWipe.wipe`: it removes `mesh_relay.db` and its `-wal`, `-shm`,
+  and `-journal` siblings; clears known and discovered `lattice_`/`mesh_`
+  SharedPreferences and deletes `.xml.bak`/`.xml.tmp` sidecars; clears
+  `filesDir`, `cacheDir`, `externalCacheDir`, and `noBackupFilesDir`
+  recursively; and clears all wrapped Keystore blobs and deletes the
+  wrapping-key alias. Only `lattice_profile/onboarded_v2` is preserved. The node
+  then rebuilds with restored seeds for recovery, or fresh seeds generated and
+  wrapped before opening for reset; the database key is wrapped on the next
+  open. If the wipe reports failure, the service refuses to rebuild, and
+  recovery from a crash mid-rebuild requires the saved recovery code.
+- Recovery backups in the v2.4.1 source use passphrase-encrypted
+  `lattice-key:v2:pbkdf2-sha256-aes-256-gcm:...` codes (PBKDF2-HMAC-SHA256,
+  default 120,000 iterations, accepted 10,000–300,000; random 16-byte salt,
+  12-byte nonce, AES-256-GCM tag with AAD `lattice-key:v2`); legacy
+  `lattice-key:v1:<ed_hex>:<x_hex>` codes remain importable, while malformed
+  codes and wrong passphrases leave the identity unchanged.
+- Normal process crashes rely on SQLite WAL recovery, and the transactional
+  delivery/receipt batches above are atomic within SQLite. Multi-store updates
+  spanning SQLite, SharedPreferences, and media files, and the identity
+  wipe/rebuild sequence, are not atomic.
 
-On Android, the local profile (name, about line, avatar path, onboarding flag)
-lives in `lattice_profile`; reactions live in `lattice_reactions`; groups and
-per-group message logs live in `lattice_groups` (SharedPreferences); chat photos
-are stored as app-private JPEGs under `filesDir/lattice_media`, profile avatars
-under the profile store, and received peer avatars under
-`filesDir/peer_avatars/<ed25519-hex>.jpg`. These local records support the UI and
-are not part of the relay protocol; inbound text and rich payloads still pass
-through the sealed envelope and the database-backed message history.
+On Android, the local profile (name, about line, avatar path, onboarding flag,
+and monotonic `profile_revision`) lives in `lattice_profile`; reactions live in
+`lattice_reactions`; groups and per-group message logs live in `lattice_groups`
+(SharedPreferences); chat photos are stored as app-private JPEGs under
+`filesDir/lattice_media`, profile avatars under the profile store, and received
+peer avatars under `filesDir/peer_avatars/<ed25519-hex>.jpg`. These local records
+support the UI and are not part of the relay protocol; inbound text and rich
+payloads still pass through the sealed envelope and the database-backed message
+history.
+
+In the v2.4.1 source, profile saves allocate a monotonic revision and
+Rust signs/verifies canonical `mesh/profile/v1` bytes (`revision_be64`,
+UTF-8 byte-length-prefixed display name and about, and raw decoded photo bytes).
+`LatticePeerProfileStore` records accepted `(revision, signature, contentDigest)`
+where `contentDigest` is SHA-256 of the canonical signed bytes. Incoming signed
+profiles are verified before acceptance and must be strictly newer; bad
+signatures, rollback, unsigned downgrade after a signed revision, and history or
+content substitution are rejected. Unsigned legacy profiles remain accepted only
+while no signed revision is stored. This state is local SharedPreferences with
+no key-transparency log or cross-device ordering.
 
 ## Routing and synchronization
 
@@ -349,28 +393,36 @@ bundle on a rotating five-minute schedule, providing an eventual recovery path.
 | Layer | Responsibilities |
 | --- | --- |
 | Compose UI | Onboarding, chats and rich chat, pin/clear/delete and message edit/delete actions, full-screen photos, contact/group info, groups, network, identity backup/restore and recovery dialog, settings, JSON backup/restore, hardened update controls, delivery states, and accessibility |
-| Foreground service | Node lifecycle, permissions-aware startup, scan/advertise restart, wake handling, peer state, MTU-sized fragmentation, immediate receipt emission, message notifications, group/profile routing, identity reset/restore teardown and wipe, and UI snapshots |
-| BLE transport | Central and peripheral roles, GATT server/client, MTU negotiation, CCCD readiness, per-peer write serialization, and fragment reassembly at the FFI boundary |
-| JNA bridge | Native-library loading, C function bindings, byte-buffer ownership, `onebit_mesh_node_open` / `onebit_mesh_node_open_with_seeds`, and conversion to Kotlin models |
-| Rust mesh node | Identity, beacons, sealed messages, payload fragmentation/reassembly, bundle custody, receipts, synchronization, and routing |
+| Foreground service | Node lifecycle, permissions-aware startup, scan/advertise restart, wake handling, peer state, MTU-sized fragmentation, immediate receipt emission, message notifications, group/profile routing, signed-profile verification/broadcast, identity reset/restore teardown and complete wipe, and UI snapshots |
+| BLE transport | Central and peripheral roles, GATT server/client, MTU negotiation, CCCD readiness, per-peer write serialization, fragment reassembly at the FFI boundary, rotating service-data tokens, token/identity duplicate-link reconciliation, and no placeholder peers from scan results |
+| JNA bridge | Native-library loading, C function bindings, byte-buffer ownership, `onebit_mesh_node_open` / `onebit_mesh_node_open_with_seeds`, profile sign/verify wrappers, and conversion to Kotlin models |
+| Rust mesh node | Identity, beacons, sealed messages, payload fragmentation/reassembly with quotas, transactional bundle custody/receipts, synchronization, and routing |
 
-The advertised primary packet carries the 128-bit Lattice service UUID. The scan
-response uses a compact 12-byte service-data payload (`dest_hint[8] + nonce[4]`) to
-remain within the legacy 31-byte advertising limit.
+The advertised primary packet carries the 128-bit Lattice service UUID. In the
+v2.4.1 source, the scan response uses a rotating 12-byte service-data
+token `BLAKE3("mesh/adv-ephemeral-v2" || dest_hint || process_nonce || epoch)`
+with a five-minute epoch, replacing the legacy stable `dest_hint[8] + nonce[4]`
+payload within the 31-byte advertising limit. Android deduplicates links by
+token within an epoch, reconciles duplicates by signed presence identity,
+resolves link origin for fragment reassembly, and never creates placeholder peer
+rows from scan results.
 
 ### Android identity, groups, and updater integration
 
 - **Identity & keys:** `LatticeApp` exposes `loadIdentitySeeds()` + `RecoveryCode`
   for **Backup keys** and calls `MeshForegroundService.restoreIdentity()` for
   **Restore keys**; `MeshNodeWrapper` binds the restore FFI for all three packaged
-  ABIs. The recovery dialog warns that restoring replaces the identity and wipes
-  peers/trust/queued bundles.
+  ABIs. In the v2.4.1 source, backups use a user passphrase and the v2 envelope
+  (legacy v1 import remains), and the restore dialog warns that restoring
+  replaces the identity and wipes identity-scoped preferences, media, peers,
+  trust state, and queued bundles while preserving `onboarded_v2`.
 - **Groups and profiles:** `LatticeApp` seals `groupcreate` when a group is
   created and seals one `groupchat` per known member when a message is sent;
   `MeshForegroundService` auto-creates member-side groups from those envelopes,
-  stores only the unwrapped inner body in the group thread, and materialises
-  incoming profile avatars under `filesDir/peer_avatars`. Group records live in
-  SharedPreferences (`lattice_groups`), not the SQLite DB.
+  stores only the unwrapped inner body in the group thread, verifies signed
+  profile revisions before acceptance, and materialises incoming profile avatars
+  under `filesDir/peer_avatars`. Group records live in SharedPreferences
+  (`lattice_groups`), not the SQLite DB.
 - **Updater:** `UpdateManager` in the app process handles the manifest/download/
   verification state machine with `HttpURLConnection`, app-private `.part`
   downloads, `PackageManager` archive/signer inspection, and a `FileProvider`
@@ -403,14 +455,26 @@ architectural improvement for reducing storage and airtime as the network grows.
   membership UI; group reactions stay local because device message IDs differ.
 - **Identity and storage:** the database is encrypted at rest with SQLCipher; identity
   private seeds are wrapped by Android Keystore (StrongBox where available) and
-  never touch the database. Recovery codes are still raw seeds copied to the
-  clipboard; restore/reset clears Keystore blobs, wipes the database and in-memory
-  state (not SharedPreferences/media). There is no forward secrecy, key rotation
-  protocol, revocation broadcast, or key transparency.
+  never touch the database. In the v2.4.1 source, new recovery codes
+  are passphrase-encrypted v2 envelopes (legacy v1 raw codes still import), and
+  restore/reset wipes database/sidecars, identity-scoped SharedPreferences and
+  sidecars, app-private files/caches, and wrapped Keystore blobs/key, preserving
+  only `lattice_profile/onboarded_v2` and refusing to rebuild if the wipe
+  reports failure. There is no forward secrecy, key rotation protocol,
+  revocation broadcast, or key transparency.
+- **Profile freshness, transactions, and FFI:** signed monotonic profile
+  revisions reject rollback, unsigned downgrade after a signed revision, and
+  content substitution, but accepted revision state is local and there is no
+  key-transparency log. Delivery, message, custody, receipt, and local-send
+  batches are atomic within SQLite; cross-store updates and identity wipe/rebuild
+  are not. FFI exports have panic boundaries, fail-closed poisoned-lock handling,
+  and bounded inputs, but no sanitizer, fuzz, or independent ABI audit has been
+  run.
 - **BLE background reliability:** opportunistic BLE delivery depends on the
   foreground service and vendor/OS power policy; Doze, permission revocation, or
   process death pauses discovery/forwarding and there is no server wake-up or
-  delivery guarantee.
+  delivery guarantee. Rotating advertisement tokens and link-token dedupe are
+  validated only by unit tests and emulator checks, not physical BLE radio tests.
 - **Transports and payloads:** Wi-Fi bulk transfer is not implemented. Rich
   payloads are limited to photos resized to at most 1280 px whose compact
   thumbnail fits the encrypted payload, plus built-in GIF/emoji catalogs and
@@ -420,7 +484,10 @@ architectural improvement for reducing storage and airtime as the network grows.
   background restoration are not implemented.
 - **Updates:** the manifest is fetched over HTTPS/GitHub without a detached
   signature and verification trusts the installed signing certificate; the
-  current release is debug-signed and there is no rollback/downgrade flow.
+  published v2.4.0 release is debug-signed and there is no rollback/downgrade
+  flow. Release Gradle tasks in the v2.4.1 source require external
+  private keystore material and fail without it; no release keystore, release
+  build, or certificate migration/publishing has been performed.
 
 ---
 

@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use thiserror::Error;
 
-use crate::ids::PacketId;
+use crate::ids::{PacketId, PeerId};
 
 pub const FRAG_HEADER_LEN: usize = 24;
 
@@ -21,6 +21,16 @@ pub const FRAG_HEADER_LEN: usize = 24;
 /// 1 KB chunks and stops a single 24-byte fragment from reserving a huge
 /// reassembly vector.
 pub const MAX_FRAGMENTS: u16 = 4_096;
+
+/// Default cap on simultaneous partial messages across all peers.
+pub const DEFAULT_MAX_MESSAGES: usize = 64;
+/// Default cap on simultaneous partial messages from one peer.
+pub const DEFAULT_MAX_MESSAGES_PER_PEER: usize = 16;
+/// Hard cap on one message's `parts` index metadata. At the 4,096 fragment
+/// ceiling this is 96 KiB of bookkeeping; the aggregate metadata budget is
+/// enforced separately by [`ReassemblyLimits`].
+pub const MAX_METADATA_BYTES_PER_MESSAGE: usize =
+    MAX_FRAGMENTS as usize * std::mem::size_of::<Option<Vec<u8>>>();
 
 /// Split `payload` into fragments whose total size (header + data) is at most
 /// `budget` bytes.
@@ -112,7 +122,32 @@ impl FragmentRequest {
     }
 }
 
+/// Quotas for the bounded reassembly buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReassemblyLimits {
+    /// Aggregate data + per-message metadata cost across all pending messages.
+    pub max_bytes: usize,
+    /// Aggregate per-message index overhead across all pending messages.
+    pub max_metadata_bytes: usize,
+    /// Maximum simultaneous partial messages across all peers.
+    pub max_messages: usize,
+    /// Maximum simultaneous partial messages from one caller-identified peer.
+    pub max_messages_per_peer: usize,
+}
+
+impl ReassemblyLimits {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            max_metadata_bytes: max_bytes.min(1024 * 1024),
+            max_messages: DEFAULT_MAX_MESSAGES,
+            max_messages_per_peer: DEFAULT_MAX_MESSAGES_PER_PEER,
+        }
+    }
+}
+
 struct Pending {
+    origin: PeerId,
     total: u16,
     crc: u32,
     parts: Vec<Option<Vec<u8>>>,
@@ -129,19 +164,40 @@ struct Pending {
 pub struct Reassembler {
     pending: HashMap<PacketId, Pending>,
     buffered_bytes: usize,
-    max_bytes: usize,
+    metadata_bytes: usize,
+    limits: ReassemblyLimits,
 }
 
 impl Reassembler {
     pub fn new(max_bytes: usize) -> Self {
+        Self::with_limits(ReassemblyLimits::new(max_bytes))
+    }
+
+    pub fn with_limits(limits: ReassemblyLimits) -> Self {
         Self {
             pending: HashMap::new(),
             buffered_bytes: 0,
-            max_bytes,
+            metadata_bytes: 0,
+            limits,
         }
     }
 
-    pub fn push(&mut self, fragment: &[u8], now: u64) -> Result<Option<Vec<u8>>, FragmentError> {
+    pub fn limits(&self) -> &ReassemblyLimits {
+        &self.limits
+    }
+
+    /// Feed one link fragment received from `origin`.
+    ///
+    /// `origin` binds a partial message to the link peer that started it: a
+    /// different peer cannot complete, poison or cancel another peer's pending
+    /// message by reusing its packet ID. Per-peer and global in-flight message
+    /// quotas and metadata caps bound memory even under a fragment flood.
+    pub fn push(
+        &mut self,
+        origin: &PeerId,
+        fragment: &[u8],
+        now: u64,
+    ) -> Result<Option<Vec<u8>>, FragmentError> {
         if fragment.len() < FRAG_HEADER_LEN {
             return Err(FragmentError::Truncated(fragment.len()));
         }
@@ -159,40 +215,73 @@ impl Reassembler {
         }
 
         if let Some(existing) = self.pending.get(&msg_id) {
+            if existing.origin != *origin {
+                return Err(FragmentError::PeerMismatch);
+            }
             if existing.total != total || existing.crc != crc {
                 self.take_pending(&msg_id);
                 return Err(FragmentError::Inconsistent);
             }
         }
 
-        let data = &fragment[FRAG_HEADER_LEN..];
         let is_new = !self.pending.contains_key(&msg_id);
-        let entry = self.pending.entry(msg_id).or_insert_with(|| Pending {
-            total,
-            crc,
-            parts: vec![None; total as usize],
-            received: 0,
-            bytes: 0,
-            overhead: total as usize * std::mem::size_of::<Option<Vec<u8>>>(),
-            updated_at: now,
-        });
         if is_new {
-            self.buffered_bytes += entry.overhead;
+            if self.pending.len() >= self.limits.max_messages {
+                return Err(FragmentError::MessageQuotaExceeded);
+            }
+            let peer_pending = self
+                .pending
+                .values()
+                .filter(|pending| pending.origin == *origin)
+                .count();
+            if peer_pending >= self.limits.max_messages_per_peer {
+                return Err(FragmentError::PeerQuotaExceeded);
+            }
+            let overhead = total as usize * std::mem::size_of::<Option<Vec<u8>>>();
+            if overhead > MAX_METADATA_BYTES_PER_MESSAGE {
+                return Err(FragmentError::MetadataLimit);
+            }
+            if self.buffered_bytes.saturating_add(overhead) > self.limits.max_bytes {
+                return Err(FragmentError::BufferLimit);
+            }
+            if overhead > self.limits.max_metadata_bytes
+                || self.metadata_bytes.saturating_add(overhead) > self.limits.max_metadata_bytes
+            {
+                return Err(FragmentError::MetadataLimit);
+            }
+            self.buffered_bytes += overhead;
+            self.metadata_bytes += overhead;
+            self.pending.insert(
+                msg_id,
+                Pending {
+                    origin: *origin,
+                    total,
+                    crc,
+                    parts: vec![None; total as usize],
+                    received: 0,
+                    bytes: 0,
+                    overhead,
+                    updated_at: now,
+                },
+            );
         }
 
+        let entry = self
+            .pending
+            .get_mut(&msg_id)
+            .ok_or(FragmentError::Inconsistent)?;
+        let data = &fragment[FRAG_HEADER_LEN..];
         let newly_inserted = entry.parts[index as usize].is_none();
         if newly_inserted {
             entry.parts[index as usize] = Some(data.to_vec());
             entry.received += 1;
             entry.bytes += data.len();
             entry.updated_at = now;
+            self.buffered_bytes += data.len();
         }
         let complete = entry.received == entry.total as usize;
 
-        if newly_inserted {
-            self.buffered_bytes += data.len();
-        }
-        if self.buffered_bytes > self.max_bytes {
+        if self.buffered_bytes > self.limits.max_bytes {
             self.take_pending(&msg_id);
             return Err(FragmentError::BufferLimit);
         }
@@ -302,6 +391,7 @@ impl Reassembler {
         self.buffered_bytes = self
             .buffered_bytes
             .saturating_sub(pending.bytes + pending.overhead);
+        self.metadata_bytes = self.metadata_bytes.saturating_sub(pending.overhead);
         Some(pending)
     }
 }
@@ -322,6 +412,14 @@ pub enum FragmentError {
     CrcMismatch { expected: u32, actual: u32 },
     #[error("reassembly buffer limit exceeded")]
     BufferLimit,
+    #[error("reassembly metadata limit exceeded")]
+    MetadataLimit,
+    #[error("too many partial messages in flight")]
+    MessageQuotaExceeded,
+    #[error("too many partial messages in flight from this peer")]
+    PeerQuotaExceeded,
+    #[error("fragment belongs to a pending message from another peer")]
+    PeerMismatch,
 }
 
 #[cfg(test)]
@@ -330,6 +428,16 @@ mod tests {
 
     fn id() -> PacketId {
         PacketId::new_v7(1_700_000_000_000)
+    }
+
+    fn peer(byte: u8) -> PeerId {
+        PeerId([byte; 32])
+    }
+
+    fn partial(seed: u64) -> Vec<u8> {
+        let payload = vec![3u8; 300];
+        let msg_id = PacketId::derive(b"fragment-test", &[&seed.to_be_bytes()]);
+        fragment(msg_id, &payload, 100).unwrap().remove(0)
     }
 
     #[test]
@@ -342,7 +450,7 @@ mod tests {
         let mut reassembler = Reassembler::new(1 << 20);
         let mut result = None;
         for part in parts {
-            result = reassembler.push(&part, 10).unwrap();
+            result = reassembler.push(&peer(1), &part, 10).unwrap();
         }
         assert_eq!(result.unwrap(), payload);
     }
@@ -352,7 +460,10 @@ mod tests {
         let parts = fragment(id(), &[], 64).unwrap();
         assert_eq!(parts.len(), 1);
         let mut reassembler = Reassembler::new(1024);
-        assert_eq!(reassembler.push(&parts[0], 0).unwrap(), Some(Vec::new()));
+        assert_eq!(
+            reassembler.push(&peer(1), &parts[0], 0).unwrap(),
+            Some(Vec::new())
+        );
     }
 
     #[test]
@@ -365,7 +476,7 @@ mod tests {
         let mut reassembler = Reassembler::new(1 << 20);
         let mut error = None;
         for part in parts {
-            match reassembler.push(&part, 0) {
+            match reassembler.push(&peer(1), &part, 0) {
                 Ok(_) => {}
                 Err(e) => {
                     error = Some(e);
@@ -393,7 +504,7 @@ mod tests {
         let mut reassembler = Reassembler::new(256);
         let mut error = None;
         for part in parts {
-            if let Err(e) = reassembler.push(&part, 0) {
+            if let Err(e) = reassembler.push(&peer(1), &part, 0) {
                 error = Some(e);
                 break;
             }
@@ -409,7 +520,7 @@ mod tests {
 
         let mut reassembler = Reassembler::new(1 << 20);
         assert!(matches!(
-            reassembler.push(&frag, 0),
+            reassembler.push(&peer(1), &frag, 0),
             Err(FragmentError::TooManyFragments(_))
         ));
     }
@@ -423,9 +534,10 @@ mod tests {
         // One empty fragment claiming 1,000 parts must exceed a tiny buffer.
         let mut reassembler = Reassembler::new(1_024);
         assert_eq!(
-            reassembler.push(&frag, 0).unwrap_err(),
+            reassembler.push(&peer(1), &frag, 0).unwrap_err(),
             FragmentError::BufferLimit
         );
+        assert_eq!(reassembler.buffered_bytes(), 0);
     }
 
     #[test]
@@ -438,7 +550,7 @@ mod tests {
         // Deliver every other chunk, simulating a link that dropped mid-flight.
         for (index, part) in parts.iter().enumerate() {
             if index % 2 == 0 {
-                assert_eq!(reassembler.push(part, 0).unwrap(), None);
+                assert_eq!(reassembler.push(&peer(1), part, 0).unwrap(), None);
             }
         }
         let missing = reassembler.missing(&msg_id);
@@ -458,7 +570,9 @@ mod tests {
         // Deliver only the missing chunks; reassembly completes.
         let mut result = None;
         for index in missing {
-            result = reassembler.push(&parts[index as usize], 1).unwrap();
+            result = reassembler
+                .push(&peer(1), &parts[index as usize], 1)
+                .unwrap();
         }
         assert_eq!(result, Some(payload));
     }
@@ -469,9 +583,73 @@ mod tests {
         let parts = fragment(msg_id, b"short", 64).unwrap();
         let mut reassembler = Reassembler::new(1024);
         assert_eq!(
-            reassembler.push(&parts[0], 0).unwrap(),
+            reassembler.push(&peer(1), &parts[0], 0).unwrap(),
             Some(b"short".to_vec())
         );
         assert!(reassembler.request_missing(&msg_id).is_none());
+    }
+
+    #[test]
+    fn rejects_fragment_from_a_different_peer_without_touching_pending() {
+        let msg_id = id();
+        let payload = vec![5u8; 300];
+        let parts = fragment(msg_id, &payload, 100).unwrap();
+        let mut reassembler = Reassembler::new(1 << 20);
+        assert_eq!(reassembler.push(&peer(1), &parts[0], 0).unwrap(), None);
+        assert_eq!(
+            reassembler.push(&peer(2), &parts[1], 0).unwrap_err(),
+            FragmentError::PeerMismatch
+        );
+        // The original peer can still finish its message.
+        let mut result = None;
+        for part in &parts[1..] {
+            result = reassembler.push(&peer(1), part, 1).unwrap();
+        }
+        assert_eq!(result, Some(payload));
+    }
+
+    #[test]
+    fn enforces_per_peer_and_global_message_quotas() {
+        let mut limits = ReassemblyLimits::new(1 << 20);
+        limits.max_messages_per_peer = 2;
+        limits.max_messages = 3;
+        let mut reassembler = Reassembler::with_limits(limits);
+        assert_eq!(reassembler.push(&peer(1), &partial(1), 0).unwrap(), None);
+        assert_eq!(reassembler.push(&peer(1), &partial(2), 0).unwrap(), None);
+        assert_eq!(
+            reassembler.push(&peer(1), &partial(3), 0).unwrap_err(),
+            FragmentError::PeerQuotaExceeded
+        );
+        assert_eq!(reassembler.push(&peer(2), &partial(4), 0).unwrap(), None);
+        assert_eq!(
+            reassembler.push(&peer(3), &partial(5), 0).unwrap_err(),
+            FragmentError::MessageQuotaExceeded
+        );
+        assert_eq!(reassembler.pending_count(), 3);
+    }
+
+    #[test]
+    fn enforces_aggregate_metadata_cap() {
+        let mut limits = ReassemblyLimits::new(1 << 20);
+        limits.max_metadata_bytes = 16;
+        let mut reassembler = Reassembler::with_limits(limits);
+        assert_eq!(
+            reassembler.push(&peer(1), &partial(1), 0).unwrap_err(),
+            FragmentError::MetadataLimit
+        );
+        assert_eq!(reassembler.pending_count(), 0);
+        assert_eq!(reassembler.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn prune_reclaims_all_accounting() {
+        let msg_id = PacketId::derive(b"fragment-prune", &[b"1"]);
+        let parts = fragment(msg_id, &vec![1u8; 300], 100).unwrap();
+        let mut reassembler = Reassembler::new(1 << 20);
+        assert_eq!(reassembler.push(&peer(1), &parts[0], 10).unwrap(), None);
+        assert!(reassembler.buffered_bytes() > 0);
+        assert_eq!(reassembler.prune(100, 30), 1);
+        assert_eq!(reassembler.buffered_bytes(), 0);
+        assert_eq!(reassembler.pending_count(), 0);
     }
 }

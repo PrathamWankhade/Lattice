@@ -14,7 +14,8 @@ use mesh_protocol::ids::{DestHint, PacketId, PeerId};
 use mesh_protocol::packet::{Flags, Frame, PacketType, ProtocolError};
 use mesh_protocol::sync::SyncSummary;
 use mesh_store::model::{
-    BundleStore, NeighborRecord, StoreError, StoredBundle, TransmissionAction, TransmissionEntry,
+    BundleStore, MessageRecord, NeighborRecord, StoreError, StoreOp, StoredBundle,
+    TransmissionAction, TransmissionEntry,
 };
 
 use crate::limiter::LinkLimiter;
@@ -108,6 +109,11 @@ pub enum IngestOutcome {
     Custody {
         packet_id: PacketId,
         custodian: [u8; 32],
+    },
+    /// The frame could not be durably committed. Callers must not report it as
+    /// delivered, stored, or surfaced to the UI until a successful retry.
+    StorageFailure {
+        packet_id: PacketId,
     },
 }
 
@@ -211,26 +217,33 @@ impl Router {
     }
 
     /// Formally accept custody of a stored bundle and broadcast a signed
-    /// receipt. Returns `false` if the bundle is not in our queue.
-    pub fn accept_custody(&mut self, packet_id: PacketId, now: u64) -> bool {
+    /// receipt. Returns `Ok(false)` if the bundle is not in our queue, and a
+    /// storage error if the custody transition, receipt bundle, or
+    /// accountability record could not be committed atomically.
+    pub fn accept_custody(&mut self, packet_id: PacketId, now: u64) -> Result<bool, StoreError> {
         if self.store.get(&packet_id).is_none() {
-            return false;
+            return Ok(false);
         }
-        self.store.set_custody(&packet_id, true);
-        self.store
-            .set_status(&packet_id, BundleStatus::InTransit.code());
-        self.log_tx(
-            packet_id,
-            DestHint::broadcast(),
-            TransmissionAction::CustodyAccepted,
-            now,
-        );
+        let origin = self.identity.dest_hint();
+        let mut ops = vec![
+            StoreOp::SetCustody {
+                packet_id,
+                custody: true,
+            },
+            StoreOp::SetStatus {
+                packet_id,
+                status: BundleStatus::InTransit.code(),
+            },
+            StoreOp::LogTransmission(self.tx_entry(
+                packet_id,
+                DestHint::broadcast(),
+                TransmissionAction::CustodyAccepted,
+                now,
+            )),
+        ];
 
         let receipt = CustodyReceipt::sign(&self.identity, packet_id, now);
-        let custody_id = PacketId::derive(
-            b"mesh/custody",
-            &[packet_id.as_bytes(), &self.identity.dest_hint().0],
-        );
+        let custody_id = PacketId::derive(b"mesh/custody", &[packet_id.as_bytes(), &origin.0]);
         if let Ok(frame) = Frame::new(
             PacketType::Custody,
             Flags::default(),
@@ -240,10 +253,17 @@ impl Router {
             now,
             receipt.encode(),
         ) {
-            let origin = self.identity.dest_hint();
-            self.store_frame_from(&frame, now, BundlePriority::Expedited.code(), origin);
+            let bundle = self.bundle_from_frame(&frame, BundlePriority::Expedited.code(), origin);
+            ops.push(StoreOp::StoreBundle(bundle));
+            ops.push(StoreOp::MarkSeen {
+                packet_id: custody_id,
+                now,
+            });
         }
-        true
+        // A conflict here is the deterministic custody receipt already having
+        // been queued by an earlier successful acceptance: idempotent success.
+        self.store.apply_atomic(&ops)?;
+        Ok(true)
     }
 
     pub fn custody_of(&self, packet_id: &PacketId) -> bool {
@@ -338,49 +358,120 @@ impl Router {
         )?)
     }
 
-    /// Persist a frame for store-and-forward. Returns `false` if it was already
-    /// present. The source hint is unknown for relayed frames because the
-    /// sender identity is sealed.
-    pub fn store_frame(&mut self, frame: &Frame, now: u64, priority: u8) -> bool {
+    /// Persist a frame for store-and-forward. Returns `Ok(false)` if it was
+    /// already present. The source hint is unknown for relayed frames because
+    /// the sender identity is sealed.
+    pub fn store_frame(
+        &mut self,
+        frame: &Frame,
+        now: u64,
+        priority: u8,
+    ) -> Result<bool, StoreError> {
         self.store_frame_from(frame, now, priority, DestHint::broadcast())
     }
 
     /// Persist a frame we composed ourselves, recording our own hint as the
     /// origin so the UI can attribute the bundle.
-    pub fn store_local_frame(&mut self, frame: &Frame, now: u64, priority: u8) -> bool {
+    pub fn store_local_frame(
+        &mut self,
+        frame: &Frame,
+        now: u64,
+        priority: u8,
+    ) -> Result<bool, StoreError> {
         let origin = self.identity.dest_hint();
         self.store_frame_from(frame, now, priority, origin)
     }
 
+    /// Persist a locally composed direct message and its plaintext history row
+    /// atomically. The bundle insert, seen-ID commit and message insert share
+    /// one store transaction, so a failure cannot surface a sent message in the
+    /// thread without a queued copy (or vice versa).
+    pub fn store_local_message(
+        &mut self,
+        frame: &Frame,
+        now: u64,
+        priority: u8,
+        record: MessageRecord,
+    ) -> Result<bool, StoreError> {
+        let packet_id = frame.header.packet_id;
+        if self.store.contains(&packet_id) {
+            return Ok(false);
+        }
+        self.make_room_for_dest(frame);
+        let origin = self.identity.dest_hint();
+        let bundle = self.bundle_from_frame(frame, priority, origin);
+        let ops = [
+            StoreOp::InsertBundle(bundle),
+            StoreOp::MarkSeen { packet_id, now },
+            StoreOp::InsertMessage(record),
+        ];
+        if self.store.apply_atomic(&ops)? {
+            self.stats.stored += 1;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Persist a frame we originated ourselves (or that a caller has already
-    /// authenticated). Commits the packet ID to the durable seen set so sync
-    /// summaries advertise it.
+    /// authenticated). Commits the packet ID to the durable seen set, bundle
+    /// insert and seen commit atomically, so sync summaries advertise it.
     pub fn store_frame_from(
         &mut self,
         frame: &Frame,
         now: u64,
         priority: u8,
         source_hint: DestHint,
-    ) -> bool {
-        if !self.insert_bundle(frame, priority, source_hint) {
-            return false;
-        }
-        self.store.mark_seen(&frame.header.packet_id, now);
-        self.stats.stored += 1;
-        true
-    }
-
-    /// Insert a bundle without changing the durable seen table. Relays cannot
-    /// authenticate sealed payloads, so relayed frames only enter the bounded
-    /// in-memory relay cache; they must never persist attacker-chosen IDs.
-    fn insert_bundle(&mut self, frame: &Frame, priority: u8, source_hint: DestHint) -> bool {
+    ) -> Result<bool, StoreError> {
         let packet_id = frame.header.packet_id;
         if self.store.contains(&packet_id) {
-            return false;
+            return Ok(false);
         }
+        self.make_room_for_dest(frame);
+        let bundle = self.bundle_from_frame(frame, priority, source_hint);
+        let ops = [
+            StoreOp::InsertBundle(bundle),
+            StoreOp::MarkSeen { packet_id, now },
+        ];
+        if self.store.apply_atomic(&ops)? {
+            self.stats.stored += 1;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
 
-        // Per-destination quota: evict the least valuable bundles already
-        // queued for this recipient before admitting a new one.
+    /// Materialise the stored-bundle row for one frame, including the absolute
+    /// expiry every node agrees on instead of restarting the clock per relay.
+    fn bundle_from_frame(
+        &self,
+        frame: &Frame,
+        priority: u8,
+        source_hint: DestHint,
+    ) -> StoredBundle {
+        StoredBundle {
+            packet_id: frame.header.packet_id,
+            dest_hint: frame.header.dest_hint,
+            source_hint,
+            packet_type: frame.header.packet_type.as_u8(),
+            ttl: frame.header.ttl,
+            max_hops: frame.header.ttl.saturating_add(frame.header.hop_count),
+            hop_count: frame.header.hop_count,
+            priority,
+            status: BundleStatus::Pending.code(),
+            custody: false,
+            raw_frame: frame.encode(),
+            expires_at: frame
+                .header
+                .created_at
+                .saturating_add(self.config.max_bundle_age_secs),
+            created_at: frame.header.created_at,
+        }
+    }
+
+    /// Per-destination quota: evict the least valuable bundles already queued
+    /// for this recipient before admitting a new one.
+    fn make_room_for_dest(&mut self, frame: &Frame) {
         let frame_bytes = frame.size();
         let dest = frame.header.dest_hint;
         if frame_bytes <= self.config.max_bytes_per_dest
@@ -396,28 +487,6 @@ impl Router {
                 guard += 1;
             }
         }
-
-        let bundle = StoredBundle {
-            packet_id,
-            dest_hint: frame.header.dest_hint,
-            source_hint,
-            packet_type: frame.header.packet_type.as_u8(),
-            ttl: frame.header.ttl,
-            max_hops: frame.header.ttl.saturating_add(frame.header.hop_count),
-            hop_count: frame.header.hop_count,
-            priority,
-            status: BundleStatus::Pending.code(),
-            custody: false,
-            raw_frame: frame.encode(),
-            // Absolute expiry, so every node agrees on the bundle lifetime
-            // instead of restarting the clock at each relay.
-            expires_at: frame
-                .header
-                .created_at
-                .saturating_add(self.config.max_bundle_age_secs),
-            created_at: frame.header.created_at,
-        };
-        matches!(self.store.insert(bundle), Ok(true))
     }
 
     /// Process one complete outer frame with an unknown previous hop.
@@ -446,7 +515,12 @@ impl Router {
         // never poison duplicate suppression for a later valid frame.
         if frame.is_expired(now, self.config.max_bundle_age_secs) {
             self.stats.dropped += 1;
-            self.log_tx(packet_id, peer_hint, TransmissionAction::Dropped, now);
+            if self
+                .log_tx(packet_id, peer_hint, TransmissionAction::Dropped, now)
+                .is_err()
+            {
+                return IngestOutcome::StorageFailure { packet_id };
+            }
             return IngestOutcome::Dropped {
                 packet_id,
                 reason: DropReason::Expired,
@@ -458,29 +532,45 @@ impl Router {
                 Ok(receipt) if receipt.verify() => receipt,
                 _ => {
                     self.stats.dropped += 1;
-                    self.log_tx(packet_id, peer_hint, TransmissionAction::Dropped, now);
+                    if self
+                        .log_tx(packet_id, peer_hint, TransmissionAction::Dropped, now)
+                        .is_err()
+                    {
+                        return IngestOutcome::StorageFailure { packet_id };
+                    }
                     return IngestOutcome::Dropped {
                         packet_id,
                         reason: DropReason::BadFrame,
                     };
                 }
             };
-            if !self.store.mark_seen(&packet_id, now) {
-                self.stats.duplicates += 1;
-                return IngestOutcome::Duplicate { packet_id };
-            }
-            self.store.set_custody(&receipt.packet_id, true);
-            self.store
-                .set_status(&receipt.packet_id, BundleStatus::InTransit.code());
-            self.log_tx(
-                receipt.packet_id,
-                peer_hint,
-                TransmissionAction::CustodyAccepted,
-                now,
-            );
-            return IngestOutcome::Custody {
-                packet_id: receipt.packet_id,
-                custodian: receipt.custodian.ed25519,
+            let ops = [
+                StoreOp::MarkSeen { packet_id, now },
+                StoreOp::SetCustody {
+                    packet_id: receipt.packet_id,
+                    custody: true,
+                },
+                StoreOp::SetStatus {
+                    packet_id: receipt.packet_id,
+                    status: BundleStatus::InTransit.code(),
+                },
+                StoreOp::LogTransmission(self.tx_entry(
+                    receipt.packet_id,
+                    peer_hint,
+                    TransmissionAction::CustodyAccepted,
+                    now,
+                )),
+            ];
+            return match self.store.apply_atomic(&ops) {
+                Ok(true) => IngestOutcome::Custody {
+                    packet_id: receipt.packet_id,
+                    custodian: receipt.custodian.ed25519,
+                },
+                Ok(false) => {
+                    self.stats.duplicates += 1;
+                    IngestOutcome::Duplicate { packet_id }
+                }
+                Err(_) => IngestOutcome::StorageFailure { packet_id },
             };
         }
 
@@ -489,7 +579,12 @@ impl Router {
                 Ok(envelope) => envelope,
                 Err(_) => {
                     self.stats.dropped += 1;
-                    self.log_tx(packet_id, peer_hint, TransmissionAction::Dropped, now);
+                    if self
+                        .log_tx(packet_id, peer_hint, TransmissionAction::Dropped, now)
+                        .is_err()
+                    {
+                        return IngestOutcome::StorageFailure { packet_id };
+                    }
                     return IngestOutcome::Dropped {
                         packet_id,
                         reason: DropReason::BadFrame,
@@ -507,22 +602,79 @@ impl Router {
                     // A destination commits a seen ID only after the sealed
                     // envelope has authenticated. Malformed, forged or expired
                     // frames with the same ID never suppress this valid one.
-                    if !self.store.mark_seen(&packet_id, now) {
-                        self.stats.duplicates += 1;
-                        return IngestOutcome::Duplicate { packet_id };
+                    // The seen ID, bundle status, accountability record,
+                    // plaintext history row (or receipt confirmation) and any
+                    // outbound receipt share one transaction: a crash or
+                    // storage error can neither lose the message while
+                    // acknowledging it nor hide it from the UI after a
+                    // partial commit.
+                    let mut ops = vec![
+                        StoreOp::MarkSeen { packet_id, now },
+                        StoreOp::SetStatus {
+                            packet_id,
+                            status: BundleStatus::Delivered.code(),
+                        },
+                        StoreOp::LogTransmission(self.tx_entry(
+                            packet_id,
+                            peer_hint,
+                            TransmissionAction::Received,
+                            now,
+                        )),
+                    ];
+                    if message.content_type == CONTENT_TEXT {
+                        let our_ed = self.identity.public().ed25519;
+                        ops.push(StoreOp::InsertMessage(MessageRecord {
+                            msg_id: packet_id.0,
+                            conv_id: conversation_id(&our_ed, &message.sender.ed25519),
+                            sender_id: message.sender.ed25519,
+                            peer_id: message.sender.ed25519,
+                            body: String::from_utf8_lossy(&message.body).into_owned(),
+                            created_at: now,
+                        }));
+                    } else if message.content_type == CONTENT_RECEIPT && message.body.len() == 16 {
+                        let mut ack = [0u8; 16];
+                        ack.copy_from_slice(&message.body[..16]);
+                        ops.push(StoreOp::ConfirmMessage(ack));
                     }
-                    self.stats.delivered += 1;
-                    self.store
-                        .set_status(&packet_id, BundleStatus::Delivered.code());
-                    self.log_tx(packet_id, peer_hint, TransmissionAction::Received, now);
-                    if frame.header.flags.contains(Flags::REQUIRES_ACK) {
-                        self.queue_receipt(&message.sender, packet_id, now);
+                    if frame.header.flags.contains(Flags::REQUIRES_ACK)
+                        && message.content_type != CONTENT_RECEIPT
+                    {
+                        if let Some(receipt_frame) =
+                            self.receipt_frame(&message.sender, packet_id, now)
+                        {
+                            let receipt_id = receipt_frame.header.packet_id;
+                            let origin = self.identity.dest_hint();
+                            ops.push(StoreOp::StoreBundle(self.bundle_from_frame(
+                                &receipt_frame,
+                                100,
+                                origin,
+                            )));
+                            ops.push(StoreOp::MarkSeen {
+                                packet_id: receipt_id,
+                                now,
+                            });
+                        }
                     }
-                    IngestOutcome::Delivered { packet_id, message }
+                    match self.store.apply_atomic(&ops) {
+                        Ok(true) => {
+                            self.stats.delivered += 1;
+                            IngestOutcome::Delivered { packet_id, message }
+                        }
+                        Ok(false) => {
+                            self.stats.duplicates += 1;
+                            IngestOutcome::Duplicate { packet_id }
+                        }
+                        Err(_) => IngestOutcome::StorageFailure { packet_id },
+                    }
                 }
                 Err(_) => {
                     self.stats.dropped += 1;
-                    self.log_tx(packet_id, peer_hint, TransmissionAction::Dropped, now);
+                    if self
+                        .log_tx(packet_id, peer_hint, TransmissionAction::Dropped, now)
+                        .is_err()
+                    {
+                        return IngestOutcome::StorageFailure { packet_id };
+                    }
                     IngestOutcome::Dropped {
                         packet_id,
                         reason: DropReason::BadFrame,
@@ -541,7 +693,12 @@ impl Router {
 
         let Some(forwarded) = frame.forward() else {
             self.stats.dropped += 1;
-            self.log_tx(packet_id, peer_hint, TransmissionAction::Dropped, now);
+            if self
+                .log_tx(packet_id, peer_hint, TransmissionAction::Dropped, now)
+                .is_err()
+            {
+                return IngestOutcome::StorageFailure { packet_id };
+            }
             return IngestOutcome::Dropped {
                 packet_id,
                 reason: DropReason::TtlExhausted,
@@ -549,26 +706,39 @@ impl Router {
         };
 
         let priority = BundlePriority::from_flags(forwarded.header.flags).code();
-        if self.insert_bundle(&forwarded, priority, peer_hint) {
-            self.note_relay_seen(packet_id, now);
-            self.stats.stored += 1;
-            self.log_tx(packet_id, peer_hint, TransmissionAction::Received, now);
-            IngestOutcome::Stored { packet_id }
-        } else {
-            self.stats.duplicates += 1;
-            IngestOutcome::Duplicate { packet_id }
+        self.make_room_for_dest(&forwarded);
+        let bundle = self.bundle_from_frame(&forwarded, priority, peer_hint);
+        let ops = [
+            StoreOp::InsertBundle(bundle),
+            StoreOp::LogTransmission(self.tx_entry(
+                packet_id,
+                peer_hint,
+                TransmissionAction::Received,
+                now,
+            )),
+        ];
+        match self.store.apply_atomic(&ops) {
+            Ok(true) => {
+                self.note_relay_seen(packet_id, now);
+                self.stats.stored += 1;
+                IngestOutcome::Stored { packet_id }
+            }
+            Ok(false) => {
+                self.stats.duplicates += 1;
+                IngestOutcome::Duplicate { packet_id }
+            }
+            Err(_) => IngestOutcome::StorageFailure { packet_id },
         }
     }
 
-    /// Append a signed accountability record. The signature covers the bundle,
-    /// peer, action and timestamp, giving non-repudiation of local handling.
-    fn log_tx(
-        &mut self,
+    /// Build the signed accountability record for one handling event.
+    fn tx_entry(
+        &self,
         packet_id: PacketId,
         peer_hint: DestHint,
         action: TransmissionAction,
         now: u64,
-    ) {
+    ) -> TransmissionEntry {
         let log_id = PacketId::derive(
             b"mesh/txlog",
             &[
@@ -585,15 +755,28 @@ impl Router {
         material.push(action.code());
         material.extend_from_slice(&now.to_be_bytes());
         let signature = self.identity.sign(&material).to_vec();
-        let entry = TransmissionEntry {
+        TransmissionEntry {
             log_id: log_id.0,
             packet_id,
             peer_hint,
             action: action.code(),
             timestamp: now,
             signature,
-        };
-        let _ = self.store.log_transmission(&entry);
+        }
+    }
+
+    /// Append a signed accountability record and propagate storage failure.
+    fn log_tx(
+        &mut self,
+        packet_id: PacketId,
+        peer_hint: DestHint,
+        action: TransmissionAction,
+        now: u64,
+    ) -> Result<(), StoreError> {
+        self.store.apply_atomic(&[StoreOp::LogTransmission(
+            self.tx_entry(packet_id, peer_hint, action, now),
+        )])?;
+        Ok(())
     }
 
     /// Bloom filter of authenticated/local IDs this node has finished with
@@ -624,10 +807,10 @@ impl Router {
         peer: &SyncSummary,
         now: u64,
         limit: usize,
-    ) -> Vec<Vec<u8>> {
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
         let cap = limit.min(self.config.max_frames_per_sync);
         if cap == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         let contact = {
@@ -641,108 +824,113 @@ impl Router {
             .limiters
             .remove(&peer_hint)
             .unwrap_or_else(|| LinkLimiter::per_minute(self.config.frames_per_minute));
-        let mut sent = HashSet::new();
-        let mut out = Vec::with_capacity(cap);
-        let mut blocked: Vec<StoredBundle> = Vec::new();
-        let mut blocked_ids: HashSet<PacketId> = HashSet::new();
+        // Always restore the bucket, even if a storage error aborts the offer:
+        // losing it would hand the peer a free fresh burst on the next contact.
+        let result = (|| -> Result<Vec<Vec<u8>>, StoreError> {
+            let mut sent = HashSet::new();
+            let mut out = Vec::with_capacity(cap);
+            let mut blocked: Vec<StoredBundle> = Vec::new();
+            let mut blocked_ids: HashSet<PacketId> = HashSet::new();
 
-        let fresh_quota = (cap / 4).max(1);
-        let neighbors = self.store.neighbors();
+            let fresh_quota = (cap / 4).max(1);
+            let neighbors = self.store.neighbors();
 
-        // Strategy scores the candidate set once; the loop below only spends
-        // link budget on bundles the policy actually admits.
-        let newest = self.store.newest(now, cap.saturating_mul(4));
-        let mut fresh: Vec<(f32, StoredBundle)> = newest
-            .into_iter()
-            .filter_map(|bundle| {
-                self.strategy
-                    .decide(&bundle, peer_hint, &neighbors)
-                    .map(|decision| (decision.score, bundle))
-            })
-            .collect();
-        fresh.sort_by(|a, b| {
-            b.0.partial_cmp(&a.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.1.created_at.cmp(&b.1.created_at))
-        });
-        for (_, bundle) in fresh {
-            if out.len() >= fresh_quota {
-                break;
-            }
-            if !self.admit(&bundle, peer_hint, &neighbors) {
-                continue;
-            }
-            if peer.bloom.may_contain(&bundle.packet_id) {
-                if blocked_ids.insert(bundle.packet_id) {
-                    blocked.push(bundle);
+            // Strategy scores the candidate set once; the loop below only spends
+            // link budget on bundles the policy actually admits.
+            let newest = self.store.newest(now, cap.saturating_mul(4));
+            let mut fresh: Vec<(f32, StoredBundle)> = newest
+                .into_iter()
+                .filter_map(|bundle| {
+                    self.strategy
+                        .decide(&bundle, peer_hint, &neighbors)
+                        .map(|decision| (decision.score, bundle))
+                })
+                .collect();
+            fresh.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.created_at.cmp(&b.1.created_at))
+            });
+            for (_, bundle) in fresh {
+                if out.len() >= fresh_quota {
+                    break;
                 }
-                continue;
-            }
-            if !limiter.try_take(now) {
-                break;
-            }
-            self.emit(bundle, &mut out, &mut sent, peer_hint, now);
-        }
-
-        let due_raw = self.store.due(now, cap.saturating_mul(8));
-        let mut due: Vec<(f32, u8, StoredBundle)> = due_raw
-            .into_iter()
-            .filter_map(|bundle| {
-                self.strategy
-                    .decide(&bundle, peer_hint, &neighbors)
-                    .map(|decision| {
-                        (
-                            decision.score,
-                            effective_priority(bundle.priority, bundle.created_at, now),
-                            bundle,
-                        )
-                    })
-            })
-            .collect();
-        due.sort_by(|a, b| {
-            b.0.partial_cmp(&a.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.created_at.cmp(&b.2.created_at))
-        });
-        for (_, _, bundle) in due {
-            if out.len() >= cap {
-                break;
-            }
-            if sent.contains(&bundle.packet_id) {
-                continue;
-            }
-            if !self.admit(&bundle, peer_hint, &neighbors) {
-                continue;
-            }
-            if peer.bloom.may_contain(&bundle.packet_id) {
-                if blocked_ids.insert(bundle.packet_id) {
-                    blocked.push(bundle);
+                if !self.admit(&bundle, peer_hint, &neighbors) {
+                    continue;
                 }
-                continue;
+                if peer.bloom.may_contain(&bundle.packet_id) {
+                    if blocked_ids.insert(bundle.packet_id) {
+                        blocked.push(bundle);
+                    }
+                    continue;
+                }
+                if !limiter.try_take(now) {
+                    break;
+                }
+                self.emit(bundle, &mut out, &mut sent, peer_hint, now)?;
             }
-            if !limiter.try_take(now) {
-                break;
-            }
-            self.emit(bundle, &mut out, &mut sent, peer_hint, now);
-        }
 
-        // Deterministic probe: the epoch rotates which blocked bundle gets
-        // re-sent, so a false positive cannot hide a message forever. It runs
-        // on a fraction of contacts because most Bloom hits are true positives.
-        if out.len() < cap && !blocked.is_empty() && contact % PROBE_EVERY_CONTACTS == 0 {
-            let index = (now / PROBE_EPOCH_SECS) as usize % blocked.len();
-            let bundle = blocked.swap_remove(index);
-            if !sent.contains(&bundle.packet_id)
-                && self.admit(&bundle, peer_hint, &neighbors)
-                && limiter.try_take(now)
-            {
-                self.emit(bundle, &mut out, &mut sent, peer_hint, now);
+            let due_raw = self.store.due(now, cap.saturating_mul(8));
+            let mut due: Vec<(f32, u8, StoredBundle)> = due_raw
+                .into_iter()
+                .filter_map(|bundle| {
+                    self.strategy
+                        .decide(&bundle, peer_hint, &neighbors)
+                        .map(|decision| {
+                            (
+                                decision.score,
+                                effective_priority(bundle.priority, bundle.created_at, now),
+                                bundle,
+                            )
+                        })
+                })
+                .collect();
+            due.sort_by(|a, b| {
+                b.0.partial_cmp(&a.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.created_at.cmp(&b.2.created_at))
+            });
+            for (_, _, bundle) in due {
+                if out.len() >= cap {
+                    break;
+                }
+                if sent.contains(&bundle.packet_id) {
+                    continue;
+                }
+                if !self.admit(&bundle, peer_hint, &neighbors) {
+                    continue;
+                }
+                if peer.bloom.may_contain(&bundle.packet_id) {
+                    if blocked_ids.insert(bundle.packet_id) {
+                        blocked.push(bundle);
+                    }
+                    continue;
+                }
+                if !limiter.try_take(now) {
+                    break;
+                }
+                self.emit(bundle, &mut out, &mut sent, peer_hint, now)?;
             }
-        }
+
+            // Deterministic probe: the epoch rotates which blocked bundle gets
+            // re-sent, so a false positive cannot hide a message forever. It runs
+            // on a fraction of contacts because most Bloom hits are true positives.
+            if out.len() < cap && !blocked.is_empty() && contact % PROBE_EVERY_CONTACTS == 0 {
+                let index = (now / PROBE_EPOCH_SECS) as usize % blocked.len();
+                let bundle = blocked.swap_remove(index);
+                if !sent.contains(&bundle.packet_id)
+                    && self.admit(&bundle, peer_hint, &neighbors)
+                    && limiter.try_take(now)
+                {
+                    self.emit(bundle, &mut out, &mut sent, peer_hint, now)?;
+                }
+            }
+            Ok(out)
+        })();
 
         self.limiters.insert(peer_hint, limiter);
-        out
+        result
     }
 
     fn emit(
@@ -752,13 +940,35 @@ impl Router {
         sent: &mut HashSet<PacketId>,
         peer_hint: DestHint,
         now: u64,
-    ) {
-        if sent.insert(bundle.packet_id) {
-            self.stats.frames_out += 1;
-            self.stats.bytes_out += bundle.raw_frame.len() as u64;
-            self.log_tx(bundle.packet_id, peer_hint, TransmissionAction::Sent, now);
-            self.note_emitted(&bundle, peer_hint);
-            out.push(bundle.raw_frame);
+    ) -> Result<(), StoreError> {
+        if !sent.insert(bundle.packet_id) {
+            return Ok(());
+        }
+        let ops = [
+            StoreOp::SetStatus {
+                packet_id: bundle.packet_id,
+                status: BundleStatus::InTransit.code(),
+            },
+            StoreOp::LogTransmission(self.tx_entry(
+                bundle.packet_id,
+                peer_hint,
+                TransmissionAction::Sent,
+                now,
+            )),
+        ];
+        match self.store.apply_atomic(&ops) {
+            Ok(_) => {
+                self.stats.frames_out += 1;
+                self.stats.bytes_out += bundle.raw_frame.len() as u64;
+                self.note_emitted(&bundle, peer_hint);
+                out.push(bundle.raw_frame);
+                Ok(())
+            }
+            Err(err) => {
+                // No frame was emitted, so release the duplicate-guard slot.
+                sent.remove(&bundle.packet_id);
+                Err(err)
+            }
         }
     }
 
@@ -795,30 +1005,47 @@ impl Router {
     /// drops, but must not wait for the next anti-entropy exchange: delaying
     /// them until the periodic Bloom sync made delivery ticks appear tens of
     /// seconds after the destination had already received the message.
-    pub fn take_receipts_for(&mut self, peer_hint: DestHint, now: u64) -> Vec<Vec<u8>> {
+    pub fn take_receipts_for(
+        &mut self,
+        peer_hint: DestHint,
+        now: u64,
+    ) -> Result<Vec<Vec<u8>>, StoreError> {
         let mut out = Vec::new();
         for bundle in self.store.due(now, 64) {
             if bundle.packet_type != PacketType::Receipt.as_u8() || bundle.dest_hint != peer_hint {
                 continue;
             }
+            let ops = [
+                StoreOp::SetStatus {
+                    packet_id: bundle.packet_id,
+                    status: BundleStatus::InTransit.code(),
+                },
+                StoreOp::LogTransmission(self.tx_entry(
+                    bundle.packet_id,
+                    peer_hint,
+                    TransmissionAction::Sent,
+                    now,
+                )),
+            ];
+            self.store.apply_atomic(&ops)?;
             self.stats.frames_out += 1;
             self.stats.bytes_out += bundle.raw_frame.len() as u64;
-            self.log_tx(bundle.packet_id, peer_hint, TransmissionAction::Sent, now);
             self.note_emitted(&bundle, peer_hint);
             out.push(bundle.raw_frame);
         }
-        out
+        Ok(out)
     }
 
-    fn queue_receipt(&mut self, sender: &PublicIdentity, ack_for: PacketId, now: u64) {
-        // Derive the receipt ID from the acked packet and our own hint: one
-        // receipt per acked packet, and reproducible in simulation.
+    /// Seal a receipt for `ack_for` to `sender`, deriving its ID from the
+    /// acked packet and our own hint: one receipt per acked packet, and
+    /// reproducible in simulation.
+    fn receipt_frame(&self, sender: &PublicIdentity, ack_for: PacketId, now: u64) -> Option<Frame> {
         let packet_id = PacketId::derive(
             b"mesh-receipt",
             &[ack_for.as_bytes(), &self.identity.dest_hint().0[..]],
         );
         let dest_hint = sender.dest_hint();
-        let frame = match seal(
+        let envelope = seal(
             &self.identity,
             sender,
             packet_id,
@@ -827,22 +1054,26 @@ impl Router {
             CONTENT_RECEIPT,
             ack_for.as_bytes(),
             now,
-        ) {
-            Ok(envelope) => Frame::new(
-                PacketType::Receipt,
-                Flags::default(),
-                self.config.default_ttl,
-                dest_hint,
-                packet_id,
-                now,
-                envelope.encode(),
-            ),
-            Err(_) => return,
-        };
-        if let Ok(frame) = frame {
-            self.store_frame(&frame, now, 100);
-        }
+        )
+        .ok()?;
+        Frame::new(
+            PacketType::Receipt,
+            Flags::default(),
+            self.config.default_ttl,
+            dest_hint,
+            packet_id,
+            now,
+            envelope.encode(),
+        )
+        .ok()
     }
+}
+
+/// Stable per-peer conversation id, sorted so both directions land in one
+/// thread on every device.
+fn conversation_id(a: &[u8; 32], b: &[u8; 32]) -> [u8; 16] {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    PacketId::derive(b"mesh/conversation", &[lo, hi]).0
 }
 
 #[derive(Debug, Error)]
@@ -883,7 +1114,9 @@ mod tests {
 
     fn drain(from: &mut Router, to: &mut Router, now: u64) -> Vec<IngestOutcome> {
         let summary = to.sync_summary();
-        let frames = from.frames_for_peer(to.identity.dest_hint(), &summary, now, 64);
+        let frames = from
+            .frames_for_peer(to.identity.dest_hint(), &summary, now, 64)
+            .unwrap();
         frames.iter().map(|frame| to.ingest(frame, now)).collect()
     }
 
@@ -894,7 +1127,7 @@ mod tests {
         let frame = alice
             .compose_direct(&bob.identity.public(), b"hello", 1_000, 7, false)
             .unwrap();
-        assert!(alice.store_frame(&frame, 1_000, 50));
+        assert!(alice.store_frame(&frame, 1_000, 50).unwrap());
 
         let outcomes = drain(&mut alice, &mut bob, 1_000);
         assert_eq!(outcomes.len(), 1);
@@ -916,7 +1149,7 @@ mod tests {
         let frame = alice
             .compose_direct(&carol.identity.public(), b"multi-hop", 1_000, 7, false)
             .unwrap();
-        alice.store_frame(&frame, 1_000, 50);
+        alice.store_frame(&frame, 1_000, 50).unwrap();
 
         let hop1 = drain(&mut alice, &mut relay, 1_000);
         assert!(matches!(hop1[0], IngestOutcome::Stored { .. }));
@@ -937,7 +1170,7 @@ mod tests {
         let frame = alice
             .compose_direct(&carol.identity.public(), b"ttl", 1_000, 2, false)
             .unwrap();
-        alice.store_frame(&frame, 1_000, 50);
+        alice.store_frame(&frame, 1_000, 50).unwrap();
 
         drain(&mut alice, &mut relay, 1_000);
         let stored = relay.store.due(1_000, 10);
@@ -956,12 +1189,14 @@ mod tests {
         let frame = alice
             .compose_direct(&carol.identity.public(), b"ttl", 1_000, 1, false)
             .unwrap();
-        alice.store_frame(&frame, 1_000, 50);
+        alice.store_frame(&frame, 1_000, 50).unwrap();
         drain(&mut alice, &mut relay, 1_000);
         assert_eq!(relay.store.due(1_000, 10)[0].ttl, 0);
 
         let summary = dave.sync_summary();
-        let frames = relay.frames_for_peer(dave.identity.dest_hint(), &summary, 1_000, 64);
+        let frames = relay
+            .frames_for_peer(dave.identity.dest_hint(), &summary, 1_000, 64)
+            .unwrap();
         match dave.ingest(&frames[0], 1_000) {
             IngestOutcome::Dropped { reason, .. } => assert_eq!(reason, DropReason::TtlExhausted),
             other => panic!("expected ttl exhaustion, got {other:?}"),
@@ -979,11 +1214,13 @@ mod tests {
             .compose_direct(&carol.identity.public(), b"ttl", 1_000, 1, false)
             .unwrap();
         let packet_id = frame.header.packet_id;
-        alice.store_frame(&frame, 1_000, 50);
+        alice.store_frame(&frame, 1_000, 50).unwrap();
         drain(&mut alice, &mut relay, 1_000);
 
         let summary = dave.sync_summary();
-        let frames = relay.frames_for_peer(dave.identity.dest_hint(), &summary, 1_000, 64);
+        let frames = relay
+            .frames_for_peer(dave.identity.dest_hint(), &summary, 1_000, 64)
+            .unwrap();
         assert!(matches!(
             dave.ingest(&frames[0], 1_000),
             IngestOutcome::Dropped { .. }
@@ -1174,7 +1411,7 @@ mod tests {
         let frame = alice
             .compose_direct(&bob.identity.public(), b"once", 1_000, 7, false)
             .unwrap();
-        alice.store_frame(&frame, 1_000, 50);
+        alice.store_frame(&frame, 1_000, 50).unwrap();
         let encoded = frame.encode();
 
         assert!(matches!(
@@ -1204,18 +1441,30 @@ mod tests {
             let frame = alice
                 .compose_direct(&bob.identity.public(), b"x", 1_000 + n, 7, false)
                 .unwrap();
-            alice.store_frame(&frame, 1_000, 50);
+            alice.store_frame(&frame, 1_000, 50).unwrap();
         }
 
         let summary = bob.sync_summary();
         let hint = bob.identity.dest_hint();
-        assert_eq!(alice.frames_for_peer(hint, &summary, 1_000, 64).len(), 3);
+        assert_eq!(
+            alice
+                .frames_for_peer(hint, &summary, 1_000, 64)
+                .unwrap()
+                .len(),
+            3
+        );
         assert!(
-            alice.frames_for_peer(hint, &summary, 1_000, 64).is_empty(),
+            alice
+                .frames_for_peer(hint, &summary, 1_000, 64)
+                .unwrap()
+                .is_empty(),
             "a drained bucket must not refill within the same instant"
         );
         assert_eq!(
-            alice.frames_for_peer(hint, &summary, 1_060, 64).len(),
+            alice
+                .frames_for_peer(hint, &summary, 1_060, 64)
+                .unwrap()
+                .len(),
             3,
             "one minute refills the whole bucket"
         );
@@ -1229,7 +1478,7 @@ mod tests {
             let frame = alice
                 .compose_direct(&bob.identity.public(), b"x", 1_000 + n, 7, false)
                 .unwrap();
-            alice.store_frame(&frame, 1_000, 50);
+            alice.store_frame(&frame, 1_000, 50).unwrap();
         }
 
         // Pretend Bob already holds both IDs, so every candidate is blocked.
@@ -1242,13 +1491,17 @@ mod tests {
 
         let mut first = Vec::new();
         for _ in 0..PROBE_EVERY_CONTACTS {
-            first.extend(alice.frames_for_peer(hint, &summary, 0, 64));
+            first.extend(alice.frames_for_peer(hint, &summary, 0, 64).unwrap());
         }
         assert_eq!(first.len(), 1, "probe only on every Nth contact");
 
         let mut second = Vec::new();
         for _ in 0..PROBE_EVERY_CONTACTS {
-            second.extend(alice.frames_for_peer(hint, &summary, PROBE_EPOCH_SECS, 64));
+            second.extend(
+                alice
+                    .frames_for_peer(hint, &summary, PROBE_EPOCH_SECS, 64)
+                    .unwrap(),
+            );
         }
         assert_eq!(second.len(), 1);
         assert_ne!(
@@ -1278,7 +1531,7 @@ mod tests {
         let frame = alice
             .compose_direct(&bob.identity.public(), b"ack me", 1_000, 7, true)
             .unwrap();
-        alice.store_frame(&frame, 1_000, 50);
+        alice.store_frame(&frame, 1_000, 50).unwrap();
         drain(&mut alice, &mut bob, 1_000);
 
         assert_eq!(bob.store.len(), 1);

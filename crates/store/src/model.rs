@@ -101,6 +101,52 @@ pub struct NeighborRecord {
     pub delivery_predictability: f32,
 }
 
+/// One locally persisted conversation message. The body is plaintext and lives
+/// only inside the encrypted database; the relay bundle stays sealed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageRecord {
+    pub msg_id: [u8; 16],
+    pub conv_id: [u8; 16],
+    pub sender_id: [u8; 32],
+    pub peer_id: [u8; 32],
+    pub body: String,
+    pub created_at: u64,
+}
+
+/// One durable mutation inside an authenticated-delivery transaction.
+///
+/// [`StoreOp::InsertBundle`] and [`StoreOp::MarkSeen`] are conflict gates: if
+/// either finds an existing row the whole batch is rolled back and
+/// [`BundleStore::apply_atomic`] reports `false`. Every other operation is
+/// idempotent (or updates only if the row exists) so a retried transaction is
+/// safe. A storage error rolls the entire batch back and is returned to the
+/// caller instead of being swallowed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoreOp {
+    /// Insert a bundle, treating an existing packet ID as a duplicate conflict.
+    InsertBundle(StoredBundle),
+    /// Insert a bundle if absent without failing on an existing row.
+    StoreBundle(StoredBundle),
+    /// Commit an authenticated or locally originated packet ID. Existing ID is
+    /// a duplicate conflict.
+    MarkSeen {
+        packet_id: PacketId,
+        now: u64,
+    },
+    SetStatus {
+        packet_id: PacketId,
+        status: u8,
+    },
+    SetCustody {
+        packet_id: PacketId,
+        custody: bool,
+    },
+    LogTransmission(TransmissionEntry),
+    InsertMessage(MessageRecord),
+    /// Mark an outgoing message as acknowledged by its recipient.
+    ConfirmMessage([u8; 16]),
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
@@ -191,6 +237,16 @@ pub trait BundleStore: Send {
         rssi: i32,
         now: u64,
     ) -> Result<f32, StoreError>;
+
+    /// Atomically apply a batch of durable mutations.
+    ///
+    /// Returns `Ok(true)` when the whole batch committed, `Ok(false)` when a
+    /// conflict gate (`InsertBundle` or `MarkSeen`) found an existing row (in
+    /// which case nothing in the batch is applied), and `Err` on storage
+    /// failure (again with the whole batch rolled back). The SQLite backend
+    /// wraps the batch in one transaction, so a crash before commit leaves no
+    /// partial delivery, receipt, message or accountability record behind.
+    fn apply_atomic(&mut self, ops: &[StoreOp]) -> Result<bool, StoreError>;
 
     fn neighbors(&self) -> Vec<NeighborRecord>;
 }

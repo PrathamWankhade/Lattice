@@ -26,13 +26,13 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use mesh_crypto::identity::{Identity, PublicIdentity};
+use mesh_crypto::identity::{verify as verify_signature, Identity, PublicIdentity};
 use mesh_crypto::presence::PresenceBeacon;
 use mesh_crypto::provision::{
     self, factory_tag_for, network_id_for, open_grant, seal_grant, Enrollment, ProvisionAck,
     ProvisionGrant, ProvisionInvite, ProvisionedPeer, TRUST_PROVISIONED, TRUST_TOFU,
 };
-use mesh_crypto::sealed::{CONTENT_RECEIPT, CONTENT_TEXT};
+use mesh_crypto::sealed::CONTENT_RECEIPT;
 use mesh_dtn::convergence::{ConvergenceManager, LinkKind};
 use mesh_dtn::duty::{self, DutyInput};
 use mesh_dtn::router::{Router, RouterConfig};
@@ -41,10 +41,12 @@ use mesh_protocol::fragment::{fragment, FragmentRequest, Reassembler};
 use mesh_protocol::ids::{DestHint, PacketId, PeerId};
 use mesh_protocol::packet::{Flags, Frame, PacketType};
 use mesh_protocol::sync::SyncSummary;
-use mesh_store::model::BundleStore;
+use mesh_store::model::{BundleStore, MessageRecord, StoreError};
 use mesh_store::sqlite::SqliteStore;
 
-// 12-byte scan-response payload: dest_hint(8) + session nonce(4).
+// 12-byte scan-response payload. Every byte is an ephemeral, rotating token
+// derived with BLAKE3 from the identity hint, a per-process nonce, and the
+// current advertising epoch; no stable routing hint is exposed over the air.
 // The 128-bit service UUID already travels in the primary advertising packet,
 // so keeping the service data at 12 bytes leaves room inside the 31-byte
 // legacy advertising limit (1 len + 1 type + 16 UUID + 12 payload = 30).
@@ -53,10 +55,9 @@ const ADV_LEN: u32 = 12;
 /// avoid a connect storm, short enough that a single failed GATT attempt does
 /// not park the link for a whole minute.
 const SCAN_COOLDOWN_MS: u64 = 8_000;
-/// Advertising identity rotates every five minutes. The stable routing hint
-/// stays in the payload so bundles still resolve; only the tie-breaker tag
-/// changes, which stops a passive scanner from tracking a node by a constant
-/// service-data fingerprint.
+/// Advertising identity rotates every five minutes. Both the tie-breaker and
+/// dedupe token are derived in the same epoch, so two sightings within an
+/// epoch can be correlated for link arbitration but rotate together after it.
 const ADV_EPOCH_MS: u64 = 5 * 60 * 1_000;
 const MAX_NICKNAME: usize = 255;
 
@@ -76,8 +77,10 @@ struct NodeInner {
     pending_grants: HashMap<[u8; 16], PendingGrant>,
     /// Convergence layers available to this node.
     convergence: ConvergenceManager,
-    /// Map a BLE address to the peer's advertised routing hint.
-    addr_hints: HashMap<String, DestHint>,
+    /// RSSI of the most recent scan sighting for each link address. Used to
+    /// update the encounter model once a signed presence beacon reveals the
+    /// real peer identity (no placeholder peer rows keyed by advertising data).
+    link_rssi: HashMap<String, i32>,
 }
 
 /// A grant this device issued, waiting for the node to acknowledge it.
@@ -112,6 +115,28 @@ pub struct MeshNode {
 
 // ── helpers ──
 
+/// Run an FFI body behind a panic boundary. Unwinding must never cross the C
+/// ABI; a panic is converted into the export's fail-closed error value instead.
+fn ffi_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(_) => default,
+    }
+}
+
+/// Acquire the node mutex, failing closed if a previous panic poisoned it.
+/// A poisoned lock is never silently recovered: `NodeInner` may hold partially
+/// updated state, so every subsequent call returns its error default until the
+/// node is explicitly torn down and reopened.
+macro_rules! lock_or_fail {
+    ($node:expr, $default:expr) => {
+        match $node.inner.lock() {
+            Ok(guard) => guard,
+            Err(_) => return $default,
+        }
+    };
+}
+
 /// Copy `buf` into the caller's buffer, honouring `*out_len` as capacity.
 ///
 /// Always writes the required length back. Returns `true` when the payload fit
@@ -120,8 +145,12 @@ unsafe fn write_out(buf: &[u8], out_buf: *mut u8, out_len: *mut u32) -> bool {
     if out_len.is_null() {
         return false;
     }
+    let Ok(needed) = u32::try_from(buf.len()) else {
+        *out_len = u32::MAX;
+        return false;
+    };
     let capacity = *out_len as usize;
-    *out_len = buf.len() as u32;
+    *out_len = needed;
     if buf.is_empty() {
         return true;
     }
@@ -130,6 +159,14 @@ unsafe fn write_out(buf: &[u8], out_buf: *mut u8, out_len: *mut u32) -> bool {
     }
     std::ptr::copy_nonoverlapping(buf.as_ptr(), out_buf, buf.len());
     true
+}
+
+/// Zero the caller's output length (when present) and return an error code.
+fn fail_out(out_len: *mut u32, code: i32) -> i32 {
+    if !out_len.is_null() {
+        unsafe { *out_len = 0 };
+    }
+    code
 }
 
 fn serialize_frames(frames: &[Vec<u8>]) -> Vec<u8> {
@@ -194,16 +231,95 @@ fn conversation_id(a: &[u8; 32], b: &[u8; 32]) -> [u8; 16] {
     PacketId::derive(b"mesh/conversation", &[lo, hi]).0
 }
 
-unsafe fn slice_from(ptr: *const u8, len: u32) -> &'static [u8] {
-    if ptr.is_null() || len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(ptr, len as usize)
+/// Upper bound on any input buffer borrowed across the FFI boundary. Covers a
+/// full reassembled message plus headroom, and stops a bogus `u32` length from
+/// turning a null/short caller allocation into an out-of-bounds read.
+const MAX_FFI_INPUT_BYTES: usize = 8 * 1024 * 1024;
+/// Paths, nicknames and model strings are far smaller than payload buffers.
+const MAX_FFI_STRING_BYTES: usize = 64 * 1024;
+
+/// Borrow caller-owned bytes for the duration of one export call.
+///
+/// A zero length is valid even with a null pointer. A non-zero length requires
+/// a non-null pointer, a size within [`MAX_FFI_INPUT_BYTES`], and an address
+/// range that cannot wrap `usize`.
+unsafe fn slice_from<'a>(ptr: *const u8, len: u32) -> Option<&'a [u8]> {
+    let len = len as usize;
+    if len > MAX_FFI_INPUT_BYTES {
+        return None;
     }
+    if len == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() || (ptr as usize).checked_add(len).is_none() {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(ptr, len))
 }
 
-unsafe fn str_from(ptr: *const u8, len: u32) -> Option<&'static str> {
-    std::str::from_utf8(slice_from(ptr, len)).ok()
+unsafe fn str_from<'a>(ptr: *const u8, len: u32) -> Option<&'a str> {
+    if len as usize > MAX_FFI_STRING_BYTES {
+        return None;
+    }
+    std::str::from_utf8(slice_from(ptr, len)?).ok()
+}
+
+/// Reassembly quota identity for a BLE link. The link address is only a
+/// transport-local handle; hashing it domain-separated keeps the quota key
+/// stable for one connection without mixing link addresses with Ed25519 peer
+/// IDs, and without ever persisting it.
+fn link_peer_id(peer_addr: &str) -> PeerId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"mesh/link-peer");
+    hasher.update(peer_addr.as_bytes());
+    let digest = hasher.finalize();
+    let mut id = [0u8; 32];
+    id.copy_from_slice(digest.as_bytes());
+    PeerId(id)
+}
+
+/// Rotating 12-byte advertisement token: `BLAKE3("mesh/adv-ephemeral-v2" ||
+/// dest_hint || process_nonce || epoch)`. It reveals neither the stable hint
+/// nor the public key, stays stable within one epoch so duplicate links can be
+/// arbitrated, and changes every epoch and process restart.
+fn advertising_token(identity: &Identity, nonce: u32, epoch: u64) -> [u8; 12] {
+    let hint = identity.dest_hint();
+    let digest = PacketId::derive(
+        b"mesh/adv-ephemeral-v2",
+        &[&hint.0, &nonce.to_be_bytes(), &epoch.to_be_bytes()],
+    );
+    let mut token = [0u8; 12];
+    token.copy_from_slice(&digest.0[..12]);
+    token
+}
+
+/// Canonical bytes signed for a profile revision. The encoding is
+/// length-prefixed and big-endian so the Kotlin side can build the exact same
+/// message without any JSON canonicalisation pitfalls.
+fn profile_signing_message(
+    revision: u64,
+    display_name: &[u8],
+    about: &[u8],
+    photo: &[u8],
+) -> Option<Vec<u8>> {
+    // Revision 0 is reserved for legacy unsigned profile envelopes.
+    if revision == 0 {
+        return None;
+    }
+    let name_len = u32::try_from(display_name.len()).ok()?;
+    let about_len = u32::try_from(about.len()).ok()?;
+    let photo_len = u32::try_from(photo.len()).ok()?;
+    let mut message =
+        Vec::with_capacity(15 + 8 + 12 + display_name.len() + about.len() + photo.len());
+    message.extend_from_slice(b"mesh/profile/v1");
+    message.extend_from_slice(&revision.to_be_bytes());
+    message.extend_from_slice(&name_len.to_be_bytes());
+    message.extend_from_slice(display_name);
+    message.extend_from_slice(&about_len.to_be_bytes());
+    message.extend_from_slice(about);
+    message.extend_from_slice(&photo_len.to_be_bytes());
+    message.extend_from_slice(photo);
+    Some(message)
 }
 
 // ── C ABI exports ──
@@ -219,23 +335,23 @@ pub extern "C" fn onebit_mesh_node_open_with_key(
     nickname: *const u8,
     nickname_len: u32,
 ) -> *mut MeshNode {
-    let db_path = match unsafe { str_from(db_path, db_path_len) } {
-        Some(s) => s,
-        None => return std::ptr::null_mut(),
-    };
-    if key.is_null() || key_len != 32 {
-        return std::ptr::null_mut();
-    }
-    let mut db_key = [0u8; 32];
-    unsafe {
-        std::ptr::copy_nonoverlapping(key, db_key.as_mut_ptr(), 32);
-    }
-    let nickname = match unsafe { str_from(nickname, nickname_len) } {
-        Some(s) => s,
-        None => return std::ptr::null_mut(),
-    };
-    let _ = nickname;
-    open_node(db_path, &db_key, None)
+    ffi_guard(std::ptr::null_mut(), || {
+        let db_path = match unsafe { str_from(db_path, db_path_len) } {
+            Some(s) => s,
+            None => return std::ptr::null_mut(),
+        };
+        if key.is_null() || key_len != 32 {
+            return std::ptr::null_mut();
+        }
+        let mut db_key = [0u8; 32];
+        unsafe {
+            std::ptr::copy_nonoverlapping(key, db_key.as_mut_ptr(), 32);
+        }
+        if unsafe { str_from(nickname, nickname_len) }.is_none() {
+            return std::ptr::null_mut();
+        }
+        open_node(db_path, &db_key, None)
+    })
 }
 
 /// Open an encrypted node with a 256-bit raw key and explicit identity seeds.
@@ -254,32 +370,32 @@ pub extern "C" fn onebit_mesh_node_open_with_seeds(
     ed_seed: *const u8,
     x_seed: *const u8,
 ) -> *mut MeshNode {
-    let db_path = match unsafe { str_from(db_path, db_path_len) } {
-        Some(s) => s,
-        None => return std::ptr::null_mut(),
-    };
-    if key.is_null() || key_len != 32 {
-        return std::ptr::null_mut();
-    }
-    let mut db_key = [0u8; 32];
-    unsafe {
-        std::ptr::copy_nonoverlapping(key, db_key.as_mut_ptr(), 32);
-    }
-    let nickname = match unsafe { str_from(nickname, nickname_len) } {
-        Some(s) => s,
-        None => return std::ptr::null_mut(),
-    };
-    let _ = nickname;
-    if ed_seed.is_null() || x_seed.is_null() {
-        return std::ptr::null_mut();
-    }
-    let mut ed = [0u8; 32];
-    let mut x = [0u8; 32];
-    unsafe {
-        std::ptr::copy_nonoverlapping(ed_seed, ed.as_mut_ptr(), 32);
-        std::ptr::copy_nonoverlapping(x_seed, x.as_mut_ptr(), 32);
-    }
-    open_node(db_path, &db_key, Some((ed, x)))
+    ffi_guard(std::ptr::null_mut(), || {
+        let db_path = match unsafe { str_from(db_path, db_path_len) } {
+            Some(s) => s,
+            None => return std::ptr::null_mut(),
+        };
+        if key.is_null() || key_len != 32 {
+            return std::ptr::null_mut();
+        }
+        let mut db_key = [0u8; 32];
+        unsafe {
+            std::ptr::copy_nonoverlapping(key, db_key.as_mut_ptr(), 32);
+        }
+        if unsafe { str_from(nickname, nickname_len) }.is_none() {
+            return std::ptr::null_mut();
+        }
+        if ed_seed.is_null() || x_seed.is_null() {
+            return std::ptr::null_mut();
+        }
+        let mut ed = [0u8; 32];
+        let mut x = [0u8; 32];
+        unsafe {
+            std::ptr::copy_nonoverlapping(ed_seed, ed.as_mut_ptr(), 32);
+            std::ptr::copy_nonoverlapping(x_seed, x.as_mut_ptr(), 32);
+        }
+        open_node(db_path, &db_key, Some((ed, x)))
+    })
 }
 
 fn open_node(
@@ -353,7 +469,9 @@ fn open_node(
         },
     };
     let nonce = rand::random::<u32>();
-    let _ = store.store_nonce(nonce);
+    if store.store_nonce(nonce).is_err() {
+        return std::ptr::null_mut();
+    }
 
     let router_identity = {
         let (ed_seed, x_seed) = identity.seeds();
@@ -376,7 +494,10 @@ fn open_node(
     // reclaim them. A threshold of a hundred times the current seconds clock
     // separates the two scales unambiguously.
     let cutoff = now_secs().saturating_mul(100);
-    let stale = second_store.drop_bundles_created_after(cutoff);
+    let stale = match second_store.drop_bundles_created_after(cutoff) {
+        Ok(n) => n,
+        Err(_) => return std::ptr::null_mut(),
+    };
     if stale > 0 {
         eprintln!("onebit-ffi: dropped {stale} bundles with a millisecond clock");
     }
@@ -386,11 +507,29 @@ fn open_node(
     // this device's own beacon. Purge them once and forget any peer row that
     // was created for our own identity.
     let self_ed = identity.public().ed25519;
-    let purged = second_store.purge_packet_type(PacketType::Presence.as_u8());
+    let purged = match second_store.purge_packet_type(PacketType::Presence.as_u8()) {
+        Ok(n) => n,
+        Err(_) => return std::ptr::null_mut(),
+    };
     if purged > 0 {
         eprintln!("onebit-ffi: purged {purged} stored presence beacons");
     }
-    let self_peer = second_store.delete_peer(&self_ed);
+
+    // Older builds also stored passive scan encounters as synthetic peer rows
+    // keyed by the 8-byte hint repeated four times with no X25519 key. Those
+    // rows carry no authenticated identity; remove them now that encounters
+    // are recorded only against peers revealed by signed presence beacons.
+    let placeholders = match second_store.purge_placeholder_peers() {
+        Ok(n) => n,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    if placeholders > 0 {
+        eprintln!("onebit-ffi: purged {placeholders} placeholder peer rows");
+    }
+    let self_peer = match second_store.delete_peer(&self_ed) {
+        Ok(n) => n,
+        Err(_) => return std::ptr::null_mut(),
+    };
     if self_peer > 0 {
         eprintln!("onebit-ffi: removed this device's own peer row");
     }
@@ -408,39 +547,30 @@ fn open_node(
             provision_events: Vec::new(),
             pending_grants: HashMap::new(),
             convergence: ConvergenceManager::default(),
-            addr_hints: HashMap::new(),
+            link_rssi: HashMap::new(),
         }),
     }))
 }
 
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_advertising_payload_len() -> u32 {
-    ADV_LEN
+    ffi_guard(0, || ADV_LEN)
 }
 
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_advertising_payload(node: *const MeshNode, out: *mut u8) {
-    if node.is_null() || out.is_null() {
-        return;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let out_buf = unsafe { std::slice::from_raw_parts_mut(out, ADV_LEN as usize) };
-    out_buf[..8].copy_from_slice(&inner.identity.dest_hint().0);
-
-    // Rotating tie-breaker. The routing hint stays stable so bundles still
-    // resolve, but the 4-byte tag changes every epoch. A passive scanner can no
-    // longer follow one device by a constant service-data fingerprint.
-    let epoch = now_ms() / ADV_EPOCH_MS;
-    let tag = PacketId::derive(
-        b"mesh/adv-epoch",
-        &[
-            &inner.identity.dest_hint().0,
-            &inner.nonce.to_be_bytes(),
-            &epoch.to_be_bytes(),
-        ],
-    );
-    out_buf[8..12].copy_from_slice(&tag.0[..4]);
+    ffi_guard((), || {
+        if node.is_null() || out.is_null() {
+            return;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, ());
+        let token = advertising_token(&inner.identity, inner.nonce, now_ms() / ADV_EPOCH_MS);
+        // SAFETY: the Kotlin caller allocates ADV_LEN bytes before invoking this
+        // function (advertising_payload_len returns the same constant).
+        let out_buf = unsafe { std::slice::from_raw_parts_mut(out, ADV_LEN as usize) };
+        out_buf.copy_from_slice(&token);
+    })
 }
 
 #[no_mangle]
@@ -452,49 +582,41 @@ pub extern "C" fn onebit_mesh_node_on_scan_result(
     adv_data: *const u8,
     adv_data_len: u32,
 ) -> i32 {
-    if node.is_null() {
-        return 0;
-    }
-    let node = unsafe { &*node };
-    let peer_addr = match unsafe { str_from(peer_addr, peer_addr_len) } {
-        Some(s) => s,
-        None => return 0,
-    };
-    let adv_data = unsafe { slice_from(adv_data, adv_data_len) };
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return 0;
+        }
+        let node = unsafe { &*node };
+        let peer_addr = match unsafe { str_from(peer_addr, peer_addr_len) } {
+            Some(s) => s,
+            None => return 0,
+        };
+        let adv_data = match unsafe { slice_from(adv_data, adv_data_len) } {
+            Some(data) => data,
+            None => return 0,
+        };
 
-    let mut inner = node.inner.lock().unwrap();
-    let now = now_ms();
+        // The advertisement payload is an opaque rotating token. Link-local
+        // encounters are recorded only after a signed presence beacon reveals the
+        // real peer identity, so scanning never creates placeholder peers keyed
+        // by over-the-air identifiers.
+        let mut inner = lock_or_fail!(node, -1);
+        let now = now_ms();
 
-    if adv_data.len() < ADV_LEN as usize {
-        return 0; // IgnoreCooldown
-    }
-
-    // Learn the peer's routing hint and feed the PRoPHET neighbour model even
-    // when we skip the connection (for example during scan cooldown). The
-    // synthesised 32-byte key is deterministic from the hint, which is all the
-    // sealed-sender relay can know before a handshake reveals the public key.
-    let hint_bytes: [u8; 8] = adv_data[..8].try_into().expect("8-byte hint");
-    let hint = DestHint(hint_bytes);
-    inner.addr_hints.insert(peer_addr.to_string(), hint);
-    let mut peer_key = [0u8; 32];
-    for chunk in peer_key.chunks_exact_mut(8) {
-        chunk.copy_from_slice(&hint_bytes);
-    }
-    // The peer table is a wall-clock table: `last_seen_at` is compared against
-    // `System.currentTimeMillis()` on the Android side, so it stays in
-    // milliseconds and must not be mixed with the DTN clock.
-    let _ = inner
-        .store
-        .record_encounter(&peer_key, &hint_bytes, rssi, now);
-
-    if let Some(&last) = inner.cooldowns.get(peer_addr) {
-        if now.saturating_sub(last) < SCAN_COOLDOWN_MS {
+        if adv_data.len() < ADV_LEN as usize {
             return 0; // IgnoreCooldown
         }
-    }
+        inner.link_rssi.insert(peer_addr.to_string(), rssi);
 
-    inner.cooldowns.insert(peer_addr.to_string(), now);
-    2 // InitiateConnection
+        if let Some(&last) = inner.cooldowns.get(peer_addr) {
+            if now.saturating_sub(last) < SCAN_COOLDOWN_MS {
+                return 0; // IgnoreCooldown
+            }
+        }
+
+        inner.cooldowns.insert(peer_addr.to_string(), now);
+        2 // InitiateConnection
+    })
 }
 
 #[no_mangle]
@@ -506,60 +628,65 @@ pub extern "C" fn onebit_mesh_node_on_peer_connected(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let peer_addr = match unsafe { str_from(peer_addr, peer_addr_len) } {
-        Some(s) => s,
-        None => return -1,
-    };
-
-    let inner = node.inner.lock().unwrap();
-    let now = now_secs();
-
-    let summary = inner.router.sync_summary();
-    let encoded = summary.encode();
-    // usable_mtu is the ATT payload limit; leave room for the 40-byte frame
-    // header so each BloomSync fragment fits one BLE write.
-    let budget = (usable_mtu as usize)
-        .saturating_sub(mesh_protocol::HEADER_LEN)
-        .max(32);
-
-    let packet_id = PacketId::derive(
-        b"mesh-sync",
-        &[inner.identity.dest_hint().0.as_ref(), peer_addr.as_bytes()],
-    );
-    let dest_hint = DestHint::broadcast();
-
-    let frags = match fragment(packet_id, &encoded, budget) {
-        Ok(frags) => frags,
-        Err(_) => {
-            unsafe { *out_buf_len = 0 };
-            return 0;
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
         }
-    };
+        let node = unsafe { &*node };
+        let peer_addr = match unsafe { str_from(peer_addr, peer_addr_len) } {
+            Some(s) => s,
+            None => return -1,
+        };
 
-    let mut frames = Vec::with_capacity(frags.len());
-    for frag in frags {
-        if let Ok(frame) = Frame::new(
-            PacketType::BloomSync,
-            Flags::default(),
-            mesh_protocol::MAX_HOP,
-            dest_hint,
-            packet_id,
-            now,
-            frag,
-        ) {
-            frames.push(frame.encode());
+        let inner = lock_or_fail!(node, -1);
+        let now = now_secs();
+
+        let summary = inner.router.sync_summary();
+        let encoded = summary.encode();
+        // usable_mtu is the ATT payload limit; leave room for the 40-byte frame
+        // header so each BloomSync fragment fits one BLE write.
+        let budget = (usable_mtu as usize)
+            .saturating_sub(mesh_protocol::HEADER_LEN)
+            .max(32);
+
+        let packet_id = PacketId::derive(
+            b"mesh-sync",
+            &[
+                &inner.nonce.to_be_bytes(),
+                peer_addr.as_bytes(),
+                &now.to_be_bytes(),
+            ],
+        );
+        let dest_hint = DestHint::broadcast();
+
+        let frags = match fragment(packet_id, &encoded, budget) {
+            Ok(frags) => frags,
+            Err(_) => {
+                return fail_out(out_buf_len, 0);
+            }
+        };
+
+        let mut frames = Vec::with_capacity(frags.len());
+        for frag in frags {
+            if let Ok(frame) = Frame::new(
+                PacketType::BloomSync,
+                Flags::default(),
+                mesh_protocol::MAX_HOP,
+                dest_hint,
+                packet_id,
+                now,
+                frag,
+            ) {
+                frames.push(frame.encode());
+            }
         }
-    }
 
-    let buf = serialize_frames(&frames);
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        let buf = serialize_frames(&frames);
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 #[no_mangle]
@@ -568,30 +695,40 @@ pub extern "C" fn onebit_mesh_node_on_peer_disconnected(
     peer_addr: *const u8,
     peer_addr_len: u32,
 ) {
-    if node.is_null() {
-        return;
-    }
-    let node = unsafe { &*node };
-    let peer_addr = match unsafe { str_from(peer_addr, peer_addr_len) } {
-        Some(s) => s,
-        None => return,
-    };
+    ffi_guard((), || {
+        if node.is_null() {
+            return;
+        }
+        let node = unsafe { &*node };
+        let peer_addr = match unsafe { str_from(peer_addr, peer_addr_len) } {
+            Some(s) => s,
+            None => return,
+        };
 
-    let mut inner = node.inner.lock().unwrap();
-    inner.cooldowns.remove(peer_addr);
+        let mut inner = lock_or_fail!(node, ());
+        inner.cooldowns.remove(peer_addr);
+        inner.link_rssi.remove(peer_addr);
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_tick_gc(node: *const MeshNode) -> u32 {
-    if node.is_null() {
-        return 0;
-    }
-    let node = unsafe { &*node };
-    let mut inner = node.inner.lock().unwrap();
-    let now = now_secs();
-    inner.router.maintenance(now);
-    inner.last_gc = now;
-    inner.store.evict_to_cap(100 * 1024 * 1024).unwrap_or(0) as u32
+    ffi_guard(0, || {
+        if node.is_null() {
+            return 0;
+        }
+        let node = unsafe { &*node };
+        let mut inner = lock_or_fail!(node, 0);
+        let now = now_secs();
+        inner.router.maintenance(now);
+        inner.last_gc = now;
+        // `u32::MAX` is the FFI sentinel for an eviction failure (0 means nothing
+        // was eligible); Android logs it rather than treating it as a count.
+        match inner.store.evict_to_cap(100 * 1024 * 1024) {
+            Ok(evicted) => evicted as u32,
+            Err(_) => u32::MAX,
+        }
+    })
 }
 
 /// `max_payload` is the largest frame payload the link can carry in one BLE
@@ -611,127 +748,143 @@ pub extern "C" fn onebit_mesh_node_send_direct_message(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-
-    let ed_arr: [u8; 32] = match unsafe { slice_from(recipient_ed, recipient_ed_len) }.try_into() {
-        Ok(a) => a,
-        Err(_) => return -1,
-    };
-    let mut x_arr: [u8; 32] = match unsafe { slice_from(recipient_x, recipient_x_len) }.try_into() {
-        Ok(a) => a,
-        Err(_) => return -1,
-    };
-    let body = unsafe { slice_from(body, body_len) };
-
-    let mut inner = node.inner.lock().unwrap();
-
-    // Prefer the X25519 key learned from a verified presence beacon over the
-    // one the UI handed us. A freshly scanned peer can still be represented by
-    // a placeholder row with an all-zero key, and sealing to that would produce
-    // a message the recipient can never open.
-    for (peer_id, _hint, x_pub, _nick, _trust, _seen) in inner.store.get_all_peers() {
-        if peer_id.len() == 32
-            && peer_id == ed_arr
-            && x_pub.len() == 32
-            && x_pub.iter().any(|b| *b != 0)
-        {
-            x_arr.copy_from_slice(&x_pub);
-            break;
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
         }
-    }
-    if x_arr.iter().all(|b| *b == 0) {
-        return -3; // No usable X25519 key for this recipient yet.
-    }
+        let node = unsafe { &*node };
 
-    let recipient = PublicIdentity {
-        ed25519: ed_arr,
-        x25519: x_arr,
-    };
-    // The UUIDv7 timestamp field is a millisecond clock, while the frame
-    // header and the sealed envelope carry the DTN clock (seconds).
-    let packet_id = PacketId::new_v7(now_ms);
-    let now_s = now_ms / 1_000;
+        let ed_arr: [u8; 32] = match unsafe { slice_from(recipient_ed, recipient_ed_len) }
+            .and_then(|s| s.try_into().ok())
+        {
+            Some(a) => a,
+            None => return -1,
+        };
+        let mut x_arr: [u8; 32] = match unsafe { slice_from(recipient_x, recipient_x_len) }
+            .and_then(|s| s.try_into().ok())
+        {
+            Some(a) => a,
+            None => return -1,
+        };
+        let body = match unsafe { slice_from(body, body_len) } {
+            Some(data) => data,
+            None => return -1,
+        };
 
-    let frame = match inner.router.compose_direct_with_id(
-        &recipient,
-        body,
-        packet_id,
-        now_s,
-        mesh_protocol::MAX_HOP,
-        true,
-    ) {
-        Ok(f) => f,
-        Err(_) => return -1,
-    };
+        let mut inner = lock_or_fail!(node, -1);
 
-    if inner.router.store_local_frame(&frame, now_s, 50) {
-        // Keep a plaintext copy for the thread UI. The relay bundle is sealed
-        // to the recipient, so after a restart it cannot reconstruct what we
-        // wrote; the messages table is the only place that knows the body.
+        // Prefer the X25519 key learned from a verified presence beacon over the
+        // one the UI handed us. A freshly scanned peer can still be represented by
+        // a placeholder row with an all-zero key, and sealing to that would produce
+        // a message the recipient can never open.
+        match inner.store.get_all_peers() {
+            Ok(peers) => {
+                for (peer_id, _hint, x_pub, _nick, _trust, _seen) in peers {
+                    if peer_id.len() == 32
+                        && peer_id == ed_arr
+                        && x_pub.len() == 32
+                        && x_pub.iter().any(|b| *b != 0)
+                    {
+                        x_arr.copy_from_slice(&x_pub);
+                        break;
+                    }
+                }
+            }
+            Err(_) => return -1,
+        }
+        if x_arr.iter().all(|b| *b == 0) {
+            return -3; // No usable X25519 key for this recipient yet.
+        }
+
+        let recipient = PublicIdentity {
+            ed25519: ed_arr,
+            x25519: x_arr,
+        };
+        // The UUIDv7 timestamp field is a millisecond clock, while the frame
+        // header and the sealed envelope carry the DTN clock (seconds).
+        let packet_id = PacketId::new_v7(now_ms);
+        let now_s = now_ms / 1_000;
+
+        let frame = match inner.router.compose_direct_with_id(
+            &recipient,
+            body,
+            packet_id,
+            now_s,
+            mesh_protocol::MAX_HOP,
+            true,
+        ) {
+            Ok(f) => f,
+            Err(_) => return -1,
+        };
+
+        // Queue the sealed bundle, record the packet ID, and keep a plaintext copy
+        // for the thread UI in one transaction. The relay bundle is sealed to the
+        // recipient, so after a restart it cannot reconstruct what we wrote; the
+        // messages table is the only place that knows the body. If any part fails,
+        // nothing is committed and no frame is sent.
         let our_ed = inner.identity.public().ed25519;
         let conv = conversation_id(&our_ed, &recipient.ed25519);
-        let text = String::from_utf8_lossy(body);
-        let _ = inner.store.insert_message(
-            &conv,
-            &packet_id.0,
-            &our_ed,
-            &recipient.ed25519,
-            &text,
-            now_s,
-        );
-
-        // Rich chat payloads (photo thumbnails, location cards) are far larger
-        // than one BLE write. Split the sealed envelope into link-sized
-        // fragments wrapped in IS_FRAGMENT frames so the peer can rebuild the
-        // exact original frame before routing. Small messages keep the single
-        // unfragmented frame older builds expect.
-        let budget = (max_payload as usize).max(32);
-        let encoded = frame.encode();
-        let frames: Vec<Vec<u8>> =
-            if max_payload == 0 || encoded.len() <= mesh_protocol::HEADER_LEN + budget {
-                vec![encoded]
-            } else {
-                match fragment(packet_id, &frame.payload, budget) {
-                    Ok(parts) => {
-                        let mut out = Vec::with_capacity(parts.len());
-                        let mut ok = true;
-                        for part in parts {
-                            match Frame::new(
-                                PacketType::Direct,
-                                frame.header.flags.with(Flags::IS_FRAGMENT),
-                                frame.header.ttl,
-                                frame.header.dest_hint,
-                                packet_id,
-                                frame.header.created_at,
-                                part,
-                            ) {
-                                Ok(frag_frame) => out.push(frag_frame.encode()),
-                                Err(_) => {
-                                    ok = false;
-                                    break;
+        let record = MessageRecord {
+            msg_id: packet_id.0,
+            conv_id: conv,
+            sender_id: our_ed,
+            peer_id: recipient.ed25519,
+            body: String::from_utf8_lossy(body).into_owned(),
+            created_at: now_s,
+        };
+        match inner.router.store_local_message(&frame, now_s, 50, record) {
+            Ok(true) => {
+                // Rich chat payloads (photo thumbnails, location cards) are far larger
+                // than one BLE write. Split the sealed envelope into link-sized
+                // fragments wrapped in IS_FRAGMENT frames so the peer can rebuild the
+                // exact original frame before routing. Small messages keep the single
+                // unfragmented frame older builds expect.
+                let budget = (max_payload as usize).max(32);
+                let encoded = frame.encode();
+                let frames: Vec<Vec<u8>> =
+                    if max_payload == 0 || encoded.len() <= mesh_protocol::HEADER_LEN + budget {
+                        vec![encoded]
+                    } else {
+                        match fragment(packet_id, &frame.payload, budget) {
+                            Ok(parts) => {
+                                let mut out = Vec::with_capacity(parts.len());
+                                let mut ok = true;
+                                for part in parts {
+                                    match Frame::new(
+                                        PacketType::Direct,
+                                        frame.header.flags.with(Flags::IS_FRAGMENT),
+                                        frame.header.ttl,
+                                        frame.header.dest_hint,
+                                        packet_id,
+                                        frame.header.created_at,
+                                        part,
+                                    ) {
+                                        Ok(frag_frame) => out.push(frag_frame.encode()),
+                                        Err(_) => {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ok {
+                                    out
+                                } else {
+                                    vec![frame.encode()]
                                 }
                             }
+                            Err(_) => vec![frame.encode()],
                         }
-                        if ok {
-                            out
-                        } else {
-                            vec![frame.encode()]
-                        }
-                    }
-                    Err(_) => vec![frame.encode()],
+                    };
+                let buf = serialize_frames(&frames);
+                unsafe {
+                    write_out(&buf, out_buf, out_buf_len);
                 }
-            };
-        let buf = serialize_frames(&frames);
-        unsafe {
-            write_out(&buf, out_buf, out_buf_len);
+                0
+            }
+            Ok(false) => fail_out(out_buf_len, 0),
+            Err(_) => fail_out(out_buf_len, -1),
         }
-    } else {
-        unsafe { *out_buf_len = 0 };
-    }
-    0
+    })
 }
 
 /// Process incoming bytes from a peer, then return any outbound frames
@@ -746,227 +899,252 @@ pub extern "C" fn onebit_mesh_node_on_bytes_received(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let peer_addr_str = match unsafe { str_from(peer_addr, peer_addr_len) } {
-        Some(s) => s,
-        None => return -1,
-    };
-    let data = unsafe { slice_from(data, data_len) };
-
-    let mut inner = node.inner.lock().unwrap();
-    // Two clocks: the wall clock drives the link-local provisioning handshake
-    // and the peer table, the DTN clock drives routing, expiry and reassembly.
-    let now = now_ms();
-    let now_s = now_secs();
-    let mut out_frames = Vec::new();
-
-    let frame = Frame::decode(data).ok();
-    let is_provisioning = frame
-        .as_ref()
-        .map(|f| f.header.packet_type == PacketType::Provisioning)
-        .unwrap_or(false);
-    // Presence beacons are a link-local announcement, exactly like the
-    // provisioning handshake. They are verified here and never enter the DTN
-    // queue: routing a broadcast beacon as a bundle made every relay store a
-    // copy, and a node even stored its own beacon when a peer echoed it back.
-    let is_presence = frame
-        .as_ref()
-        .map(|f| f.header.packet_type == PacketType::Presence)
-        .unwrap_or(false);
-
-    if is_presence {
-        if let Some(frame) = frame.as_ref() {
-            if !frame.header.flags.contains(Flags::IS_FRAGMENT) {
-                if let Ok((sender, nickname, timestamp_ms)) = PresenceBeacon::verify_and_decode(
-                    &frame.payload,
-                    frame.header.packet_id,
-                    frame.header.dest_hint,
-                    frame.header.packet_type.as_u8(),
-                ) {
-                    let self_ed = inner.identity.public().ed25519;
-                    if sender.ed25519 != self_ed {
-                        let hint = DestHint::of(&PeerId(sender.ed25519));
-                        inner.addr_hints.insert(peer_addr_str.to_string(), hint);
-                        let _ = inner.store.upsert_peer(
-                            &sender.ed25519,
-                            &hint.0,
-                            &sender.x25519,
-                            &nickname,
-                            TRUST_TOFU,
-                            timestamp_ms,
-                        );
-                    }
-                }
-            }
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
         }
-    } else if is_provisioning {
-        // Provisioning is a link-local handshake, not a routed bundle: the
-        // frame never enters the DTN store and is never relayed.
-        if let Some(frame) = frame.as_ref() {
-            let payload = if frame.header.flags.contains(Flags::IS_FRAGMENT) {
-                match inner.reassembler.push(&frame.payload, now_s) {
-                    Ok(Some(complete)) => Some(complete),
-                    Ok(None) => None,
-                    Err(_) => None,
-                }
-            } else {
-                Some(frame.payload.clone())
-            };
-            if let Some(payload) = payload {
-                handle_provision_payload(
-                    &mut inner,
-                    &payload,
-                    frame.header.packet_id,
-                    frame.header.dest_hint,
-                    now,
-                    &mut out_frames,
-                );
-            }
-        }
-    } else {
-        // 0. Reassemble fragmented routed frames (for example a rich chat
-        //    payload split across several BLE writes) before the router sees
-        //    them. BloomSync fragments keep their frame-level handling below.
-        let mut reassembled: Option<Vec<u8>> = None;
-        let mut awaiting_fragments = false;
-        if let Some(frame) = frame.as_ref() {
-            if frame.header.flags.contains(Flags::IS_FRAGMENT)
-                && frame.header.packet_type != PacketType::BloomSync
-            {
-                match inner.reassembler.push(&frame.payload, now_s) {
-                    Ok(Some(complete)) => {
-                        let mut flags = frame.header.flags;
-                        flags.0 &= !Flags::IS_FRAGMENT;
-                        match Frame::new(
-                            frame.header.packet_type,
-                            flags,
-                            frame.header.ttl,
-                            frame.header.dest_hint,
-                            frame.header.packet_id,
-                            frame.header.created_at,
-                            complete,
-                        ) {
-                            Ok(mut full) => {
-                                full.header.hop_count = frame.header.hop_count;
-                                reassembled = Some(full.encode());
-                            }
-                            Err(_) => awaiting_fragments = true,
-                        }
-                    }
-                    _ => awaiting_fragments = true,
-                }
-            }
-        }
-
-        // 1. Ingest the frame into the router (handles dedup, delivery, storage).
-        let outcome = if awaiting_fragments {
-            None
-        } else {
-            Some(
-                inner
-                    .router
-                    .ingest(reassembled.as_deref().unwrap_or(data), now_s),
-            )
+        let node = unsafe { &*node };
+        let peer_addr_str = match unsafe { str_from(peer_addr, peer_addr_len) } {
+            Some(s) => s,
+            None => return -1,
+        };
+        let link_peer = link_peer_id(peer_addr_str);
+        let data = match unsafe { slice_from(data, data_len) } {
+            Some(data) => data,
+            None => return -1,
         };
 
-        // Surface delivered messages (Direct or Receipt) to Kotlin.
-        use mesh_dtn::router::IngestOutcome;
-        match outcome {
-            Some(IngestOutcome::Delivered { packet_id, message }) => {
-                // Persist the plaintext locally so a restart can rebuild the
-                // thread even though the relay bundle is sealed.
-                if message.content_type == CONTENT_TEXT {
-                    let our_ed = inner.identity.public().ed25519;
-                    let conv = conversation_id(&our_ed, &message.sender.ed25519);
-                    let text = String::from_utf8_lossy(&message.body);
-                    let _ = inner.store.insert_message(
-                        &conv,
-                        &packet_id.0,
-                        &message.sender.ed25519,
-                        &message.sender.ed25519,
-                        &text,
-                        now_s,
-                    );
-                } else if message.content_type == CONTENT_RECEIPT && message.body.len() == 16 {
-                    let ack: [u8; 16] = message.body[..16].try_into().expect("16-byte receipt");
-                    inner.store.mark_message_confirmed(&ack);
-                }
-                // Send the acknowledgement immediately on the link that just
-                // delivered the message. Leaving it queued until the next
-                // BloomSync exchange delayed the sender's double tick by up
-                // to 30 seconds even though delivery had already happened.
-                if message.content_type != CONTENT_RECEIPT {
-                    let receipts = inner
-                        .router
-                        .take_receipts_for(message.sender.dest_hint(), now_s);
-                    for raw in receipts {
-                        out_frames.extend(fragment_link_frame(&raw));
+        let mut inner = lock_or_fail!(node, -1);
+        // Two clocks: the wall clock drives the link-local provisioning handshake
+        // and the peer table, the DTN clock drives routing, expiry and reassembly.
+        let now = now_ms();
+        let now_s = now_secs();
+        let mut out_frames = Vec::new();
+
+        let frame = Frame::decode(data).ok();
+        let is_provisioning = frame
+            .as_ref()
+            .map(|f| f.header.packet_type == PacketType::Provisioning)
+            .unwrap_or(false);
+        // Presence beacons are a link-local announcement, exactly like the
+        // provisioning handshake. They are verified here and never enter the DTN
+        // queue: routing a broadcast beacon as a bundle made every relay store a
+        // copy, and a node even stored its own beacon when a peer echoed it back.
+        let is_presence = frame
+            .as_ref()
+            .map(|f| f.header.packet_type == PacketType::Presence)
+            .unwrap_or(false);
+
+        if is_presence {
+            if let Some(frame) = frame.as_ref() {
+                if !frame.header.flags.contains(Flags::IS_FRAGMENT) {
+                    if let Ok((sender, nickname, timestamp_ms)) = PresenceBeacon::verify_and_decode(
+                        &frame.payload,
+                        frame.header.packet_id,
+                        frame.header.dest_hint,
+                        frame.header.packet_type.as_u8(),
+                    ) {
+                        let self_ed = inner.identity.public().ed25519;
+                        if sender.ed25519 != self_ed {
+                            let hint = DestHint::of(&PeerId(sender.ed25519));
+                            if inner
+                                .store
+                                .upsert_peer(
+                                    &sender.ed25519,
+                                    &hint.0,
+                                    &sender.x25519,
+                                    &nickname,
+                                    TRUST_TOFU,
+                                    timestamp_ms,
+                                )
+                                .is_err()
+                            {
+                                return fail_out(out_buf_len, -1);
+                            }
+                            let rssi = inner.link_rssi.remove(peer_addr_str).unwrap_or(0);
+                            if inner
+                                .store
+                                .record_encounter(&sender.ed25519, &hint.0, rssi, timestamp_ms)
+                                .is_err()
+                            {
+                                return fail_out(out_buf_len, -1);
+                            }
+                        }
                     }
                 }
-                let kind = if message.content_type == CONTENT_RECEIPT {
-                    1u8
-                } else {
-                    0u8
-                };
-                inner
-                    .delivered_messages
-                    .push((packet_id, message.sender, message.body, kind));
             }
-            _ => {}
-        }
+        } else if is_provisioning {
+            // Provisioning is a link-local handshake, not a routed bundle: the
+            // frame never enters the DTN store and is never relayed.
+            if let Some(frame) = frame.as_ref() {
+                let payload = if frame.header.flags.contains(Flags::IS_FRAGMENT) {
+                    match inner.reassembler.push(&link_peer, &frame.payload, now_s) {
+                        Ok(Some(complete)) => Some(complete),
+                        Ok(None) => None,
+                        Err(_) => None,
+                    }
+                } else {
+                    Some(frame.payload.clone())
+                };
+                if let Some(payload) = payload {
+                    if handle_provision_payload(
+                        &mut inner,
+                        &payload,
+                        frame.header.packet_id,
+                        frame.header.dest_hint,
+                        now,
+                        &mut out_frames,
+                    )
+                    .is_err()
+                    {
+                        return fail_out(out_buf_len, -1);
+                    }
+                }
+            }
+        } else {
+            // 0. Reassemble fragmented routed frames (for example a rich chat
+            //    payload split across several BLE writes) before the router sees
+            //    them. BloomSync fragments keep their frame-level handling below.
+            let mut reassembled: Option<Vec<u8>> = None;
+            let mut awaiting_fragments = false;
+            if let Some(frame) = frame.as_ref() {
+                if frame.header.flags.contains(Flags::IS_FRAGMENT)
+                    && frame.header.packet_type != PacketType::BloomSync
+                {
+                    match inner.reassembler.push(&link_peer, &frame.payload, now_s) {
+                        Ok(Some(complete)) => {
+                            let mut flags = frame.header.flags;
+                            flags.0 &= !Flags::IS_FRAGMENT;
+                            match Frame::new(
+                                frame.header.packet_type,
+                                flags,
+                                frame.header.ttl,
+                                frame.header.dest_hint,
+                                frame.header.packet_id,
+                                frame.header.created_at,
+                                complete,
+                            ) {
+                                Ok(mut full) => {
+                                    full.header.hop_count = frame.header.hop_count;
+                                    reassembled = Some(full.encode());
+                                }
+                                Err(_) => awaiting_fragments = true,
+                            }
+                        }
+                        _ => awaiting_fragments = true,
+                    }
+                }
+            }
 
-        // 2. If the frame was a BloomSync fragment, reassemble it and respond with
-        //    frames we have that the peer is missing. This is the anti-entropy exchange.
-        let is_bloomsync = frame
-            .as_ref()
-            .map(|f| f.header.packet_type == PacketType::BloomSync)
-            .unwrap_or(false);
-        let fragment_payload = frame.as_ref().map(|f| f.payload.clone());
-        let dest_hint = frame.as_ref().map(|f| f.header.dest_hint);
-        if is_bloomsync {
-            if let Some(payload) = fragment_payload {
-                if let Ok(Some(encoded)) = inner.reassembler.push(&payload, now_s) {
-                    if let Ok(summary) = SyncSummary::decode(&encoded) {
-                        let max_frames = inner.router.config.max_frames_per_sync;
-                        let frames = inner.router.frames_for_peer(
-                            dest_hint.unwrap(),
-                            &summary,
-                            now_s,
-                            max_frames,
-                        );
-                        for raw in frames {
-                            out_frames.extend(fragment_link_frame(&raw));
+            // 1. Ingest the frame into the router (handles dedup, delivery, storage).
+            let outcome = if awaiting_fragments {
+                None
+            } else {
+                Some(
+                    inner
+                        .router
+                        .ingest(reassembled.as_deref().unwrap_or(data), now_s),
+                )
+            };
+
+            // Surface delivered messages (Direct or Receipt) to Kotlin.
+            use mesh_dtn::router::IngestOutcome;
+            match outcome {
+                Some(IngestOutcome::Delivered { packet_id, message }) => {
+                    // The router committed any plaintext history row (or receipt
+                    // confirmation) atomically with delivery and the packet's seen
+                    // ID. Only surface it once that transaction succeeded.
+                    //
+                    // Send the acknowledgement immediately on the link that just
+                    // delivered the message. Leaving it queued until the next
+                    // BloomSync exchange delayed the sender's double tick by up
+                    // to 30 seconds even though delivery had already happened.
+                    if message.content_type != CONTENT_RECEIPT {
+                        match inner
+                            .router
+                            .take_receipts_for(message.sender.dest_hint(), now_s)
+                        {
+                            Ok(receipts) => {
+                                for raw in receipts {
+                                    out_frames.extend(fragment_link_frame(&raw));
+                                }
+                            }
+                            Err(_) => return fail_out(out_buf_len, -1),
+                        }
+                    }
+                    let kind = if message.content_type == CONTENT_RECEIPT {
+                        1u8
+                    } else {
+                        0u8
+                    };
+                    inner
+                        .delivered_messages
+                        .push((packet_id, message.sender, message.body, kind));
+                }
+                Some(IngestOutcome::StorageFailure { .. }) => {
+                    return fail_out(out_buf_len, -1);
+                }
+                _ => {}
+            }
+
+            // 2. If the frame was a BloomSync fragment, reassemble it and respond with
+            //    frames we have that the peer is missing. This is the anti-entropy exchange.
+            let is_bloomsync = frame
+                .as_ref()
+                .map(|f| f.header.packet_type == PacketType::BloomSync)
+                .unwrap_or(false);
+            let fragment_payload = frame.as_ref().map(|f| f.payload.clone());
+            let dest_hint = frame.as_ref().map(|f| f.header.dest_hint);
+            if is_bloomsync {
+                if let Some(payload) = fragment_payload {
+                    if let Ok(Some(encoded)) = inner.reassembler.push(&link_peer, &payload, now_s) {
+                        if let Ok(summary) = SyncSummary::decode(&encoded) {
+                            let max_frames = inner.router.config.max_frames_per_sync;
+                            match inner.router.frames_for_peer(
+                                dest_hint.unwrap_or_else(DestHint::broadcast),
+                                &summary,
+                                now_s,
+                                max_frames,
+                            ) {
+                                Ok(frames) => {
+                                    for raw in frames {
+                                        out_frames.extend(fragment_link_frame(&raw));
+                                    }
+                                }
+                                Err(_) => return fail_out(out_buf_len, -1),
+                            }
                         }
                     }
                 }
             }
         }
-    }
 
-    // 3. Also include any outbound frames the ingest generated (receipts,
-    //    direct messages addressed to us that we should relay, etc.).
-    //    The router stores outbound frames internally; we pull them here.
+        // 3. Also include any outbound frames the ingest generated (receipts,
+        //    direct messages addressed to us that we should relay, etc.).
+        //    The router stores outbound frames internally; we pull them here.
 
-    let buf = serialize_frames(&out_frames);
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        let buf = serialize_frames(&out_frames);
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_free(node: *mut MeshNode) {
-    if !node.is_null() {
-        unsafe { drop(Box::from_raw(node)) };
-    }
+    ffi_guard((), || {
+        if !node.is_null() {
+            unsafe { drop(Box::from_raw(node)) };
+        }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_free_bytes(_ptr: *mut u8, _len: u32) {
-    // No-op: buffers are owned by the Kotlin/JNA caller.
+    ffi_guard((), || {
+        // No-op: buffers are owned by the Kotlin/JNA caller.
+    })
 }
 
 /// Explicitly request frames for a peer based on their SyncSummary.
@@ -984,35 +1162,47 @@ pub extern "C" fn onebit_mesh_node_frames_for_peer(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() || peer_hint.is_null() || summary_bytes.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let peer_hint = match unsafe { slice_from(peer_hint, peer_hint_len) } {
-        s if s.len() == 8 => DestHint(*<&[u8; 8]>::try_from(s).unwrap()),
-        _ => return -1,
-    };
-    let summary_bytes = unsafe { slice_from(summary_bytes, summary_len) };
-    let summary = match SyncSummary::decode(summary_bytes) {
-        Ok(s) => s,
-        Err(_) => return -1,
-    };
+    ffi_guard(-1, || {
+        if node.is_null() || peer_hint.is_null() || summary_bytes.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let peer_hint = match unsafe { slice_from(peer_hint, peer_hint_len) }
+            .and_then(|s| <&[u8; 8]>::try_from(s).ok())
+        {
+            Some(bytes) => DestHint(*bytes),
+            None => return -1,
+        };
+        let summary_bytes = match unsafe { slice_from(summary_bytes, summary_len) } {
+            Some(bytes) => bytes,
+            None => return -1,
+        };
+        let summary = match SyncSummary::decode(summary_bytes) {
+            Ok(s) => s,
+            Err(_) => return -1,
+        };
 
-    let mut inner = node.inner.lock().unwrap();
-    let frames =
-        inner
-            .router
-            .frames_for_peer(peer_hint, &summary, now_ms / 1_000, max_frames as usize);
-    let frames: Vec<Vec<u8>> = frames
-        .iter()
-        .flat_map(|raw| fragment_link_frame(raw))
-        .collect();
+        let mut inner = lock_or_fail!(node, -1);
+        let frames = match inner.router.frames_for_peer(
+            peer_hint,
+            &summary,
+            now_ms / 1_000,
+            max_frames as usize,
+        ) {
+            Ok(frames) => frames,
+            Err(_) => return -1,
+        };
+        let frames: Vec<Vec<u8>> = frames
+            .iter()
+            .flat_map(|raw| fragment_link_frame(raw))
+            .collect();
 
-    let buf = serialize_frames(&frames);
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        let buf = serialize_frames(&frames);
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Drain delivered messages pending pickup by Kotlin.
@@ -1025,26 +1215,28 @@ pub extern "C" fn onebit_mesh_node_take_delivered(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let mut inner = node.inner.lock().unwrap();
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let mut inner = lock_or_fail!(node, -1);
 
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&(inner.delivered_messages.len() as u32).to_le_bytes());
-    for (packet_id, sender, body, kind) in inner.delivered_messages.drain(..) {
-        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        buf.push(kind);
-        buf.extend_from_slice(&body);
-        buf.extend_from_slice(&sender.ed25519);
-        buf.extend_from_slice(packet_id.as_bytes());
-    }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(inner.delivered_messages.len() as u32).to_le_bytes());
+        for (packet_id, sender, body, kind) in inner.delivered_messages.drain(..) {
+            buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            buf.push(kind);
+            buf.extend_from_slice(&body);
+            buf.extend_from_slice(&sender.ed25519);
+            buf.extend_from_slice(packet_id.as_bytes());
+        }
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Load the persisted conversation for the UI, oldest first.
@@ -1060,34 +1252,39 @@ pub extern "C" fn onebit_mesh_node_get_messages(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let limit = limit.clamp(1, 10_000) as usize;
-    let messages = inner.store.get_messages(limit);
-    let our_ed = inner.identity.public().ed25519;
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let limit = limit.clamp(1, 10_000) as usize;
+        let messages = match inner.store.get_messages(limit) {
+            Ok(messages) => messages,
+            Err(_) => return -1,
+        };
+        let our_ed = inner.identity.public().ed25519;
 
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&(messages.len() as u32).to_le_bytes());
-    for (msg_id, sender_id, peer_id, body, status, created_at) in messages {
-        let is_outgoing = sender_id.as_slice() == our_ed.as_slice();
-        buf.extend_from_slice(&msg_id);
-        buf.extend_from_slice(&sender_id);
-        buf.extend_from_slice(&peer_id);
-        buf.push(u8::from(is_outgoing));
-        buf.push(u8::from(status != 0));
-        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        buf.extend_from_slice(body.as_bytes());
-        // The database keeps DTN seconds; the UI renders milliseconds.
-        buf.extend_from_slice(&created_at.saturating_mul(1_000).to_le_bytes());
-    }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(messages.len() as u32).to_le_bytes());
+        for (msg_id, sender_id, peer_id, body, status, created_at) in messages {
+            let is_outgoing = sender_id.as_slice() == our_ed.as_slice();
+            buf.extend_from_slice(&msg_id);
+            buf.extend_from_slice(&sender_id);
+            buf.extend_from_slice(&peer_id);
+            buf.push(u8::from(is_outgoing));
+            buf.push(u8::from(status != 0));
+            buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            buf.extend_from_slice(body.as_bytes());
+            // The database keeps DTN seconds; the UI renders milliseconds.
+            buf.extend_from_slice(&created_at.saturating_mul(1_000).to_le_bytes());
+        }
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Compose a signed Presence beacon frame for broadcast.
@@ -1100,52 +1297,54 @@ pub extern "C" fn onebit_mesh_node_compose_presence_beacon(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let nickname = match unsafe { str_from(nickname, nickname_len) } {
-        Some(s) => s,
-        None => return -1,
-    };
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let nickname = match unsafe { str_from(nickname, nickname_len) } {
+            Some(s) => s,
+            None => return -1,
+        };
 
-    let inner = node.inner.lock().unwrap();
-    // The UUIDv7 timestamp field is a millisecond clock, the beacon payload
-    // carries the wall clock (the peer table stores it verbatim), and the
-    // frame header carries the DTN clock.
-    let packet_id = PacketId::new_v7(now_ms);
-    let dest_hint = DestHint::broadcast();
+        let inner = lock_or_fail!(node, -1);
+        // The UUIDv7 timestamp field is a millisecond clock, the beacon payload
+        // carries the wall clock (the peer table stores it verbatim), and the
+        // frame header carries the DTN clock.
+        let packet_id = PacketId::new_v7(now_ms);
+        let dest_hint = DestHint::broadcast();
 
-    let beacon_bytes = match PresenceBeacon::sign_and_encode(
-        &inner.identity,
-        nickname,
-        packet_id,
-        dest_hint,
-        PacketType::Presence.as_u8(),
-        now_ms,
-    ) {
-        Ok(b) => b,
-        Err(_) => return -1,
-    };
+        let beacon_bytes = match PresenceBeacon::sign_and_encode(
+            &inner.identity,
+            nickname,
+            packet_id,
+            dest_hint,
+            PacketType::Presence.as_u8(),
+            now_ms,
+        ) {
+            Ok(b) => b,
+            Err(_) => return -1,
+        };
 
-    let frame = match Frame::new(
-        PacketType::Presence,
-        Flags::default(),
-        mesh_protocol::MAX_HOP,
-        dest_hint,
-        packet_id,
-        now_ms / 1_000,
-        beacon_bytes,
-    ) {
-        Ok(f) => f,
-        Err(_) => return -1,
-    };
+        let frame = match Frame::new(
+            PacketType::Presence,
+            Flags::default(),
+            mesh_protocol::MAX_HOP,
+            dest_hint,
+            packet_id,
+            now_ms / 1_000,
+            beacon_bytes,
+        ) {
+            Ok(f) => f,
+            Err(_) => return -1,
+        };
 
-    let buf = serialize_frames(&[frame.encode()]);
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        let buf = serialize_frames(&[frame.encode()]);
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Parse and verify a received Presence beacon frame.
@@ -1161,53 +1360,58 @@ pub extern "C" fn onebit_mesh_node_parse_presence_beacon(
     out_nickname_len: *mut u32,
     out_timestamp: *mut u64,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let _node = unsafe { &*node };
-    let frame = unsafe { slice_from(frame_bytes, frame_len) };
-
-    let frame = match Frame::decode(frame) {
-        Ok(f) => f,
-        Err(_) => return -1,
-    };
-
-    if frame.header.packet_type != PacketType::Presence {
-        return -2;
-    }
-
-    let (sender, nickname, timestamp_ms) = match PresenceBeacon::verify_and_decode(
-        &frame.payload,
-        frame.header.packet_id,
-        frame.header.dest_hint,
-        frame.header.packet_type.as_u8(),
-    ) {
-        Ok(r) => r,
-        Err(_) => return -3,
-    };
-
-    if nickname.len() > MAX_NICKNAME {
-        return -4;
-    }
-
-    unsafe {
-        if !out_peer_ed.is_null() {
-            std::ptr::copy_nonoverlapping(sender.ed25519.as_ptr(), out_peer_ed, 32);
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
         }
-        if !out_peer_x.is_null() {
-            std::ptr::copy_nonoverlapping(sender.x25519.as_ptr(), out_peer_x, 32);
+        let _node = unsafe { &*node };
+        let frame = match unsafe { slice_from(frame_bytes, frame_len) } {
+            Some(frame) => frame,
+            None => return -1,
+        };
+
+        let frame = match Frame::decode(frame) {
+            Ok(f) => f,
+            Err(_) => return -1,
+        };
+
+        if frame.header.packet_type != PacketType::Presence {
+            return -2;
         }
-        if !out_nickname.is_null() && !nickname.is_empty() {
-            std::ptr::copy_nonoverlapping(nickname.as_ptr(), out_nickname, nickname.len());
+
+        let (sender, nickname, timestamp_ms) = match PresenceBeacon::verify_and_decode(
+            &frame.payload,
+            frame.header.packet_id,
+            frame.header.dest_hint,
+            frame.header.packet_type.as_u8(),
+        ) {
+            Ok(r) => r,
+            Err(_) => return -3,
+        };
+
+        if nickname.len() > MAX_NICKNAME {
+            return -4;
         }
-        if !out_nickname_len.is_null() {
-            *out_nickname_len = nickname.len() as u32;
+
+        unsafe {
+            if !out_peer_ed.is_null() {
+                std::ptr::copy_nonoverlapping(sender.ed25519.as_ptr(), out_peer_ed, 32);
+            }
+            if !out_peer_x.is_null() {
+                std::ptr::copy_nonoverlapping(sender.x25519.as_ptr(), out_peer_x, 32);
+            }
+            if !out_nickname.is_null() && !nickname.is_empty() {
+                std::ptr::copy_nonoverlapping(nickname.as_ptr(), out_nickname, nickname.len());
+            }
+            if !out_nickname_len.is_null() {
+                *out_nickname_len = nickname.len() as u32;
+            }
+            if !out_timestamp.is_null() {
+                *out_timestamp = timestamp_ms;
+            }
         }
-        if !out_timestamp.is_null() {
-            *out_timestamp = timestamp_ms;
-        }
-    }
-    nickname.len() as i32
+        nickname.len() as i32
+    })
 }
 
 /// Upsert a peer into the local database.
@@ -1221,41 +1425,45 @@ pub extern "C" fn onebit_mesh_node_upsert_peer(
     trust_level: i64,
     now_ms: u64,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let peer_ed_arr: [u8; 32] = match unsafe { slice_from(peer_ed, 32) }.try_into() {
-        Ok(a) => a,
-        Err(_) => return -1,
-    };
-    let peer_x_arr: [u8; 32] = match unsafe { slice_from(peer_x, 32) }.try_into() {
-        Ok(a) => a,
-        Err(_) => return -1,
-    };
-    let nickname_str = match unsafe { str_from(nickname, nickname_len) } {
-        Some(s) => s,
-        None => return -1,
-    };
-    let dest_hint = DestHint::of(&mesh_protocol::ids::PeerId(peer_ed_arr));
-
-    let mut inner = node.inner.lock().unwrap();
-    match inner.store.upsert_peer(
-        &peer_ed_arr,
-        &dest_hint.0,
-        &peer_x_arr,
-        nickname_str,
-        trust_level,
-        now_ms,
-    ) {
-        Ok(()) => {
-            // Keep the x25519 key in memory for this session so safety-number
-            // and direct-message flows can use it immediately.
-            let _ = peer_x_arr;
-            0
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
         }
-        Err(_) => -1,
-    }
+        let node = unsafe { &*node };
+        let peer_ed_arr: [u8; 32] =
+            match unsafe { slice_from(peer_ed, 32) }.and_then(|s| s.try_into().ok()) {
+                Some(a) => a,
+                None => return -1,
+            };
+        let peer_x_arr: [u8; 32] =
+            match unsafe { slice_from(peer_x, 32) }.and_then(|s| s.try_into().ok()) {
+                Some(a) => a,
+                None => return -1,
+            };
+        let nickname_str = match unsafe { str_from(nickname, nickname_len) } {
+            Some(s) => s,
+            None => return -1,
+        };
+        let dest_hint = DestHint::of(&mesh_protocol::ids::PeerId(peer_ed_arr));
+
+        let mut inner = lock_or_fail!(node, -1);
+        match inner.store.upsert_peer(
+            &peer_ed_arr,
+            &dest_hint.0,
+            &peer_x_arr,
+            nickname_str,
+            trust_level,
+            now_ms,
+        ) {
+            Ok(()) => {
+                // Keep the x25519 key in memory for this session so safety-number
+                // and direct-message flows can use it immediately.
+                let _ = peer_x_arr;
+                0
+            }
+            Err(_) => -1,
+        }
+    })
 }
 
 /// Get all known peers, serialized as:
@@ -1269,28 +1477,33 @@ pub extern "C" fn onebit_mesh_node_get_all_peers(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let peers = inner.store.get_all_peers();
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let peers = match inner.store.get_all_peers() {
+            Ok(peers) => peers,
+            Err(_) => return -1,
+        };
 
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&(peers.len() as u32).to_le_bytes());
-    for (peer_ed, _dest_hint, peer_x, nickname, trust_level, last_seen_at) in peers {
-        buf.extend_from_slice(&peer_ed);
-        buf.extend_from_slice(&peer_x);
-        buf.extend_from_slice(&(nickname.len() as u32).to_le_bytes());
-        buf.extend_from_slice(nickname.as_bytes());
-        buf.extend_from_slice(&(trust_level as i64).to_le_bytes());
-        buf.extend_from_slice(&(last_seen_at as i64).to_le_bytes());
-    }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(peers.len() as u32).to_le_bytes());
+        for (peer_ed, _dest_hint, peer_x, nickname, trust_level, last_seen_at) in peers {
+            buf.extend_from_slice(&peer_ed);
+            buf.extend_from_slice(&peer_x);
+            buf.extend_from_slice(&(nickname.len() as u32).to_le_bytes());
+            buf.extend_from_slice(nickname.as_bytes());
+            buf.extend_from_slice(&(trust_level as i64).to_le_bytes());
+            buf.extend_from_slice(&(last_seen_at as i64).to_le_bytes());
+        }
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Compute a 60-bit safety number: BLAKE3(sorted(pub_a, pub_b)) truncated.
@@ -1301,26 +1514,32 @@ pub extern "C" fn onebit_mesh_compute_safety_number(
     pub_b: *const u8,
     out: *mut u8,
 ) {
-    let a = unsafe { slice_from(pub_a, 32) };
-    let b = unsafe { slice_from(pub_b, 32) };
-    if a.len() != 32 || b.len() != 32 || out.is_null() {
-        return;
-    }
+    ffi_guard((), || {
+        let Some(a) = (unsafe { slice_from(pub_a, 32) }) else {
+            return;
+        };
+        let Some(b) = (unsafe { slice_from(pub_b, 32) }) else {
+            return;
+        };
+        if a.len() != 32 || b.len() != 32 || out.is_null() {
+            return;
+        }
 
-    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
 
-    let mut material = Vec::with_capacity(64);
-    material.extend_from_slice(lo);
-    material.extend_from_slice(hi);
+        let mut material = Vec::with_capacity(64);
+        material.extend_from_slice(lo);
+        material.extend_from_slice(hi);
 
-    let hash = blake3::hash(&material);
-    let hash_bytes = hash.as_bytes();
+        let hash = blake3::hash(&material);
+        let hash_bytes = hash.as_bytes();
 
-    unsafe {
-        std::ptr::copy_nonoverlapping(hash_bytes.as_ptr(), out, 8);
-        // Keep only the low 60 bits.
-        *out &= 0x0F;
-    }
+        unsafe {
+            std::ptr::copy_nonoverlapping(hash_bytes.as_ptr(), out, 8);
+            // Keep only the low 60 bits.
+            *out &= 0x0F;
+        }
+    })
 }
 
 /// Export the node's current identity seeds (32 bytes each). The Android layer
@@ -1333,32 +1552,36 @@ pub extern "C" fn onebit_mesh_node_load_identity(
     out_ed_seed: *mut u8,
     out_x_seed: *mut u8,
 ) -> i32 {
-    if node.is_null() || out_ed_seed.is_null() || out_x_seed.is_null() {
-        return -2;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let (ed_seed, x_seed) = inner.identity.seeds();
-    unsafe {
-        std::ptr::copy_nonoverlapping(ed_seed.as_ptr(), out_ed_seed, 32);
-        std::ptr::copy_nonoverlapping(x_seed.as_ptr(), out_x_seed, 32);
-    }
-    0
+    ffi_guard(-1, || {
+        if node.is_null() || out_ed_seed.is_null() || out_x_seed.is_null() {
+            return -2;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let (ed_seed, x_seed) = inner.identity.seeds();
+        unsafe {
+            std::ptr::copy_nonoverlapping(ed_seed.as_ptr(), out_ed_seed, 32);
+            std::ptr::copy_nonoverlapping(x_seed.as_ptr(), out_x_seed, 32);
+        }
+        0
+    })
 }
 
 /// Clear legacy identity seeds from the database after migrating them to
 /// Keystore. Returns 0 on success, -1 on error.
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_clear_legacy_identity(node: *const MeshNode) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let mut inner = node.inner.lock().unwrap();
-    match inner.store.clear_legacy_identity_seeds() {
-        Ok(()) => 0,
-        Err(_) => -1,
-    }
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let mut inner = lock_or_fail!(node, -1);
+        match inner.store.clear_legacy_identity_seeds() {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    })
 }
 
 /// Persist the local identity public keys to the database. Identity private
@@ -1366,32 +1589,119 @@ pub extern "C" fn onebit_mesh_node_clear_legacy_identity(node: *const MeshNode) 
 /// -1 on error.
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_save_identity(node: *const MeshNode) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let mut inner = node.inner.lock().unwrap();
-    let pub_id = inner.identity.public();
-    match inner
-        .store
-        .ensure_local_identity(&pub_id.ed25519, &pub_id.x25519)
-    {
-        Ok(()) => 0,
-        Err(_) => -1,
-    }
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let mut inner = lock_or_fail!(node, -1);
+        let pub_id = inner.identity.public();
+        match inner
+            .store
+            .ensure_local_identity(&pub_id.ed25519, &pub_id.x25519)
+        {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    })
 }
 
 /// Export our own Ed25519 public key (32 bytes).
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_our_public_key(node: *const MeshNode, out: *mut u8) {
-    if node.is_null() || out.is_null() {
-        return;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    unsafe {
-        std::ptr::copy_nonoverlapping(inner.identity.public().ed25519.as_ptr(), out, 32);
-    }
+    ffi_guard((), || {
+        if node.is_null() || out.is_null() {
+            return;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, ());
+        unsafe {
+            std::ptr::copy_nonoverlapping(inner.identity.public().ed25519.as_ptr(), out, 32);
+        }
+    })
+}
+
+/// Sign a profile revision with this node's Ed25519 identity. Writes a 64-byte
+/// detached signature into `out_sig`. Returns 0 on success, -1 on bad input.
+#[no_mangle]
+pub extern "C" fn onebit_mesh_node_sign_profile(
+    node: *const MeshNode,
+    revision: u64,
+    display_name: *const u8,
+    display_name_len: u32,
+    about: *const u8,
+    about_len: u32,
+    photo: *const u8,
+    photo_len: u32,
+    out_sig: *mut u8,
+) -> i32 {
+    ffi_guard(-1, || {
+        if node.is_null() || out_sig.is_null() {
+            return -1;
+        }
+        let (Some(name), Some(about), Some(photo)) = (
+            unsafe { slice_from(display_name, display_name_len) },
+            unsafe { slice_from(about, about_len) },
+            unsafe { slice_from(photo, photo_len) },
+        ) else {
+            return -1;
+        };
+        let Some(message) = profile_signing_message(revision, name, about, photo) else {
+            return -1;
+        };
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let signature = inner.identity.sign(&message);
+        unsafe {
+            std::ptr::copy_nonoverlapping(signature.as_ptr(), out_sig, signature.len());
+        }
+        0
+    })
+}
+
+/// Verify a detached Ed25519 profile signature against a peer's public key.
+/// Returns 0 for a valid signature, -1 for malformed input or bad signature.
+#[no_mangle]
+pub extern "C" fn onebit_mesh_verify_profile(
+    peer_ed: *const u8,
+    peer_ed_len: u32,
+    revision: u64,
+    display_name: *const u8,
+    display_name_len: u32,
+    about: *const u8,
+    about_len: u32,
+    photo: *const u8,
+    photo_len: u32,
+    signature: *const u8,
+    signature_len: u32,
+) -> i32 {
+    ffi_guard(-1, || {
+        let peer_arr: [u8; 32] =
+            match unsafe { slice_from(peer_ed, peer_ed_len) }.and_then(|s| s.try_into().ok()) {
+                Some(arr) => arr,
+                None => return -1,
+            };
+        let sig_arr: [u8; 64] =
+            match unsafe { slice_from(signature, signature_len) }.and_then(|s| s.try_into().ok()) {
+                Some(arr) => arr,
+                None => return -1,
+            };
+        let (Some(name), Some(about), Some(photo)) = (
+            unsafe { slice_from(display_name, display_name_len) },
+            unsafe { slice_from(about, about_len) },
+            unsafe { slice_from(photo, photo_len) },
+        ) else {
+            return -1;
+        };
+        let Some(message) = profile_signing_message(revision, name, about, photo) else {
+            return -1;
+        };
+        if verify_signature(&PeerId(peer_arr), &message, &sig_arr) {
+            0
+        } else {
+            -1
+        }
+    })
 }
 
 fn now_ms() -> u64 {
@@ -1495,16 +1805,16 @@ fn handle_provision_payload(
     dest_hint: DestHint,
     now: u64,
     out_frames: &mut Vec<Vec<u8>>,
-) {
+) -> Result<(), StoreError> {
     let Some(&tag) = payload.first() else {
-        return;
+        return Ok(());
     };
     let body = &payload[1..];
 
     match tag {
         provision::TAG_INVITE => {
             let Ok(invite) = ProvisionInvite::verify_and_decode(body) else {
-                return;
+                return Ok(());
             };
             let nickname = if invite.model.is_empty() {
                 "Unprovisioned Node".to_string()
@@ -1512,14 +1822,14 @@ fn handle_provision_payload(
                 invite.model.clone()
             };
             // The node is only TOFU until its grant lands.
-            let _ = inner.store.upsert_peer(
+            inner.store.upsert_peer(
                 &invite.ed25519,
                 &invite.dest_hint().0,
                 &invite.x25519,
                 &nickname,
                 TRUST_TOFU,
                 now,
-            );
+            )?;
             inner.provision_events.push(ProvisionEvent::Invite {
                 ed25519: invite.ed25519,
                 x25519: invite.x25519,
@@ -1531,25 +1841,25 @@ fn handle_provision_payload(
         provision::TAG_GRANT => {
             let grant = match open_grant(&inner.identity, packet_id, dest_hint, body) {
                 Ok(grant) => grant,
-                Err(_) => return,
+                Err(_) => return Ok(()),
             };
             let public = inner.identity.public();
             if !grant.is_for(&public.ed25519, &public.x25519) {
-                return; // the grant names a different node
+                return Ok(()); // the grant names a different node
             }
             let now_secs = now / 1_000;
             if grant.is_expired(now_secs) {
-                return;
+                return Ok(());
             }
             // The network is named after the authority that enrolled us.
             if grant.network_id != network_id_for(&grant.granted_by) {
-                return;
+                return Ok(());
             }
             // Enrollment is pinned to the authority that granted it: a second
             // phone cannot silently re-home this device into its own network.
-            if let Ok(Some(existing)) = inner.store.get_enrollment() {
+            if let Some(existing) = inner.store.get_enrollment()? {
                 if existing.granted_by != grant.granted_by {
-                    return;
+                    return Ok(());
                 }
             }
 
@@ -1564,9 +1874,7 @@ fn handle_provision_payload(
                 expires_at: grant.expires_at,
                 enrolled_at: now_secs,
             };
-            if inner.store.put_enrollment(&enrollment).is_err() {
-                return;
-            }
+            inner.store.put_enrollment(&enrollment)?;
             inner
                 .provision_events
                 .push(ProvisionEvent::Enrolled(enrollment));
@@ -1593,25 +1901,26 @@ fn handle_provision_payload(
 
         provision::TAG_ACK => {
             let Ok(ack) = ProvisionAck::verify_and_decode(body) else {
-                return;
+                return Ok(());
             };
-            if let Some(pending) = inner.pending_grants.remove(&ack.grant_id) {
-                let _ = inner.store.put_provisioned_peer(&pending.peer);
+            if let Some(pending) = inner.pending_grants.get(&ack.grant_id) {
                 let nickname = inner
                     .store
-                    .get_all_peers()
+                    .get_all_peers()?
                     .into_iter()
                     .find(|(ed, _, _, _, _, _)| ed == &pending.peer.peer_id)
                     .map(|(_, _, _, nickname, _, _)| nickname)
                     .unwrap_or_else(|| "Provisioned Node".to_string());
-                let _ = inner.store.upsert_peer(
+                inner.store.put_provisioned_peer(&pending.peer)?;
+                inner.store.upsert_peer(
                     &pending.peer.peer_id,
                     &DestHint::of(&PeerId(pending.peer.peer_id)).0,
                     &pending.x25519,
                     &nickname,
                     TRUST_PROVISIONED,
                     now,
-                );
+                )?;
+                inner.pending_grants.remove(&ack.grant_id);
             }
             inner.provision_events.push(ProvisionEvent::Ack {
                 grant_id: ack.grant_id,
@@ -1622,6 +1931,7 @@ fn handle_provision_payload(
 
         _ => {}
     }
+    Ok(())
 }
 
 /// Compose this device's provisioning invite.
@@ -1638,40 +1948,42 @@ pub extern "C" fn onebit_mesh_node_compose_provision_invite(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let model = unsafe { str_from(model, model_len) }.unwrap_or("Lattice Node");
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let model = unsafe { str_from(model, model_len) }.unwrap_or("Lattice Node");
 
-    let inner = node.inner.lock().unwrap();
-    let public = inner.identity.public();
-    let tag = factory_tag_for(&public.ed25519);
-    let invite = ProvisionInvite::sign(&inner.identity, tag, model);
-    let invite_body = invite.encode();
+        let inner = lock_or_fail!(node, -1);
+        let public = inner.identity.public();
+        let tag = factory_tag_for(&public.ed25519);
+        let invite = ProvisionInvite::sign(&inner.identity, tag, model);
+        let invite_body = invite.encode();
 
-    let mut payload = Vec::with_capacity(invite_body.len() + 1);
-    payload.push(provision::TAG_INVITE);
-    payload.extend_from_slice(&invite_body);
+        let mut payload = Vec::with_capacity(invite_body.len() + 1);
+        payload.push(provision::TAG_INVITE);
+        payload.extend_from_slice(&invite_body);
 
-    let packet_id = PacketId::derive(
-        b"mesh/provision/invite",
-        &[&public.ed25519, &now_ms.to_be_bytes()],
-    );
-    let frames = provision_frames(
-        packet_id,
-        DestHint::broadcast(),
-        &payload,
-        now_ms,
-        mesh_protocol::MAX_HOP,
-        PROVISION_PAYLOAD_BUDGET,
-    );
+        let packet_id = PacketId::derive(
+            b"mesh/provision/invite",
+            &[&public.ed25519, &now_ms.to_be_bytes()],
+        );
+        let frames = provision_frames(
+            packet_id,
+            DestHint::broadcast(),
+            &payload,
+            now_ms,
+            mesh_protocol::MAX_HOP,
+            PROVISION_PAYLOAD_BUDGET,
+        );
 
-    let buf = serialize_frames(&frames);
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        let buf = serialize_frames(&frames);
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Issue a sealed grant for a node and return the frames to send to it.
@@ -1696,100 +2008,105 @@ pub extern "C" fn onebit_mesh_node_issue_provision_grant(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let node_ed_arr: [u8; 32] = match unsafe { slice_from(node_ed, 32) }.try_into() {
-        Ok(a) => a,
-        Err(_) => return -2,
-    };
-    let node_x_arr: [u8; 32] = match unsafe { slice_from(node_x, 32) }.try_into() {
-        Ok(a) => a,
-        Err(_) => return -2,
-    };
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let node_ed_arr: [u8; 32] =
+            match unsafe { slice_from(node_ed, 32) }.and_then(|s| s.try_into().ok()) {
+                Some(a) => a,
+                None => return -2,
+            };
+        let node_x_arr: [u8; 32] =
+            match unsafe { slice_from(node_x, 32) }.and_then(|s| s.try_into().ok()) {
+                Some(a) => a,
+                None => return -2,
+            };
 
-    let mut inner = node.inner.lock().unwrap();
-    let public = inner.identity.public();
-    let network_id = network_id_for(&public.ed25519);
+        let mut inner = lock_or_fail!(node, -1);
+        let public = inner.identity.public();
+        let network_id = network_id_for(&public.ed25519);
 
-    // Only the root of a network may enroll nodes: the network is named after
-    // the authority's key, so a device enrolled by somebody else must not hand
-    // out grants for a network it does not administer.
-    match inner.store.get_enrollment() {
-        Ok(Some(enrollment)) if enrollment.network_id == network_id => {}
-        _ => return -5,
-    }
+        // Only the root of a network may enroll nodes: the network is named after
+        // the authority's key, so a device enrolled by somebody else must not hand
+        // out grants for a network it does not administer.
+        match inner.store.get_enrollment() {
+            Ok(Some(enrollment)) if enrollment.network_id == network_id => {}
+            _ => return -5,
+        }
 
-    let issued_at = now_ms / 1_000;
-    let expires_at = issued_at.saturating_add(valid_secs as u64);
+        let issued_at = now_ms / 1_000;
+        let expires_at = issued_at.saturating_add(valid_secs as u64);
 
-    let grant = ProvisionGrant::issue(
-        &inner.identity,
-        node_ed_arr,
-        node_x_arr,
-        network_id,
-        role_flags,
-        ttl_secs,
-        storage_bytes,
-        issued_at,
-        expires_at,
-    );
-    let node_public = PublicIdentity {
-        ed25519: node_ed_arr,
-        x25519: node_x_arr,
-    };
-    let (packet_id, envelope) = match seal_grant(&inner.identity, &node_public, &grant, now_ms) {
-        Ok(pair) => pair,
-        Err(_) => return -3,
-    };
-
-    let mut payload = Vec::with_capacity(envelope.len() + 1);
-    payload.push(provision::TAG_GRANT);
-    payload.extend_from_slice(&envelope);
-
-    let budget = if max_payload == 0 {
-        PROVISION_PAYLOAD_BUDGET
-    } else {
-        max_payload as usize
-    };
-    let frames = provision_frames(
-        packet_id,
-        node_public.dest_hint(),
-        &payload,
-        now_ms,
-        mesh_protocol::MAX_HOP,
-        budget,
-    );
-    if frames.is_empty() {
-        return -4;
-    }
-
-    // Remember what we granted so the acknowledgement can be matched and the
-    // node can be written to the provisioned-peer table.
-    inner.pending_grants.insert(
-        grant.grant_id,
-        PendingGrant {
-            peer: ProvisionedPeer {
-                peer_id: node_ed_arr,
-                network_id,
-                role_flags,
-                ttl_secs,
-                storage_bytes,
-                grant_id: grant.grant_id,
-                granted_by: public.ed25519,
-                issued_at,
-                expires_at,
-            },
+        let grant = ProvisionGrant::issue(
+            &inner.identity,
+            node_ed_arr,
+            node_x_arr,
+            network_id,
+            role_flags,
+            ttl_secs,
+            storage_bytes,
+            issued_at,
+            expires_at,
+        );
+        let node_public = PublicIdentity {
+            ed25519: node_ed_arr,
             x25519: node_x_arr,
-        },
-    );
+        };
+        let (packet_id, envelope) = match seal_grant(&inner.identity, &node_public, &grant, now_ms)
+        {
+            Ok(pair) => pair,
+            Err(_) => return -3,
+        };
 
-    let buf = serialize_frames(&frames);
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        let mut payload = Vec::with_capacity(envelope.len() + 1);
+        payload.push(provision::TAG_GRANT);
+        payload.extend_from_slice(&envelope);
+
+        let budget = if max_payload == 0 {
+            PROVISION_PAYLOAD_BUDGET
+        } else {
+            max_payload as usize
+        };
+        let frames = provision_frames(
+            packet_id,
+            node_public.dest_hint(),
+            &payload,
+            now_ms,
+            mesh_protocol::MAX_HOP,
+            budget,
+        );
+        if frames.is_empty() {
+            return -4;
+        }
+
+        // Remember what we granted so the acknowledgement can be matched and the
+        // node can be written to the provisioned-peer table.
+        inner.pending_grants.insert(
+            grant.grant_id,
+            PendingGrant {
+                peer: ProvisionedPeer {
+                    peer_id: node_ed_arr,
+                    network_id,
+                    role_flags,
+                    ttl_secs,
+                    storage_bytes,
+                    grant_id: grant.grant_id,
+                    granted_by: public.ed25519,
+                    issued_at,
+                    expires_at,
+                },
+                x25519: node_x_arr,
+            },
+        );
+
+        let buf = serialize_frames(&frames);
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// This device's authority network id.
@@ -1798,15 +2115,17 @@ pub extern "C" fn onebit_mesh_node_issue_provision_grant(
 /// phones running Lattice never silently join the same network.
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_own_network_id(node: *const MeshNode, out: *mut u8) {
-    if node.is_null() || out.is_null() {
-        return;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let id = network_id_for(&inner.identity.public().ed25519);
-    unsafe {
-        std::ptr::copy_nonoverlapping(id.as_ptr(), out, 16);
-    }
+    ffi_guard((), || {
+        if node.is_null() || out.is_null() {
+            return;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, ());
+        let id = network_id_for(&inner.identity.public().ed25519);
+        unsafe {
+            std::ptr::copy_nonoverlapping(id.as_ptr(), out, 16);
+        }
+    })
 }
 
 /// Create this device's own network and become its root member.
@@ -1821,39 +2140,43 @@ pub extern "C" fn onebit_mesh_node_create_network(
     storage_bytes: u32,
     now_ms: u64,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let mut inner = node.inner.lock().unwrap();
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let mut inner = lock_or_fail!(node, -1);
 
-    if inner.store.get_enrollment().ok().flatten().is_some() {
-        return -2; // already a member of a network
-    }
+        match inner.store.get_enrollment() {
+            Ok(Some(_)) => return -2, // already a member of a network
+            Ok(None) => {}
+            Err(_) => return -1,
+        }
 
-    let public = inner.identity.public();
-    let network_id = network_id_for(&public.ed25519);
-    let now_secs = now_ms / 1_000;
-    let grant_id = PacketId::derive(b"mesh/provision/root", &[&public.ed25519]).0;
-    let enrollment = Enrollment {
-        network_id,
-        role_flags,
-        ttl_secs,
-        storage_bytes,
-        // The root authority grants its own membership.
-        granted_by: public.ed25519,
-        grant_id,
-        issued_at: now_secs,
-        expires_at: now_secs.saturating_add(ROOT_NETWORK_TTL_SECS),
-        enrolled_at: now_secs,
-    };
-    if inner.store.put_enrollment(&enrollment).is_err() {
-        return -1;
-    }
-    inner
-        .provision_events
-        .push(ProvisionEvent::Enrolled(enrollment));
-    0
+        let public = inner.identity.public();
+        let network_id = network_id_for(&public.ed25519);
+        let now_secs = now_ms / 1_000;
+        let grant_id = PacketId::derive(b"mesh/provision/root", &[&public.ed25519]).0;
+        let enrollment = Enrollment {
+            network_id,
+            role_flags,
+            ttl_secs,
+            storage_bytes,
+            // The root authority grants its own membership.
+            granted_by: public.ed25519,
+            grant_id,
+            issued_at: now_secs,
+            expires_at: now_secs.saturating_add(ROOT_NETWORK_TTL_SECS),
+            enrolled_at: now_secs,
+        };
+        if inner.store.put_enrollment(&enrollment).is_err() {
+            return -1;
+        }
+        inner
+            .provision_events
+            .push(ProvisionEvent::Enrolled(enrollment));
+        0
+    })
 }
 
 /// This device's stable factory tag: eight bytes derived from its Ed25519 key.
@@ -1862,15 +2185,17 @@ pub extern "C" fn onebit_mesh_node_create_network(
 /// compare it with the invite an enrolling phone sees before a grant is sealed.
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_factory_tag(node: *const MeshNode, out: *mut u8) {
-    if node.is_null() || out.is_null() {
-        return;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let tag = factory_tag_for(&inner.identity.public().ed25519);
-    unsafe {
-        std::ptr::copy_nonoverlapping(tag.as_ptr(), out, 8);
-    }
+    ffi_guard((), || {
+        if node.is_null() || out.is_null() {
+            return;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, ());
+        let tag = factory_tag_for(&inner.identity.public().ed25519);
+        unsafe {
+            std::ptr::copy_nonoverlapping(tag.as_ptr(), out, 8);
+        }
+    })
 }
 
 /// Load this device's own network enrollment.
@@ -1883,47 +2208,52 @@ pub extern "C" fn onebit_mesh_node_get_enrollment(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-
-    let mut buf = Vec::with_capacity(101);
-    match inner.store.get_enrollment() {
-        Ok(Some(enrollment)) => {
-            buf.push(1);
-            buf.extend_from_slice(&enrollment.network_id);
-            buf.extend_from_slice(&enrollment.role_flags.to_be_bytes());
-            buf.extend_from_slice(&enrollment.ttl_secs.to_be_bytes());
-            buf.extend_from_slice(&enrollment.storage_bytes.to_be_bytes());
-            buf.extend_from_slice(&enrollment.granted_by);
-            buf.extend_from_slice(&enrollment.grant_id);
-            buf.extend_from_slice(&enrollment.issued_at.to_be_bytes());
-            buf.extend_from_slice(&enrollment.expires_at.to_be_bytes());
-            buf.extend_from_slice(&enrollment.enrolled_at.to_be_bytes());
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
         }
-        _ => buf.push(0),
-    }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        let mut buf = Vec::with_capacity(101);
+        match inner.store.get_enrollment() {
+            Ok(Some(enrollment)) => {
+                buf.push(1);
+                buf.extend_from_slice(&enrollment.network_id);
+                buf.extend_from_slice(&enrollment.role_flags.to_be_bytes());
+                buf.extend_from_slice(&enrollment.ttl_secs.to_be_bytes());
+                buf.extend_from_slice(&enrollment.storage_bytes.to_be_bytes());
+                buf.extend_from_slice(&enrollment.granted_by);
+                buf.extend_from_slice(&enrollment.grant_id);
+                buf.extend_from_slice(&enrollment.issued_at.to_be_bytes());
+                buf.extend_from_slice(&enrollment.expires_at.to_be_bytes());
+                buf.extend_from_slice(&enrollment.enrolled_at.to_be_bytes());
+            }
+            Ok(None) => buf.push(0),
+            Err(_) => return -1,
+        }
+
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Forget this device's network enrollment (identity rotation, revoke).
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_clear_enrollment(node: *const MeshNode) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let mut inner = node.inner.lock().unwrap();
-    match inner.store.clear_enrollment() {
-        Ok(()) => 0,
-        Err(_) => -1,
-    }
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let mut inner = lock_or_fail!(node, -1);
+        match inner.store.clear_enrollment() {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    })
 }
 
 /// Every node this device has enrolled, newest grant first.
@@ -1937,31 +2267,36 @@ pub extern "C" fn onebit_mesh_node_get_provisioned_peers(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let peers = inner.store.get_provisioned_peers();
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let peers = match inner.store.get_provisioned_peers() {
+            Ok(peers) => peers,
+            Err(_) => return -1,
+        };
 
-    let mut buf = Vec::with_capacity(4 + peers.len() * 124);
-    buf.extend_from_slice(&(peers.len() as u32).to_le_bytes());
-    for peer in peers {
-        buf.extend_from_slice(&peer.peer_id);
-        buf.extend_from_slice(&peer.network_id);
-        buf.extend_from_slice(&peer.role_flags.to_be_bytes());
-        buf.extend_from_slice(&peer.ttl_secs.to_be_bytes());
-        buf.extend_from_slice(&peer.storage_bytes.to_be_bytes());
-        buf.extend_from_slice(&peer.grant_id);
-        buf.extend_from_slice(&peer.granted_by);
-        buf.extend_from_slice(&peer.issued_at.to_be_bytes());
-        buf.extend_from_slice(&peer.expires_at.to_be_bytes());
-    }
+        let mut buf = Vec::with_capacity(4 + peers.len() * 124);
+        buf.extend_from_slice(&(peers.len() as u32).to_le_bytes());
+        for peer in peers {
+            buf.extend_from_slice(&peer.peer_id);
+            buf.extend_from_slice(&peer.network_id);
+            buf.extend_from_slice(&peer.role_flags.to_be_bytes());
+            buf.extend_from_slice(&peer.ttl_secs.to_be_bytes());
+            buf.extend_from_slice(&peer.storage_bytes.to_be_bytes());
+            buf.extend_from_slice(&peer.grant_id);
+            buf.extend_from_slice(&peer.granted_by);
+            buf.extend_from_slice(&peer.issued_at.to_be_bytes());
+            buf.extend_from_slice(&peer.expires_at.to_be_bytes());
+        }
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Drain provisioning events pending pickup by Kotlin.
@@ -1976,65 +2311,67 @@ pub extern "C" fn onebit_mesh_node_take_provision_events(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let mut inner = node.inner.lock().unwrap();
-    let events = std::mem::take(&mut inner.provision_events);
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let mut inner = lock_or_fail!(node, -1);
+        let events = std::mem::take(&mut inner.provision_events);
 
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&(events.len() as u32).to_le_bytes());
-    for event in events {
-        let (kind, body) = match event {
-            ProvisionEvent::Invite {
-                ed25519,
-                x25519,
-                factory_tag,
-                model,
-            } => {
-                let mut body = Vec::with_capacity(74 + model.len());
-                body.extend_from_slice(&ed25519);
-                body.extend_from_slice(&x25519);
-                body.extend_from_slice(&factory_tag);
-                body.push(model.len() as u8);
-                body.extend_from_slice(model.as_bytes());
-                (EVENT_INVITE, body)
-            }
-            ProvisionEvent::Ack {
-                grant_id,
-                node_ed25519,
-                issued_at,
-            } => {
-                let mut body = Vec::with_capacity(56);
-                body.extend_from_slice(&grant_id);
-                body.extend_from_slice(&node_ed25519);
-                body.extend_from_slice(&issued_at.to_be_bytes());
-                (EVENT_ACK, body)
-            }
-            ProvisionEvent::Enrolled(enrollment) => {
-                let mut body = Vec::with_capacity(100);
-                body.extend_from_slice(&enrollment.network_id);
-                body.extend_from_slice(&enrollment.role_flags.to_be_bytes());
-                body.extend_from_slice(&enrollment.ttl_secs.to_be_bytes());
-                body.extend_from_slice(&enrollment.storage_bytes.to_be_bytes());
-                body.extend_from_slice(&enrollment.granted_by);
-                body.extend_from_slice(&enrollment.grant_id);
-                body.extend_from_slice(&enrollment.issued_at.to_be_bytes());
-                body.extend_from_slice(&enrollment.expires_at.to_be_bytes());
-                body.extend_from_slice(&enrollment.enrolled_at.to_be_bytes());
-                (EVENT_ENROLLED, body)
-            }
-        };
-        buf.push(kind);
-        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&body);
-    }
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(events.len() as u32).to_le_bytes());
+        for event in events {
+            let (kind, body) = match event {
+                ProvisionEvent::Invite {
+                    ed25519,
+                    x25519,
+                    factory_tag,
+                    model,
+                } => {
+                    let mut body = Vec::with_capacity(74 + model.len());
+                    body.extend_from_slice(&ed25519);
+                    body.extend_from_slice(&x25519);
+                    body.extend_from_slice(&factory_tag);
+                    body.push(model.len() as u8);
+                    body.extend_from_slice(model.as_bytes());
+                    (EVENT_INVITE, body)
+                }
+                ProvisionEvent::Ack {
+                    grant_id,
+                    node_ed25519,
+                    issued_at,
+                } => {
+                    let mut body = Vec::with_capacity(56);
+                    body.extend_from_slice(&grant_id);
+                    body.extend_from_slice(&node_ed25519);
+                    body.extend_from_slice(&issued_at.to_be_bytes());
+                    (EVENT_ACK, body)
+                }
+                ProvisionEvent::Enrolled(enrollment) => {
+                    let mut body = Vec::with_capacity(100);
+                    body.extend_from_slice(&enrollment.network_id);
+                    body.extend_from_slice(&enrollment.role_flags.to_be_bytes());
+                    body.extend_from_slice(&enrollment.ttl_secs.to_be_bytes());
+                    body.extend_from_slice(&enrollment.storage_bytes.to_be_bytes());
+                    body.extend_from_slice(&enrollment.granted_by);
+                    body.extend_from_slice(&enrollment.grant_id);
+                    body.extend_from_slice(&enrollment.issued_at.to_be_bytes());
+                    body.extend_from_slice(&enrollment.expires_at.to_be_bytes());
+                    body.extend_from_slice(&enrollment.enrolled_at.to_be_bytes());
+                    (EVENT_ENROLLED, body)
+                }
+            };
+            buf.push(kind);
+            buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&body);
+        }
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 // ============================================================================
@@ -2048,20 +2385,22 @@ pub extern "C" fn onebit_mesh_node_set_strategy(
     name: *const u8,
     name_len: u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let name = match unsafe { str_from(name, name_len) } {
-        Some(name) => name,
-        None => return -1,
-    };
-    let Some(kind) = StrategyKind::from_name(name) else {
-        return -1;
-    };
-    let mut inner = node.inner.lock().unwrap();
-    inner.router.set_strategy(kind);
-    0
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let name = match unsafe { str_from(name, name_len) } {
+            Some(name) => name,
+            None => return -1,
+        };
+        let Some(kind) = StrategyKind::from_name(name) else {
+            return -1;
+        };
+        let mut inner = lock_or_fail!(node, -1);
+        inner.router.set_strategy(kind);
+        0
+    })
 }
 
 /// Write the active strategy name as UTF-8.
@@ -2071,16 +2410,18 @@ pub extern "C" fn onebit_mesh_node_strategy_name(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let name = inner.router.config.strategy.name().as_bytes().to_vec();
-    unsafe {
-        write_out(&name, out_buf, out_buf_len);
-    }
-    0
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let name = inner.router.config.strategy.name().as_bytes().to_vec();
+        unsafe {
+            write_out(&name, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Formally accept custody of a queued bundle and emit a signed receipt.
@@ -2092,20 +2433,23 @@ pub extern "C" fn onebit_mesh_node_take_custody(
     packet_id_len: u32,
     now_ms: u64,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let id = match PacketId::from_slice(unsafe { slice_from(packet_id, packet_id_len) }) {
-        Some(id) => id,
-        None => return -1,
-    };
-    let node = unsafe { &*node };
-    let mut inner = node.inner.lock().unwrap();
-    if inner.router.accept_custody(id, now_ms / 1_000) {
-        1
-    } else {
-        0
-    }
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let id =
+            match unsafe { slice_from(packet_id, packet_id_len) }.and_then(PacketId::from_slice) {
+                Some(id) => id,
+                None => return -1,
+            };
+        let node = unsafe { &*node };
+        let mut inner = lock_or_fail!(node, -1);
+        match inner.router.accept_custody(id, now_ms / 1_000) {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(_) => -1,
+        }
+    })
 }
 
 /// Bundles this node is holding for store-and-forward, newest first.
@@ -2127,33 +2471,35 @@ pub extern "C" fn onebit_mesh_node_queued_bundles(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let bundles = inner.store.newest(now_secs(), limit as usize);
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let bundles = inner.store.newest(now_secs(), limit as usize);
 
-    let mut buf = Vec::with_capacity(4 + bundles.len() * 50);
-    buf.extend_from_slice(&(bundles.len() as u32).to_le_bytes());
-    for bundle in bundles {
-        buf.extend_from_slice(bundle.packet_id.as_bytes());
-        buf.extend_from_slice(&bundle.dest_hint.0);
-        buf.push(bundle.ttl);
-        buf.push(bundle.max_hops);
-        buf.push(bundle.hop_count);
-        buf.push(bundle.priority);
-        buf.push(bundle.status);
-        buf.push(u8::from(bundle.custody));
-        buf.extend_from_slice(&(bundle.size() as u32).to_le_bytes());
-        buf.extend_from_slice(&secs_to_ms(bundle.expires_at).to_le_bytes());
-        buf.extend_from_slice(&secs_to_ms(bundle.created_at).to_le_bytes());
-    }
+        let mut buf = Vec::with_capacity(4 + bundles.len() * 50);
+        buf.extend_from_slice(&(bundles.len() as u32).to_le_bytes());
+        for bundle in bundles {
+            buf.extend_from_slice(bundle.packet_id.as_bytes());
+            buf.extend_from_slice(&bundle.dest_hint.0);
+            buf.push(bundle.ttl);
+            buf.push(bundle.max_hops);
+            buf.push(bundle.hop_count);
+            buf.push(bundle.priority);
+            buf.push(bundle.status);
+            buf.push(u8::from(bundle.custody));
+            buf.extend_from_slice(&(bundle.size() as u32).to_le_bytes());
+            buf.extend_from_slice(&secs_to_ms(bundle.expires_at).to_le_bytes());
+            buf.extend_from_slice(&secs_to_ms(bundle.created_at).to_le_bytes());
+        }
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Distinct peers this node has exchanged one bundle with. The value powers
@@ -2165,15 +2511,19 @@ pub extern "C" fn onebit_mesh_node_bundle_carriers(
     packet_id: *const u8,
     packet_id_len: u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let Some(id) = PacketId::from_slice(unsafe { slice_from(packet_id, packet_id_len) }) else {
-        return -1;
-    };
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    inner.store.carrier_count(&id) as i32
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let Some(id) =
+            (unsafe { slice_from(packet_id, packet_id_len) }).and_then(PacketId::from_slice)
+        else {
+            return -1;
+        };
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        inner.store.carrier_count(&id) as i32
+    })
 }
 
 /// Append-only accountability log, newest first.
@@ -2191,29 +2541,31 @@ pub extern "C" fn onebit_mesh_node_transmission_logs(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let entries = inner.store.transmission_logs(limit as usize);
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let entries = inner.store.transmission_logs(limit as usize);
 
-    let mut buf = Vec::with_capacity(4 + entries.len() * 62);
-    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
-    for entry in entries {
-        buf.extend_from_slice(&entry.log_id);
-        buf.extend_from_slice(entry.packet_id.as_bytes());
-        buf.extend_from_slice(&entry.peer_hint.0);
-        buf.push(entry.action);
-        buf.extend_from_slice(&secs_to_ms(entry.timestamp).to_le_bytes());
-        buf.extend_from_slice(&(entry.signature.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&entry.signature);
-    }
+        let mut buf = Vec::with_capacity(4 + entries.len() * 62);
+        buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for entry in entries {
+            buf.extend_from_slice(&entry.log_id);
+            buf.extend_from_slice(entry.packet_id.as_bytes());
+            buf.extend_from_slice(&entry.peer_hint.0);
+            buf.push(entry.action);
+            buf.extend_from_slice(&secs_to_ms(entry.timestamp).to_le_bytes());
+            buf.extend_from_slice(&(entry.signature.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&entry.signature);
+        }
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Neighbour table with PRoPHET predictability, newest encounter first.
@@ -2227,31 +2579,33 @@ pub extern "C" fn onebit_mesh_node_neighbors(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let neighbors = inner.store.neighbors();
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let neighbors = inner.store.neighbors();
 
-    let mut buf = Vec::with_capacity(4 + neighbors.len() * 68);
-    buf.extend_from_slice(&(neighbors.len() as u32).to_le_bytes());
-    for neighbor in neighbors {
-        buf.extend_from_slice(&neighbor.peer_id);
-        buf.extend_from_slice(&neighbor.dest_hint.0);
-        buf.extend_from_slice(&(neighbor.nickname.len() as u32).to_le_bytes());
-        buf.extend_from_slice(neighbor.nickname.as_bytes());
-        buf.extend_from_slice(&neighbor.trust_level.to_le_bytes());
-        buf.extend_from_slice(&neighbor.last_seen_at.to_le_bytes());
-        buf.extend_from_slice(&neighbor.last_rssi.to_le_bytes());
-        buf.extend_from_slice(&neighbor.encounter_count.to_le_bytes());
-        buf.extend_from_slice(&neighbor.delivery_predictability.to_bits().to_le_bytes());
-    }
+        let mut buf = Vec::with_capacity(4 + neighbors.len() * 68);
+        buf.extend_from_slice(&(neighbors.len() as u32).to_le_bytes());
+        for neighbor in neighbors {
+            buf.extend_from_slice(&neighbor.peer_id);
+            buf.extend_from_slice(&neighbor.dest_hint.0);
+            buf.extend_from_slice(&(neighbor.nickname.len() as u32).to_le_bytes());
+            buf.extend_from_slice(neighbor.nickname.as_bytes());
+            buf.extend_from_slice(&neighbor.trust_level.to_le_bytes());
+            buf.extend_from_slice(&neighbor.last_seen_at.to_le_bytes());
+            buf.extend_from_slice(&neighbor.last_rssi.to_le_bytes());
+            buf.extend_from_slice(&neighbor.encounter_count.to_le_bytes());
+            buf.extend_from_slice(&neighbor.delivery_predictability.to_bits().to_le_bytes());
+        }
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 // ============================================================================
@@ -2273,28 +2627,30 @@ pub extern "C" fn onebit_mesh_node_duty_plan(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    let plan = duty::plan(DutyInput {
-        battery_pct: battery_pct.min(100) as u8,
-        charging: charging != 0,
-        peer_density,
-        moving: moving != 0,
-        emergency: emergency != 0,
-    });
+    ffi_guard(-1, || {
+        let plan = duty::plan(DutyInput {
+            battery_pct: battery_pct.min(100) as u8,
+            charging: charging != 0,
+            peer_density,
+            moving: moving != 0,
+            emergency: emergency != 0,
+        });
 
-    let reason = plan.reason.as_bytes();
-    let mut buf = Vec::with_capacity(1 + 16 + 1 + reason.len());
-    buf.push(plan.mode.code());
-    buf.extend_from_slice(&plan.scan_window_ms.to_be_bytes());
-    buf.extend_from_slice(&plan.scan_interval_ms.to_be_bytes());
-    buf.extend_from_slice(&plan.advertise_interval_ms.to_be_bytes());
-    buf.extend_from_slice(&plan.connect_window_ms.to_be_bytes());
-    buf.push(reason.len().min(255) as u8);
-    buf.extend_from_slice(&reason[..reason.len().min(255)]);
+        let reason = plan.reason.as_bytes();
+        let mut buf = Vec::with_capacity(1 + 16 + 1 + reason.len());
+        buf.push(plan.mode.code());
+        buf.extend_from_slice(&plan.scan_window_ms.to_be_bytes());
+        buf.extend_from_slice(&plan.scan_interval_ms.to_be_bytes());
+        buf.extend_from_slice(&plan.advertise_interval_ms.to_be_bytes());
+        buf.extend_from_slice(&plan.connect_window_ms.to_be_bytes());
+        buf.push(reason.len().min(255) as u8);
+        buf.extend_from_slice(&reason[..reason.len().min(255)]);
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Enable or disable a convergence layer. Returns 0 on success.
@@ -2304,16 +2660,18 @@ pub extern "C" fn onebit_mesh_node_set_convergence(
     kind: u32,
     available: i32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let Some(kind) = LinkKind::from_code(kind as u8) else {
-        return -1;
-    };
-    let node = unsafe { &*node };
-    let mut inner = node.inner.lock().unwrap();
-    inner.convergence.set_available(kind, available != 0);
-    0
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let Some(kind) = LinkKind::from_code(kind as u8) else {
+            return -1;
+        };
+        let node = unsafe { &*node };
+        let mut inner = lock_or_fail!(node, -1);
+        inner.convergence.set_available(kind, available != 0);
+        0
+    })
 }
 
 /// Available convergence layers.
@@ -2327,28 +2685,30 @@ pub extern "C" fn onebit_mesh_node_convergence_layers(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let layers = inner.convergence.available();
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let layers = inner.convergence.available();
 
-    let mut buf = Vec::with_capacity(4 + layers.len() * 10);
-    buf.extend_from_slice(&(layers.len() as u32).to_le_bytes());
-    for caps in layers {
-        buf.push(caps.kind.code());
-        buf.extend_from_slice(&caps.mtu.to_be_bytes());
-        buf.push(u8::from(caps.reliable));
-        buf.push(u8::from(caps.metered));
-        buf.extend_from_slice(&caps.frames_per_minute.to_be_bytes());
-        buf.push(1);
-    }
+        let mut buf = Vec::with_capacity(4 + layers.len() * 10);
+        buf.extend_from_slice(&(layers.len() as u32).to_le_bytes());
+        for caps in layers {
+            buf.push(caps.kind.code());
+            buf.extend_from_slice(&caps.mtu.to_be_bytes());
+            buf.push(u8::from(caps.reliable));
+            buf.push(u8::from(caps.metered));
+            buf.extend_from_slice(&caps.frames_per_minute.to_be_bytes());
+            buf.push(1);
+        }
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Snapshot of queue and link health for the radar screen.
@@ -2361,26 +2721,28 @@ pub extern "C" fn onebit_mesh_node_health(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
 
-    let mut buf = Vec::with_capacity(4 + 8 + 4 * 4 + 1);
-    buf.extend_from_slice(&(inner.store.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&(inner.store.bytes() as u64).to_le_bytes());
-    buf.extend_from_slice(&(inner.store.seen_count() as u32).to_le_bytes());
-    buf.extend_from_slice(&(inner.store.neighbors().len() as u32).to_le_bytes());
-    buf.extend_from_slice(&(inner.store.custody_count() as u32).to_le_bytes());
-    buf.extend_from_slice(&(inner.convergence.available().len() as u32).to_le_bytes());
-    buf.push(inner.router.config.strategy.name().len() as u8);
-    buf.extend_from_slice(inner.router.config.strategy.name().as_bytes());
+        let mut buf = Vec::with_capacity(4 + 8 + 4 * 4 + 1);
+        buf.extend_from_slice(&(inner.store.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(inner.store.bytes() as u64).to_le_bytes());
+        buf.extend_from_slice(&(inner.store.seen_count() as u32).to_le_bytes());
+        buf.extend_from_slice(&(inner.store.neighbors().len() as u32).to_le_bytes());
+        buf.extend_from_slice(&(inner.store.custody_count() as u32).to_le_bytes());
+        buf.extend_from_slice(&(inner.convergence.available().len() as u32).to_le_bytes());
+        buf.push(inner.router.config.strategy.name().len() as u8);
+        buf.extend_from_slice(inner.router.config.strategy.name().as_bytes());
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 // ============================================================================
@@ -2399,34 +2761,37 @@ pub extern "C" fn onebit_mesh_node_fragment_progress(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let Some(id) = PacketId::from_slice(unsafe { slice_from(msg_id, msg_id_len) }) else {
-        return -1;
-    };
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let Some(progress) = inner.reassembler.progress(&id) else {
-        unsafe { *out_buf_len = 0 };
-        return 1;
-    };
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let Some(id) = (unsafe { slice_from(msg_id, msg_id_len) }).and_then(PacketId::from_slice)
+        else {
+            return -1;
+        };
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let Some(progress) = inner.reassembler.progress(&id) else {
+            return fail_out(out_buf_len, 1);
+        };
 
-    let mut buf = Vec::with_capacity(4 + (progress.received.len() + progress.missing.len()) * 2);
-    buf.extend_from_slice(&progress.total.to_be_bytes());
-    buf.extend_from_slice(&(progress.received.len() as u16).to_be_bytes());
-    for index in &progress.received {
-        buf.extend_from_slice(&index.to_be_bytes());
-    }
-    buf.extend_from_slice(&(progress.missing.len() as u16).to_be_bytes());
-    for index in &progress.missing {
-        buf.extend_from_slice(&index.to_be_bytes());
-    }
+        let mut buf =
+            Vec::with_capacity(4 + (progress.received.len() + progress.missing.len()) * 2);
+        buf.extend_from_slice(&progress.total.to_be_bytes());
+        buf.extend_from_slice(&(progress.received.len() as u16).to_be_bytes());
+        for index in &progress.received {
+            buf.extend_from_slice(&index.to_be_bytes());
+        }
+        buf.extend_from_slice(&(progress.missing.len() as u16).to_be_bytes());
+        for index in &progress.missing {
+            buf.extend_from_slice(&index.to_be_bytes());
+        }
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Every partially received message, with the chunks that are still missing.
@@ -2444,32 +2809,34 @@ pub extern "C" fn onebit_mesh_node_fragment_pending(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let pending = inner.reassembler.pending_snapshots();
-
-    let mut buf = Vec::with_capacity(4 + pending.len() * 24);
-    buf.extend_from_slice(&(pending.len() as u32).to_le_bytes());
-    for progress in pending {
-        buf.extend_from_slice(progress.msg_id.as_bytes());
-        buf.extend_from_slice(&progress.total.to_be_bytes());
-        buf.extend_from_slice(&(progress.received.len() as u16).to_be_bytes());
-        for index in &progress.received {
-            buf.extend_from_slice(&index.to_be_bytes());
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
         }
-        buf.extend_from_slice(&(progress.missing.len() as u16).to_be_bytes());
-        for index in &progress.missing {
-            buf.extend_from_slice(&index.to_be_bytes());
-        }
-    }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let pending = inner.reassembler.pending_snapshots();
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        let mut buf = Vec::with_capacity(4 + pending.len() * 24);
+        buf.extend_from_slice(&(pending.len() as u32).to_le_bytes());
+        for progress in pending {
+            buf.extend_from_slice(progress.msg_id.as_bytes());
+            buf.extend_from_slice(&progress.total.to_be_bytes());
+            buf.extend_from_slice(&(progress.received.len() as u16).to_be_bytes());
+            for index in &progress.received {
+                buf.extend_from_slice(&index.to_be_bytes());
+            }
+            buf.extend_from_slice(&(progress.missing.len() as u16).to_be_bytes());
+            for index in &progress.missing {
+                buf.extend_from_slice(&index.to_be_bytes());
+            }
+        }
+
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Selective-repeat request for the chunks still missing from a message.
@@ -2484,29 +2851,31 @@ pub extern "C" fn onebit_mesh_node_fragment_request(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let Some(id) = PacketId::from_slice(unsafe { slice_from(msg_id, msg_id_len) }) else {
-        return -1;
-    };
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let Some(request) = inner.reassembler.request_missing(&id) else {
-        unsafe { *out_buf_len = 0 };
-        return 1;
-    };
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let Some(id) = (unsafe { slice_from(msg_id, msg_id_len) }).and_then(PacketId::from_slice)
+        else {
+            return -1;
+        };
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let Some(request) = inner.reassembler.request_missing(&id) else {
+            return fail_out(out_buf_len, 1);
+        };
 
-    let mut buf = Vec::with_capacity(2 + request.missing.len() * 2);
-    buf.extend_from_slice(&(request.missing.len() as u16).to_be_bytes());
-    for index in &request.missing {
-        buf.extend_from_slice(&index.to_be_bytes());
-    }
+        let mut buf = Vec::with_capacity(2 + request.missing.len() * 2);
+        buf.extend_from_slice(&(request.missing.len() as u16).to_be_bytes());
+        for index in &request.missing {
+            buf.extend_from_slice(&index.to_be_bytes());
+        }
 
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 /// Decode a selective-repeat request built by a peer and return the encoded
@@ -2521,42 +2890,46 @@ pub extern "C" fn onebit_mesh_node_fragment_chunks(
     out_buf: *mut u8,
     out_buf_len: *mut u32,
 ) -> i32 {
-    if node.is_null() {
-        return -1;
-    }
-    let bytes = unsafe { slice_from(request, request_len) };
-    let Some(decoded) = FragmentRequest::decode(bytes) else {
-        return -1;
-    };
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    let Some(bundle) = inner.store.get(&decoded.msg_id) else {
-        unsafe { *out_buf_len = 0 };
-        return 1;
-    };
-
-    // Re-fragment the stored frame so the caller gets fresh, self-contained
-    // chunks for exactly the indices the peer is missing.
-    let frame = match Frame::decode(&bundle.raw_frame) {
-        Ok(frame) => frame,
-        Err(_) => return -1,
-    };
-    let budget = 185usize;
-    let parts = match fragment(decoded.msg_id, &frame.payload, budget) {
-        Ok(parts) => parts,
-        Err(_) => return -1,
-    };
-    let mut chunks = Vec::new();
-    for index in decoded.missing {
-        if let Some(part) = parts.get(index as usize) {
-            chunks.push(part.clone());
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
         }
-    }
-    let buf = serialize_frames(&chunks);
-    unsafe {
-        write_out(&buf, out_buf, out_buf_len);
-    }
-    0
+        let bytes = match unsafe { slice_from(request, request_len) } {
+            Some(bytes) => bytes,
+            None => return -1,
+        };
+        let Some(decoded) = FragmentRequest::decode(bytes) else {
+            return -1;
+        };
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, -1);
+        let Some(bundle) = inner.store.get(&decoded.msg_id) else {
+            return fail_out(out_buf_len, 1);
+        };
+
+        // Re-fragment the stored frame so the caller gets fresh, self-contained
+        // chunks for exactly the indices the peer is missing.
+        let frame = match Frame::decode(&bundle.raw_frame) {
+            Ok(frame) => frame,
+            Err(_) => return -1,
+        };
+        let budget = 185usize;
+        let parts = match fragment(decoded.msg_id, &frame.payload, budget) {
+            Ok(parts) => parts,
+            Err(_) => return -1,
+        };
+        let mut chunks = Vec::new();
+        for index in decoded.missing {
+            if let Some(part) = parts.get(index as usize) {
+                chunks.push(part.clone());
+            }
+        }
+        let buf = serialize_frames(&chunks);
+        unsafe {
+            write_out(&buf, out_buf, out_buf_len);
+        }
+        0
+    })
 }
 
 #[cfg(test)]
@@ -2590,7 +2963,7 @@ mod tests {
             provision_events: Vec::new(),
             pending_grants: HashMap::new(),
             convergence: ConvergenceManager::default(),
-            addr_hints: HashMap::new(),
+            link_rssi: HashMap::new(),
         }
     }
 
@@ -2598,10 +2971,11 @@ mod tests {
     /// path does, and return the completed payload.
     fn reassemble(frames: &[Vec<u8>], now: u64) -> Option<(Vec<u8>, PacketId, DestHint)> {
         let mut reassembler = Reassembler::new(1024 * 1024);
+        let peer = PeerId([7u8; 32]);
         for raw in frames {
             let frame = Frame::decode(raw).expect("valid frame");
             let header = (frame.header.packet_id, frame.header.dest_hint);
-            if let Ok(Some(payload)) = reassembler.push(&frame.payload, now) {
+            if let Ok(Some(payload)) = reassembler.push(&peer, &frame.payload, now) {
                 return Some((payload, header.0, header.1));
             }
         }
@@ -2646,7 +3020,7 @@ mod tests {
                 provision_events: Vec::new(),
                 pending_grants: HashMap::new(),
                 convergence: ConvergenceManager::default(),
-                addr_hints: HashMap::new(),
+                link_rssi: HashMap::new(),
             }),
         }));
         (node, path)
@@ -2764,7 +3138,7 @@ mod tests {
             0
         );
 
-        unsafe { onebit_mesh_node_free(node) };
+        onebit_mesh_node_free(node);
         cleanup(&path);
     }
 
@@ -2786,7 +3160,7 @@ mod tests {
                 vec![7u8; 64],
             )
             .expect("frame");
-            assert!(inner.router.store_frame(&frame, now_s, 50));
+            assert!(inner.router.store_frame(&frame, now_s, 50).unwrap());
         }
 
         let listed = read_export(|buf, len| onebit_mesh_node_queued_bundles(node, 16, buf, len));
@@ -2819,7 +3193,7 @@ mod tests {
             0
         );
 
-        unsafe { onebit_mesh_node_free(node) };
+        onebit_mesh_node_free(node);
         cleanup(&path);
     }
 
@@ -2876,7 +3250,7 @@ mod tests {
             "the bundle survived the garbage collector"
         );
 
-        unsafe { onebit_mesh_node_free(node) };
+        onebit_mesh_node_free(node);
         cleanup(&path);
     }
 
@@ -2950,7 +3324,199 @@ mod tests {
             "our own beacon must not be stored"
         );
 
-        unsafe { onebit_mesh_node_free(node) };
+        onebit_mesh_node_free(node);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn advertising_token_rotates_and_hides_routing_hint() {
+        let identity = Identity::from_seeds([0x33; 32], [0x44; 32]);
+        let hint = identity.dest_hint();
+        let first = advertising_token(&identity, 0x1122_3344, 10);
+        let same = advertising_token(&identity, 0x1122_3344, 10);
+        let next_epoch = advertising_token(&identity, 0x1122_3344, 11);
+        let next_process = advertising_token(&identity, 0x5566_7788, 10);
+
+        assert_eq!(first, same);
+        assert_eq!(first.len(), ADV_LEN as usize);
+        assert_ne!(&first[..8], &hint.0[..], "token must not expose dest_hint");
+        assert_ne!(first, next_epoch, "token rotates every advertising epoch");
+        assert_ne!(first, next_process, "token changes with process nonce");
+    }
+
+    #[test]
+    fn profile_signatures_verify_and_reject_tampering() {
+        let (node, path) = file_node("profile-sign");
+        let signer_ed = lock(node).identity.public().ed25519;
+        let other = node_inner(62);
+        let other_ed = other.identity.public().ed25519;
+        let name = b"Alice";
+        let about = b"on the mesh";
+        let photo = b"jpeg-bytes";
+
+        let mut sig = [0u8; 64];
+        assert_eq!(
+            onebit_mesh_node_sign_profile(
+                node,
+                7,
+                name.as_ptr(),
+                name.len() as u32,
+                about.as_ptr(),
+                about.len() as u32,
+                photo.as_ptr(),
+                photo.len() as u32,
+                sig.as_mut_ptr(),
+            ),
+            0
+        );
+        let verify = |peer_ed: &[u8; 32],
+                      revision: u64,
+                      name: &[u8],
+                      about: &[u8],
+                      photo: &[u8],
+                      signature: &[u8; 64]| {
+            onebit_mesh_verify_profile(
+                peer_ed.as_ptr(),
+                32,
+                revision,
+                name.as_ptr(),
+                name.len() as u32,
+                about.as_ptr(),
+                about.len() as u32,
+                photo.as_ptr(),
+                photo.len() as u32,
+                signature.as_ptr(),
+                signature.len() as u32,
+            )
+        };
+
+        assert_eq!(verify(&signer_ed, 7, name, about, photo, &sig), 0);
+        assert_eq!(verify(&other_ed, 7, name, about, photo, &sig), -1);
+        assert_eq!(verify(&signer_ed, 8, name, about, photo, &sig), -1);
+        assert_eq!(verify(&signer_ed, 7, b"Bob", about, photo, &sig), -1);
+        assert_eq!(verify(&signer_ed, 7, name, b"elsewhere", photo, &sig), -1);
+        assert_eq!(
+            onebit_mesh_verify_profile(
+                signer_ed.as_ptr(),
+                31,
+                7,
+                name.as_ptr(),
+                name.len() as u32,
+                about.as_ptr(),
+                about.len() as u32,
+                photo.as_ptr(),
+                photo.len() as u32,
+                sig.as_ptr(),
+                64,
+            ),
+            -1
+        );
+
+        // Revision 0 is reserved for legacy unsigned envelopes and is not a
+        // signable revision on either side.
+        assert!(profile_signing_message(0, name, about, photo).is_none());
+        assert_eq!(verify(&signer_ed, 0, name, about, photo, &sig), -1);
+        let mut zero_sig = [0u8; 64];
+        assert_eq!(
+            onebit_mesh_node_sign_profile(
+                node,
+                0,
+                name.as_ptr(),
+                name.len() as u32,
+                about.as_ptr(),
+                about.len() as u32,
+                photo.as_ptr(),
+                photo.len() as u32,
+                zero_sig.as_mut_ptr(),
+            ),
+            -1
+        );
+
+        // The pure helper builds the same message the Kotlin side signs.
+        let message = profile_signing_message(7, name, about, photo).expect("message");
+        let expected_hex = concat!(
+            "6d6573682f70726f66696c652f7631",
+            "0000000000000007",
+            "00000005",
+            "416c696365",
+            "0000000b",
+            "6f6e20746865206d657368",
+            "0000000a",
+            "6a7065672d6279746573"
+        );
+        let expected: Vec<u8> = (0..expected_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&expected_hex[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(
+            message, expected,
+            "canonical bytes must match the Kotlin LatticeProfileSigning vector"
+        );
+        let raw = lock(node).identity.sign(&message);
+        assert!(verify_signature(&PeerId(signer_ed), &message, &raw));
+
+        onebit_mesh_node_free(node);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn scanning_never_creates_placeholder_peers() {
+        let (node, path) = file_node("scan-placeholder");
+        let mut payload = vec![0u8; ADV_LEN as usize];
+        onebit_mesh_node_advertising_payload(node, payload.as_mut_ptr());
+        let hint = lock(node).identity.dest_hint();
+        assert_ne!(&payload[..8], &hint.0[..]);
+
+        let addr = "AA:BB:CC:DD:EE:01";
+        assert_eq!(
+            onebit_mesh_node_on_scan_result(
+                node,
+                addr.as_ptr(),
+                addr.len() as u32,
+                -55,
+                payload.as_ptr(),
+                payload.len() as u32,
+            ),
+            2
+        );
+        let peers = lock(node).store.get_all_peers().expect("peers");
+        assert!(
+            peers.is_empty(),
+            "a passive scan without a signed presence beacon must not create peers"
+        );
+
+        // The RSSI is applied when a signed presence beacon names the real peer.
+        let peer = Identity::from_seeds([51; 32], [52; 32]);
+        let packet_id = PacketId::new_v7(now_ms());
+        let beacon = PresenceBeacon::sign_and_encode(
+            &peer,
+            "Note 8",
+            packet_id,
+            DestHint::broadcast(),
+            PacketType::Presence.as_u8(),
+            now_ms(),
+        )
+        .expect("signed beacon");
+        let frame = Frame::new(
+            PacketType::Presence,
+            Flags::default(),
+            mesh_protocol::MAX_HOP,
+            DestHint::broadcast(),
+            packet_id,
+            now_secs(),
+            beacon,
+        )
+        .expect("frame");
+        feed_frames(node, addr, &[frame.encode()]);
+        let peers = lock(node).store.get_all_peers().expect("peers");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].0, peer.public().ed25519.to_vec());
+        let neighbors = lock(node).store.neighbors();
+        assert_eq!(neighbors.len(), 1);
+        assert_eq!(neighbors[0].last_rssi, -55);
+        assert_eq!(neighbors[0].encounter_count, 1);
+
+        onebit_mesh_node_free(node);
         cleanup(&path);
     }
 
@@ -3051,10 +3617,8 @@ mod tests {
             "the immediate receipt confirms the outgoing message"
         );
 
-        unsafe {
-            onebit_mesh_node_free(alice);
-            onebit_mesh_node_free(bob);
-        }
+        onebit_mesh_node_free(alice);
+        onebit_mesh_node_free(bob);
         cleanup(&alice_path);
         cleanup(&bob_path);
     }
@@ -3122,10 +3686,8 @@ mod tests {
         assert_eq!(body_len, body.len());
         assert_eq!(&delivered[9..9 + body_len], body.as_slice());
 
-        unsafe {
-            onebit_mesh_node_free(alice);
-            onebit_mesh_node_free(bob);
-        }
+        onebit_mesh_node_free(alice);
+        onebit_mesh_node_free(bob);
         cleanup(&alice_path);
         cleanup(&bob_path);
     }
@@ -3138,13 +3700,14 @@ mod tests {
         let parts = fragment(packet_id, &payload, 100).expect("fragmented");
         assert!(parts.len() >= 2);
 
+        let peer = PeerId([9u8; 32]);
         {
             let mut inner = lock(node);
             // Push everything but the last chunk: the transfer stays partial.
             for part in &parts[..parts.len() - 1] {
                 assert!(inner
                     .reassembler
-                    .push(part, now_secs())
+                    .push(&peer, part, now_secs())
                     .expect("accepted")
                     .is_none());
             }
@@ -3163,14 +3726,14 @@ mod tests {
             let mut inner = lock(node);
             let complete = inner
                 .reassembler
-                .push(&parts[parts.len() - 1], now_secs())
+                .push(&peer, &parts[parts.len() - 1], now_secs())
                 .expect("accepted");
             assert_eq!(complete.expect("complete"), payload);
         }
         let listed = read_export(|buf, len| onebit_mesh_node_fragment_pending(node, buf, len));
         assert_eq!(u32::from_le_bytes(listed[0..4].try_into().unwrap()), 0);
 
-        unsafe { onebit_mesh_node_free(node) };
+        onebit_mesh_node_free(node);
         cleanup(&path);
     }
 
@@ -3282,7 +3845,8 @@ mod tests {
             node_public.dest_hint(),
             1_500,
             &mut out_frames,
-        );
+        )
+        .expect("provisioning payload handled");
 
         // The node installed the grant.
         let enrollment = node
@@ -3338,7 +3902,8 @@ mod tests {
                 node_public.dest_hint(),
                 1_500,
                 &mut out_frames,
-            );
+            )
+            .expect("provisioning payload handled");
         }
 
         // Only the first authority got through; the enrollment stayed pinned.
@@ -3383,7 +3948,8 @@ mod tests {
             node_public.dest_hint(),
             1_500,
             &mut out_frames,
-        );
+        )
+        .expect("provisioning payload handled");
 
         let enrollment = node
             .store
@@ -3467,7 +4033,8 @@ mod tests {
             DestHint::broadcast(),
             1_000,
             &mut out_frames,
-        );
+        )
+        .expect("invite handled");
         assert!(matches!(
             authority.provision_events.first(),
             Some(ProvisionEvent::Invite { .. })
@@ -3515,15 +4082,16 @@ mod tests {
             authority_public.dest_hint(),
             1_100,
             &mut out_frames,
-        );
+        )
+        .expect("ack handled");
 
-        let peers = authority.store.get_provisioned_peers();
+        let peers = authority.store.get_provisioned_peers().unwrap();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].peer_id, node_identity.public().ed25519);
         assert_eq!(peers[0].grant_id, grant.grant_id);
 
         // The peer is now trusted as provisioned.
-        let stored = authority.store.get_all_peers();
+        let stored = authority.store.get_all_peers().expect("peers readable");
         let peer = stored
             .iter()
             .find(|(ed, _, _, _, _, _)| ed == &node_identity.public().ed25519.to_vec())

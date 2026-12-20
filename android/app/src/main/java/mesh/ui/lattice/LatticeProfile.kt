@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -30,7 +31,9 @@ data class LatticeProfile(
     val displayName: String = "",
     val about: String = "",
     val photoPath: String? = null,
-    val onboarded: Boolean = false
+    val onboarded: Boolean = false,
+    /** Last signed profile revision allocated on this device. */
+    val profileRevision: Long = 0L
 )
 
 /** Stable, human-readable Lattice user ID derived from the public identity key. */
@@ -60,7 +63,8 @@ class LatticeProfileStore(context: Context) {
             displayName = prefs.getString(KEY_NAME, "").orEmpty(),
             about = prefs.getString(KEY_ABOUT, "").orEmpty(),
             photoPath = validPath,
-            onboarded = prefs.getBoolean(KEY_ONBOARDED, false)
+            onboarded = prefs.getBoolean(KEY_ONBOARDED, false),
+            profileRevision = prefs.getLong(KEY_PROFILE_REVISION, 0L).coerceAtLeast(0L)
         )
     }
 
@@ -75,13 +79,21 @@ class LatticeProfileStore(context: Context) {
         if (!existing.isNullOrBlank() && existing != photoPath) {
             runCatching { File(existing).delete() }
         }
+        val nextRevision = nextRevisionValue()
         prefs.edit()
             .putString(KEY_NAME, cleanName)
             .putString(KEY_ABOUT, cleanAbout)
             .putString(KEY_PHOTO, photoPath)
             .putBoolean(KEY_ONBOARDED, true)
-            .apply()
-        return LatticeProfile(cleanName, cleanAbout, photoPath, onboarded = true)
+            .putLong(KEY_PROFILE_REVISION, nextRevision)
+            .commit()
+        return LatticeProfile(
+            cleanName,
+            cleanAbout,
+            photoPath,
+            onboarded = true,
+            profileRevision = nextRevision
+        )
     }
 
     fun save(
@@ -95,12 +107,32 @@ class LatticeProfileStore(context: Context) {
         if (!existing.isNullOrBlank() && existing != photoPath) {
             runCatching { File(existing).delete() }
         }
+        val nextRevision = nextRevisionValue()
         prefs.edit()
             .putString(KEY_NAME, cleanName)
             .putString(KEY_ABOUT, cleanAbout)
             .putString(KEY_PHOTO, photoPath)
-            .apply()
-        return LatticeProfile(cleanName, cleanAbout, photoPath, onboarded = true)
+            .putLong(KEY_PROFILE_REVISION, nextRevision)
+            .commit()
+        return LatticeProfile(
+            cleanName,
+            cleanAbout,
+            photoPath,
+            onboarded = true,
+            profileRevision = nextRevision
+        )
+    }
+
+    /** Allocate a fresh revision when a caller broadcasts without a saved profile. */
+    fun nextRevision(): Long {
+        val next = nextRevisionValue()
+        prefs.edit().putLong(KEY_PROFILE_REVISION, next).commit()
+        return next
+    }
+
+    private fun nextRevisionValue(): Long {
+        val current = prefs.getLong(KEY_PROFILE_REVISION, 0L).coerceAtLeast(0L)
+        return if (current == Long.MAX_VALUE) Long.MAX_VALUE else current + 1L
     }
 
     /** Saves a square avatar JPEG under app-private storage and returns its path. */
@@ -126,29 +158,44 @@ class LatticeProfileStore(context: Context) {
         private const val KEY_NAME = "display_name"
         private const val KEY_ABOUT = "about"
         private const val KEY_PHOTO = "photo_path"
+        private const val KEY_PROFILE_REVISION = "profile_revision"
         private const val PROFILE_DIR = "profile"
     }
 }
+
+/** Highest signed profile revision accepted from one peer. */
+data class LatticePeerProfileRevision(
+    val revision: Long,
+    val signature: String,
+    /** SHA-256 of the canonical signed profile bytes that were verified. */
+    val contentDigest: String
+)
 
 /**
  * Avatars received from peers through sealed profile envelopes. Stored under
  * app-private `filesDir/peer_avatars` keyed by the peer's Ed25519 hex, so a
  * contact's photo shows up in contact info and chat headers like any local one.
+ *
+ * The store also persists the highest signed profile revision accepted from
+ * each peer (revision plus signature), so profile rollbacks and unsigned
+ * downgrades are rejected across restarts and history replays can be filtered.
  */
 class LatticePeerProfileStore(context: Context) {
-    private val dir = File(context.applicationContext.filesDir, PEER_DIR).apply { mkdirs() }
+    private val app = context.applicationContext
+    private val dir = File(app.filesDir, PEER_DIR).apply { mkdirs() }
+    private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     fun fileFor(senderHex: String): File? {
-        val safe = senderHex.replace(Regex("[^A-Za-z0-9]"), "").lowercase()
-        if (safe.isEmpty()) return null
+        val safe = safeKey(senderHex) ?: return null
         return File(dir, "$safe.jpg").takeIf { it.exists() }
     }
 
     fun saveAvatar(senderHex: String, base64: String): String? = runCatching {
-        val safe = senderHex.replace(Regex("[^A-Za-z0-9]"), "").lowercase()
-        if (safe.isEmpty() || base64.isBlank()) return null
-        val bytes = android.util.Base64.decode(base64, android.util.Base64.NO_WRAP)
+        val safe = safeKey(senderHex) ?: return null
+        if (base64.isBlank()) return null
+        val bytes = android.util.Base64.decode(base64, android.util.Base64.DEFAULT)
         val bitmap = LatticeImageUtils.decodeBytes(bytes, maxDim = 384) ?: return null
+        dir.mkdirs()
         val target = File(dir, "$safe.jpg")
         FileOutputStream(target).use { out ->
             bitmap.compress(Bitmap.CompressFormat.JPEG, 88, out)
@@ -156,8 +203,49 @@ class LatticePeerProfileStore(context: Context) {
         target.absolutePath
     }.getOrNull()
 
+    /** Highest signed revision accepted from [senderHex], or null if only legacy profiles exist. */
+    fun acceptedProfile(senderHex: String): LatticePeerProfileRevision? {
+        val safe = safeKey(senderHex) ?: return null
+        val raw = prefs.getString(KEY_ACCEPTED_PREFIX + safe, null) ?: return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            val revision = obj.optLong("revision", 0L)
+            val signature = obj.optString("signature")
+            val contentDigest = obj.optString("contentDigest")
+            if (revision > 0L && signature.isNotBlank() && contentDigest.isNotBlank()) {
+                LatticePeerProfileRevision(revision, signature, contentDigest)
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+
+    /** Persist a verified, fresher signed profile revision before it is shown. */
+    fun recordAcceptedProfile(
+        senderHex: String,
+        revision: Long,
+        signature: String,
+        contentDigest: String
+    ): Boolean {
+        val safe = safeKey(senderHex) ?: return false
+        if (revision <= 0L || signature.isBlank() || contentDigest.isBlank()) return false
+        val raw = JSONObject().apply {
+            put("revision", revision)
+            put("signature", signature)
+            put("contentDigest", contentDigest)
+        }.toString()
+        return runCatching {
+            prefs.edit().putString(KEY_ACCEPTED_PREFIX + safe, raw).commit()
+        }.getOrDefault(false)
+    }
+
+    private fun safeKey(senderHex: String): String? =
+        senderHex.replace(Regex("[^A-Za-z0-9]"), "").lowercase().takeIf { it.isNotEmpty() }
+
     private companion object {
         const val PEER_DIR = "peer_avatars"
+        const val PREFS = "lattice_peer_profiles"
+        const val KEY_ACCEPTED_PREFIX = "accepted_v1_"
     }
 }
 

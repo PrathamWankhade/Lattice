@@ -1,5 +1,10 @@
 package mesh.ui.lattice
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -46,8 +51,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -73,16 +80,21 @@ fun IdentityScreen(
     onVerify: (PeerInfo) -> Unit,
     onRevoke: (PeerInfo) -> Unit,
     onReset: () -> Boolean,
-    recoveryCode: () -> String?,
-    onRestore: (String) -> Boolean,
+    recoveryCode: (String) -> String?,
+    onRestore: (String, String) -> Boolean,
     onNotice: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val haptics = rememberLatticeHaptics()
     var confirmReset by remember { mutableStateOf(false) }
+    var showBackup by remember { mutableStateOf(false) }
+    var backupPassphrase by remember { mutableStateOf("") }
+    var backupConfirm by remember { mutableStateOf("") }
     var showRestore by remember { mutableStateOf(false) }
     var restoreCode by remember { mutableStateOf("") }
+    var restorePassphrase by remember { mutableStateOf("") }
     var dragAccum by remember { mutableStateOf(0f) }
 
     val ourHex = remember(ourEd) { bytesToHex(ourEd) }
@@ -168,13 +180,9 @@ fun IdentityScreen(
                     },
                     onBackup = {
                         haptics.softTap()
-                        val code = recoveryCode()
-                        if (code == null) {
-                            onNotice("IDENTITY NOT READY")
-                        } else {
-                            clipboard.setText(AnnotatedString(code))
-                            onNotice("RECOVERY CODE COPIED — TREAT IT LIKE A PRIVATE KEY")
-                        }
+                        backupPassphrase = ""
+                        backupConfirm = ""
+                        showBackup = true
                     },
                     onRestoreClick = {
                         haptics.softTap()
@@ -261,6 +269,79 @@ fun IdentityScreen(
         )
     }
 
+    if (showBackup) {
+        AlertDialog(
+            onDismissRequest = {
+                showBackup = false
+                backupPassphrase = ""
+                backupConfirm = ""
+            },
+            containerColor = LatticeColors.SurfaceHigh,
+            titleContentColor = LatticeColors.TextPrimary,
+            textContentColor = LatticeColors.TextSecondary,
+            title = { Text("Encrypt backup keys", style = LatticeType.Title) },
+            text = {
+                Column {
+                    Text(
+                        "Choose a passphrase to encrypt your recovery code with " +
+                            "PBKDF2-HMAC-SHA256 and AES-256-GCM. The encrypted code is " +
+                            "copied to the clipboard; without the passphrase it cannot be " +
+                            "restored. Treat both like private keys.",
+                        style = LatticeType.BodySecondary
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    SecretField(
+                        value = backupPassphrase,
+                        onValueChange = { backupPassphrase = it },
+                        placeholder = "Passphrase (at least 8 characters)"
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SecretField(
+                        value = backupConfirm,
+                        onValueChange = { backupConfirm = it },
+                        placeholder = "Confirm passphrase"
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    haptics.doubleSoftTap()
+                    when {
+                        backupPassphrase.length < 8 -> {
+                            onNotice("PASSPHRASE MUST BE AT LEAST 8 CHARACTERS")
+                        }
+                        backupPassphrase != backupConfirm -> {
+                            onNotice("PASSPHRASES DO NOT MATCH")
+                        }
+                        else -> {
+                            val code = recoveryCode(backupPassphrase)
+                            if (code == null) {
+                                onNotice("IDENTITY NOT READY")
+                            } else {
+                                copySensitiveText(context, "Lattice recovery code", code)
+                                showBackup = false
+                                backupPassphrase = ""
+                                backupConfirm = ""
+                                onNotice("ENCRYPTED RECOVERY CODE COPIED — TREAT IT LIKE A PRIVATE KEY")
+                            }
+                        }
+                    }
+                }) {
+                    Text("Copy encrypted code", color = LatticeColors.Amber)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showBackup = false
+                    backupPassphrase = ""
+                    backupConfirm = ""
+                }) {
+                    Text("Cancel", color = LatticeColors.TextSecondary)
+                }
+            }
+        )
+    }
+
     if (showRestore) {
         AlertDialog(
             onDismissRequest = { showRestore = false },
@@ -272,8 +353,11 @@ fun IdentityScreen(
                 Column {
                     Text(
                         "Paste a recovery code copied from an earlier Backup keys action. " +
-                            "Restoring replaces the current identity and wipes all local peers, " +
-                            "verification state and queued bundles; contacts must re-verify the restored key.",
+                            "Codes from older builds may start with lattice-key:v1: and need no " +
+                            "passphrase; encrypted lattice-key:v2: codes need the passphrase used " +
+                            "when they were created. Restoring replaces the current identity and " +
+                            "wipes all local peers, verification state and queued bundles; " +
+                            "contacts must re-verify the restored key.",
                         style = LatticeType.BodySecondary
                     )
                     Spacer(modifier = Modifier.height(12.dp))
@@ -298,7 +382,7 @@ fun IdentityScreen(
                             decorationBox = { innerTextField ->
                                 if (restoreCode.isEmpty()) {
                                     Text(
-                                        text = "lattice-key:v1:...",
+                                        text = "lattice-key:v1:... or lattice-key:v2:...",
                                         style = LatticeType.MonoMetric.copy(
                                             color = LatticeColors.TextTertiary,
                                             fontFamily = FontFamily.Monospace
@@ -309,25 +393,35 @@ fun IdentityScreen(
                             }
                         )
                     }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SecretField(
+                        value = restorePassphrase,
+                        onValueChange = { restorePassphrase = it },
+                        placeholder = "Passphrase (encrypted v2 codes only)"
+                    )
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
                     haptics.doubleSoftTap()
-                    val ok = onRestore(restoreCode)
+                    val ok = onRestore(restoreCode, restorePassphrase)
                     if (ok) {
                         showRestore = false
                         restoreCode = ""
+                        restorePassphrase = ""
                         onNotice("IDENTITY RESTORED — LOCAL DATA WIPED")
                     } else {
-                        onNotice("INVALID RECOVERY CODE OR RESTORE FAILED")
+                        onNotice("INVALID CODE / PASSPHRASE OR RESTORE FAILED")
                     }
                 }) {
                     Text("Restore", color = LatticeColors.Cyan)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showRestore = false }) {
+                TextButton(onClick = {
+                    showRestore = false
+                    restorePassphrase = ""
+                }) {
                     Text("Cancel", color = LatticeColors.TextSecondary)
                 }
             }
@@ -338,6 +432,63 @@ fun IdentityScreen(
 // ---------------------------------------------------------------------------
 //  Self identity
 // ---------------------------------------------------------------------------
+
+/** Masked single-line field for backup/restore passphrases. */
+@Composable
+private fun SecretField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(LatticeShapes.CardSmall)
+            .background(LatticeColors.SurfaceLow)
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    ) {
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = LatticeType.MonoMetric.copy(
+                color = LatticeColors.TextPrimary,
+                fontFamily = FontFamily.Monospace
+            ),
+            visualTransformation = PasswordVisualTransformation(),
+            cursorBrush = SolidColor(LatticeColors.Cyan),
+            modifier = Modifier.fillMaxWidth(),
+            decorationBox = { innerTextField ->
+                if (value.isEmpty()) {
+                    Text(
+                        text = placeholder,
+                        style = LatticeType.MonoMetric.copy(
+                            color = LatticeColors.TextTertiary,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    )
+                }
+                innerTextField()
+            }
+        )
+    }
+}
+
+/**
+ * Copy a recovery code with the sensitive-content flag on Android 13+ so the
+ * system clipboard preview does not display the key material.
+ */
+private fun copySensitiveText(context: Context, label: String, text: String) {
+    val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        ?: return
+    val clip = ClipData.newPlainText(label, text)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        clip.description.extras = android.os.PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+    }
+    manager.setPrimaryClip(clip)
+}
 
 @Composable
 private fun SelfIdentityCard(
@@ -398,7 +549,7 @@ private fun SelfIdentityCard(
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = "Identity keys are protected by Android Keystore (hardware-backed where available). Backup copies the recovery code to clipboard.",
+                text = "Identity keys are protected by Android Keystore (hardware-backed where available). Backup keys encrypts the recovery code with your passphrase and copies it to the clipboard.",
                 style = LatticeType.BodySecondary,
                 color = LatticeColors.TextTertiary
             )

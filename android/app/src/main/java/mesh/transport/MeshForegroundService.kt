@@ -168,6 +168,8 @@ class MeshForegroundService : Service() {
         val PRESENCE_BEACON_INTERVAL_MS = 30_000L
         val PACKET_TYPE_PRESENCE = 0x01
         val PACKET_TYPE_PROVISIONING = 0x07
+        /** Rotating scan-response token length (no stable hint or key material). */
+        private const val ADV_PAYLOAD_BYTES = 12
         /** Outer frame header on the wire: 40 bytes before the payload. */
         private const val FRAME_HEADER_BYTES = 40
         private const val WAKELOCK_TAG = "OneBitMesh:ble"
@@ -325,7 +327,8 @@ class MeshForegroundService : Service() {
         var device: BluetoothDevice? = null,
         val outboundQueue: Channel<ByteArray> = Channel(128),
         var inFlightAck: CompletableDeferred<Boolean>? = null,
-        var writerJob: Job? = null
+        var writerJob: Job? = null,
+        val connectedAtMs: Long = System.currentTimeMillis()
     )
 
     private val activePeers = ConcurrentHashMap<String, PeerSession>()
@@ -333,11 +336,13 @@ class MeshForegroundService : Service() {
     /** Addresses whose peer won the central tie-breaker; do not dial them. */
     private val tieBreakCooldownUntil = ConcurrentHashMap<String, Long>()
     /**
-     * Stable 8-byte routing hint from each scanned address. BLE addresses are
-     * random and change whenever advertising restarts, so the hint is the only
-     * reliable way to tell that two scan results are the same physical peer.
+     * Ephemeral advertisement token observed from each scanned address. The
+     * 12-byte token rotates every advertising epoch and on process restart, so
+     * it only correlates duplicate sightings of one phone within the current
+     * epoch. Once a signed presence beacon arrives, duplicate links are
+     * resolved against the authenticated Ed25519 identity instead.
      */
-    private val addressAdvHint = ConcurrentHashMap<String, String>()
+    private val addressAdvToken = ConcurrentHashMap<String, String>()
 
     private val binder = LocalBinder()
 
@@ -554,7 +559,9 @@ class MeshForegroundService : Service() {
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
             .build()
 
-        // Scan response: 12-byte payload (dest hint + nonce) as service data.
+        // Scan response: 12-byte ephemeral rotating token as service data.
+        // It changes every advertising epoch and never carries the stable
+        // routing hint or public key.
         val scanResponse = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .addServiceData(ParcelUuid(SERVICE_UUID), payload)
@@ -594,20 +601,21 @@ class MeshForegroundService : Service() {
                 }
                 if (existing != null) return
 
-                // A phone that restarted advertising shows up as a new random
-                // address but advertises the same routing hint. Keep exactly one
-                // link per physical peer: prefer our central link, otherwise
-                // replace the older peripheral link with this fresh one.
-                val hint = addressAdvHint[addr]
-                if (hint != null) {
+                // BLE addresses are random and change whenever advertising
+                // restarts. Within one advertising epoch the same phone
+                // advertises the same ephemeral token, so use it to avoid
+                // holding two simultaneous links. Across epoch boundaries the
+                // authenticated presence identity below resolves duplicates.
+                val token = addressAdvToken[addr]
+                if (token != null) {
                     val duplicates = activePeers.entries
-                        .filter { it.key != addr && addressAdvHint[it.key] == hint }
+                        .filter { it.key != addr && addressAdvToken[it.key] == token }
                         .toList()
                     if (duplicates.any { it.value.role == LinkRole.CENTRAL }) {
                         Log.i(
                             TAG,
                             "[Peripheral] Refusing duplicate link to $addr " +
-                                "(central link for hint $hint already up)"
+                                "(central link for ephemeral token already up)"
                         )
                         try {
                             gattServer?.cancelConnection(device)
@@ -620,14 +628,9 @@ class MeshForegroundService : Service() {
                         Log.i(
                             TAG,
                             "[Peripheral] Replacing stale link ${dup.key} with $addr " +
-                                "(same hint $hint)"
+                                "(same ephemeral token)"
                         )
-                        try {
-                            gattServer?.cancelConnection(dup.value.device)
-                        } catch (t: Throwable) {
-                            Log.w(TAG, "cancelConnection failed for ${dup.key}", t)
-                        }
-                        cleanupPeer(dup.key)
+                        dropPeerLink(dup.key)
                     }
                 }
 
@@ -761,17 +764,17 @@ class MeshForegroundService : Service() {
 
             val peerAdv = result.scanRecord?.getServiceData(ParcelUuid(SERVICE_UUID))
                 ?: ByteArray(0)
-            if (peerAdv.size >= 8) {
-                val hintKey = peerAdv.copyOfRange(0, 8).joinToString("") { "%02x".format(it) }
-                addressAdvHint[addr] = hintKey
+            if (peerAdv.size >= ADV_PAYLOAD_BYTES) {
+                val token = hexKey(peerAdv)
+                addressAdvToken[addr] = token
                 // The same phone can appear under several random addresses
-                // after an advertising restart. Never open a second link to a
-                // peer we are already connected to.
+                // within one advertising epoch. Never open a second link to a
+                // peer we are already connected to under the same token.
                 if (activePeers.any { (linkedAddr, _) ->
-                        linkedAddr != addr && addressAdvHint[linkedAddr] == hintKey
+                        linkedAddr != addr && addressAdvToken[linkedAddr] == token
                     }
                 ) {
-                    Log.d(TAG, "Already linked to hint $hintKey; not dialing $addr")
+                    Log.d(TAG, "Already linked to ephemeral token ${token.take(12)}; not dialing $addr")
                     return
                 }
             }
@@ -779,9 +782,10 @@ class MeshForegroundService : Service() {
 
             if (action != 2) return // InitiateConnection
 
-            // Symmetric tie-breaker over the whole advertised payload
-            // (dest hint + rotating nonce). Exactly one side compares greater,
-            // so exactly one side dials. The other stays peripheral-only.
+            // Symmetric tie-breaker over the whole ephemeral payload. Both
+            // sides compare the same 12-byte tokens, so exactly one side dials.
+            // Tokens rotate every epoch, which is why link identity is settled
+            // by the signed presence beacon after connecting.
             val localAdv = meshNode?.advertisingPayload() ?: return
             val now = System.currentTimeMillis()
             if (compareAdvertisements(localAdv, peerAdv) > 0) {
@@ -840,28 +844,24 @@ class MeshForegroundService : Service() {
             ) {
                 // We won the tie-breaker, so our central link is authoritative.
                 // If the same phone is also connected to our GATT server under
-                // an older random address, drop that peripheral duplicate now.
-                val hint = addressAdvHint[addr]
-                if (hint != null) {
+                // an older random address that still carries the same ephemeral
+                // token, drop that peripheral duplicate now.
+                val token = addressAdvToken[addr]
+                if (token != null) {
                     val duplicates = activePeers.entries
                         .filter {
                             it.key != addr &&
                                 it.value.role == LinkRole.PERIPHERAL &&
-                                addressAdvHint[it.key] == hint
+                                addressAdvToken[it.key] == token
                         }
                         .toList()
                     for (dup in duplicates) {
                         Log.i(
                             TAG,
                             "[Central] Dropping redundant peripheral link ${dup.key} " +
-                                "for hint $hint"
+                                "for ephemeral token"
                         )
-                        try {
-                            gattServer?.cancelConnection(dup.value.device)
-                        } catch (t: Throwable) {
-                            Log.w(TAG, "cancelConnection failed for ${dup.key}", t)
-                        }
-                        cleanupPeer(dup.key)
+                        dropPeerLink(dup.key)
                     }
                 }
                 Log.i(TAG, "[Central] Connected to $addr, requesting MTU 512")
@@ -1088,22 +1088,54 @@ class MeshForegroundService : Service() {
     }
 
     /**
-     * Send a profile control envelope to every known peer with a usable
+     * Send a signed profile control envelope to every known peer with a usable
      * X25519 key. Peers use the signed sender identity for attribution, so a
      * name change becomes visible in their contact sheet without a new QR.
+     *
+     * The envelope carries a monotonic revision signed by this identity's
+     * Ed25519 key over the canonical `mesh/profile/v1` bytes. Callers that
+     * just saved a [mesh.ui.lattice.LatticeProfile] pass its allocated
+     * [revision]; otherwise a fresh revision is allocated here.
      */
-    fun broadcastProfile(displayName: String, about: String, photoBase64: String? = null) {
-        updateLocalProfile(displayName, about)
+    fun broadcastProfile(
+        displayName: String,
+        about: String,
+        photoBase64: String? = null,
+        revision: Long? = null
+    ) {
+        val cleanName = displayName.trim()
+        val cleanAbout = about.trim()
+        val cleanPhoto = photoBase64?.takeIf { it.isNotBlank() }
+        val profileRevision = revision?.takeIf { it > 0L }
+            ?: mesh.ui.lattice.LatticeProfileStore(this).nextRevision()
+        val photoBytes = mesh.ui.lattice.LatticeProfileSigning.decodePhoto(cleanPhoto)
+        if (photoBytes == null) {
+            Log.w(TAG, "Skipping profile broadcast: photo is not valid base64")
+            return
+        }
+        val signer = meshNode
+        if (signer == null) {
+            Log.w(TAG, "Skipping profile broadcast: mesh node not initialized")
+            return
+        }
+        val signature = signer.signProfile(profileRevision, cleanName, cleanAbout, photoBytes)
+        if (signature == null) {
+            Log.w(TAG, "Skipping profile broadcast: profile signing failed")
+            return
+        }
+        updateLocalProfile(cleanName, cleanAbout)
         val body = mesh.ui.lattice.LatticePayload.encode(
             mesh.ui.lattice.LatticePayload.Content.Profile(
-                displayName = displayName.trim(),
-                about = about.trim(),
-                photoBase64 = photoBase64?.takeIf { it.isNotBlank() }
+                displayName = cleanName,
+                about = cleanAbout,
+                photoBase64 = cleanPhoto,
+                revision = profileRevision,
+                signature = mesh.ui.lattice.LatticeProfileSigning.encodeSignature(signature)
             )
         ).toByteArray(Charsets.UTF_8)
-        val ourEd = meshNode?.ourPublicKey() ?: return
-        val peers = meshNode?.getAllPeers().orEmpty()
-        Log.i(TAG, "Broadcasting profile to ${peers.size} stored peers (node=${meshNode != null})")
+        val ourEd = signer.ourPublicKey()
+        val peers = signer.getAllPeers()
+        Log.i(TAG, "Broadcasting signed profile rev=$profileRevision to ${peers.size} stored peers")
         for (peer in peers) {
             if (peer.peerEd.size != 32 || peer.peerEd.contentEquals(ourEd)) continue
             if (peer.peerX.size != 32 || peer.peerX.all { it == 0.toByte() }) {
@@ -1111,7 +1143,7 @@ class MeshForegroundService : Service() {
                 continue
             }
             val ok = sendDirectMessage(peer.peerEd, peer.peerX, body)
-            Log.i(TAG, "Profile envelope to ${peer.nickname}: ok=$ok")
+            Log.i(TAG, "Profile envelope rev=$profileRevision to ${peer.nickname}: ok=$ok")
         }
     }
 
@@ -1122,7 +1154,10 @@ class MeshForegroundService : Service() {
         // back to "any active peer" is only a relay hint: the store-and-forward
         // queue still carries the bundle if the recipient is not adjacent.
         val recipientAddr = addressPeer.entries
-            .firstOrNull { it.value.peerEd.contentEquals(recipientEd) }
+            .firstOrNull {
+                activePeers.containsKey(it.key) &&
+                    it.value.peerEd.contentEquals(recipientEd)
+            }
             ?.key
         val addr = recipientAddr ?: activePeers.keys.firstOrNull()
         // Size fragments to the negotiated ATT MTU so every frame (40-byte
@@ -1239,7 +1274,6 @@ class MeshForegroundService : Service() {
         val ourEd = meshNode?.ourPublicKey() ?: ByteArray(0)
         val peers = (meshNode?.getAllPeers() ?: emptyList())
             .filter { ourEd.isEmpty() || !it.peerEd.contentEquals(ourEd) }
-            .filter { !isPlaceholderPeer(it.peerEd) }
         val out = mutableListOf<LiveNode>()
         val matchedAddresses = HashSet<String>()
         val seenPeers = HashSet<String>()
@@ -1748,7 +1782,9 @@ class MeshForegroundService : Service() {
     }
 
     private fun addressForPeerEd(peerEd: ByteArray): String? =
-        addressPeer.entries.firstOrNull { it.value.peerEd.contentEquals(peerEd) }?.key
+        addressPeer.entries.firstOrNull {
+            activePeers.containsKey(it.key) && it.value.peerEd.contentEquals(peerEd)
+        }?.key
 
     private fun hexKey(bytes: ByteArray): String =
         bytes.joinToString("") { "%02x".format(it) }
@@ -1925,7 +1961,10 @@ class MeshForegroundService : Service() {
         meshNode = null
         addressPeer.clear()
         addressRssi.clear()
+        addressAdvToken.clear()
+        tieBreakCooldownUntil.clear()
         pendingOutgoing.clear()
+        lastScanResultMs = 0L
         uiMessages.clear()
         messagesState.value = emptyList()
         nodesState.value = emptyList()
@@ -1935,19 +1974,11 @@ class MeshForegroundService : Service() {
         pendingGrants.clear()
         provisioningState.value = ProvisioningState()
 
-        val dbFile = getDatabasePath("mesh_relay.db")
-        dbFile.delete()
-        File(dbFile.path + "-wal").delete()
-        File(dbFile.path + "-shm").delete()
-        File(dbFile.path + "-journal").delete()
-
-        // Clear all wrapped key material from Keystore (DB key and identity seeds).
-        // The Keystore key itself cannot be deleted, but without the blobs the
-        // secrets are unrecoverable. A new DB key and identity seeds will be
-        // generated on the next init.
-        KeystoreHelper.getInstance(this).clearAllWrappedKeys()
-
-        return true
+        val wiped = IdentityChangeWipe.wipe(this)
+        if (!wiped) {
+            Log.e(TAG, "Identity-change wipe left local files behind; refusing to continue")
+        }
+        return wiped
     }
 
     private fun startRebuiltNode(restoredSeeds: Pair<ByteArray, ByteArray>?): Boolean {
@@ -1978,6 +2009,9 @@ class MeshForegroundService : Service() {
 
     private fun cleanupPeer(addr: String) {
         pendingOutgoing.remove(addr)
+        addressPeer.remove(addr)
+        addressAdvToken.remove(addr)
+        addressRssi.remove(addr)
         val session = activePeers.remove(addr) ?: return
         session.writerJob?.cancel()
         session.outboundQueue.close()
@@ -1985,6 +2019,49 @@ class MeshForegroundService : Service() {
         meshNode?.onPeerDisconnected(addr)
         refreshNodes()
         refreshTelemetry()
+    }
+
+    /** Close a duplicate link and forget its local link state. */
+    private fun dropPeerLink(addr: String) {
+        val session = activePeers[addr] ?: return
+        try {
+            if (session.role == LinkRole.PERIPHERAL) {
+                gattServer?.cancelConnection(session.device)
+            } else {
+                session.gattClient?.disconnect()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to close duplicate link $addr", t)
+        }
+        cleanupPeer(addr)
+    }
+
+    /**
+     * Keep one link per authenticated peer identity. Signed presence beacons
+     * reveal the peer's Ed25519 key on each link; if two random addresses map
+     * to the same key (for example across an advertising-epoch rotation),
+     * prefer a central link and then the older established session.
+     */
+    private fun reconcileIdentityLinks(addr: String, peerEd: ByteArray) {
+        val candidates = activePeers.keys.filter { other ->
+            other == addr ||
+                addressPeer[other]?.peerEd?.contentEquals(peerEd) == true
+        }
+        if (candidates.size <= 1) return
+        val winner = candidates.minWithOrNull(
+            compareBy<String> { activePeers[it]?.role != LinkRole.CENTRAL }
+                .thenBy { activePeers[it]?.connectedAtMs ?: Long.MAX_VALUE }
+                .thenBy { it }
+        ) ?: return
+        for (loser in candidates) {
+            if (loser == winner) continue
+            Log.i(
+                TAG,
+                "Dropping duplicate link $loser for authenticated peer " +
+                    "${hexKey(peerEd).take(12)} (kept $winner)"
+            )
+            dropPeerLink(loser)
+        }
     }
 
     private fun startMaintenanceLoop() {
@@ -2074,6 +2151,7 @@ class MeshForegroundService : Service() {
                     1, // TOFU until QR verification
                     beaconInfo.timestampMs
                 )
+                reconcileIdentityLinks(addr, beaconInfo.peerEd)
                 refreshNodes()
             }
         }
@@ -2114,6 +2192,7 @@ class MeshForegroundService : Service() {
                     confirmed = true,
                     timestampMs = System.currentTimeMillis()
                 )
+                if (!acceptIncomingProfile(message)) continue
                 uiMessages.add(message)
                 messagesState.value = uiMessages.toList()
                 // Group-create/group-chat envelopes belong to a group
@@ -2217,9 +2296,92 @@ class MeshForegroundService : Service() {
     }
 
     /**
-     * Persist a peer's shared avatar (carried inside a profile envelope) so the
-     * UI can show it in contact info and chat headers. Runs in the service so a
-     * photo still arrives when the conversation UI is not in the foreground.
+     * Verify and rate-limit profile control envelopes before they are shown.
+     *
+     * Signed profiles must carry a positive monotonic revision and a valid
+     * Ed25519 signature by the sender's identity key. Once a signed revision
+     * is accepted, unsigned profiles and revisions that are not strictly newer
+     * are ignored. Unsigned legacy profiles are still accepted while no signed
+     * revision is stored, keeping v2.4.0 peers compatible.
+     */
+    @Synchronized
+    private fun acceptIncomingProfile(message: UiMessage): Boolean {
+        val profile = mesh.ui.lattice.LatticePayload.decode(message.body)
+            as? mesh.ui.lattice.LatticePayload.Content.Profile ?: return true
+        val senderEd = message.senderEd
+        if (senderEd.size != 32) return false
+        val senderHex = senderEd.joinToString("") { "%02x".format(it) }
+        val store = mesh.ui.lattice.LatticePeerProfileStore(this)
+        val accepted = store.acceptedProfile(senderHex)
+        if (!profile.isSigned) {
+            if (accepted != null) {
+                Log.w(
+                    TAG,
+                    "Ignoring unsigned profile from ${senderHex.take(12)}…: " +
+                        "signed revision ${accepted.revision} already stored"
+                )
+                return false
+            }
+            return true
+        }
+        if (profile.revision <= 0L || profile.signature == null) {
+            Log.w(TAG, "Ignoring malformed signed profile from ${senderHex.take(12)}…")
+            return false
+        }
+        if (accepted != null && profile.revision <= accepted.revision) {
+            Log.w(
+                TAG,
+                "Ignoring profile revision ${profile.revision} <= ${accepted.revision} " +
+                    "from ${senderHex.take(12)}…"
+            )
+            return false
+        }
+        val photoBytes = mesh.ui.lattice.LatticeProfileSigning.decodePhoto(profile.photoBase64)
+            ?: return false
+        val signature = mesh.ui.lattice.LatticeProfileSigning.decodeSignature(profile.signature)
+            ?: return false
+        val node = meshNode ?: return false
+        if (!node.verifyProfile(
+                senderEd,
+                profile.revision,
+                profile.displayName,
+                profile.about,
+                photoBytes,
+                signature
+            )
+        ) {
+            Log.w(
+                TAG,
+                "Rejected profile signature for revision ${profile.revision} " +
+                    "from ${senderHex.take(12)}…"
+            )
+            return false
+        }
+        val contentDigest = mesh.ui.lattice.LatticeProfileSigning.profileContentDigest(
+            profile.revision,
+            profile.displayName,
+            profile.about,
+            profile.photoBase64
+        ) ?: return false
+        if (!store.recordAcceptedProfile(
+                senderHex,
+                profile.revision,
+                profile.signature,
+                contentDigest
+            )
+        ) {
+            Log.e(TAG, "Failed to persist accepted profile revision ${profile.revision}")
+            return false
+        }
+        Log.i(TAG, "Accepted signed profile revision ${profile.revision} from ${senderHex.take(12)}…")
+        return true
+    }
+
+    /**
+     * Persist a peer's shared avatar (carried inside an already accepted
+     * profile envelope) so the UI can show it in contact info and chat
+     * headers. Runs in the service so a photo still arrives when the
+     * conversation UI is not in the foreground.
      */
     private fun routeProfileAvatar(message: UiMessage) {
         val content = mesh.ui.lattice.LatticePayload.decode(message.body)
@@ -2245,10 +2407,9 @@ class MeshForegroundService : Service() {
     }
 
     /**
-     * Lexicographic comparison of the advertised payloads. The payload starts
-     * with the stable dest hint and ends with the rotating nonce, so two nodes
-     * never disagree about which one is greater unless they advertise the same
-     * identity.
+     * Lexicographic comparison of the 12-byte ephemeral advertised tokens.
+     * Both nodes compare the same token pair, so they never disagree about
+     * which side dials unless the tokens are identical.
      */
     private fun compareAdvertisements(local: ByteArray, peer: ByteArray): Int {
         val shared = minOf(local.size, peer.size)
@@ -2258,21 +2419,6 @@ class MeshForegroundService : Service() {
             if (a != b) return a - b
         }
         return local.size - peer.size
-    }
-
-    /**
-     * Radio encounters create a placeholder peer id: the 8-byte routing hint
-     * repeated four times. Those rows have no identity and must not appear as
-     * nodes; once the signed presence beacon arrives the real row replaces it.
-     */
-    private fun isPlaceholderPeer(ed: ByteArray): Boolean {
-        if (ed.size != 32) return false
-        val first = ed.copyOfRange(0, 8)
-        if (first.all { it == 0.toByte() }) return false
-        for (offset in 8..24 step 8) {
-            if (!ed.copyOfRange(offset, offset + 8).contentEquals(first)) return false
-        }
-        return true
     }
 
     private fun acquireWakeLock() {

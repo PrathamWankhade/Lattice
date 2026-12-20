@@ -72,10 +72,49 @@ findings from the security red-flags review:
   bounded relay seen state, and expiry. See [Security model](docs/SECURITY.md)
   and [Feature status](docs/FEATURE_STATUS.md).
 
+## What's new in 2.4.1 (source; not yet published)
+
+The source declares **2.4.1** (`versionCode 9`). The v2.4.1 release has not been
+published; the latest published release remains v2.4.0, and its assets are
+untouched. The v2.4.1 source adds:
+
+- **Transactional delivery and receipts** — durable delivery, message insert,
+  status/seen-ID, custody, transmission log, receipt confirmation, and
+  local-send updates commit in one SQLite transaction and roll back together on
+  failure.
+- **BLE identity privacy** — advertisements carry a rotating 12-byte token per
+  five-minute epoch instead of the stable destination hint; duplicate links are
+  reconciled by authenticated presence identity, and scans never create
+  placeholder peers.
+- **Passphrase-encrypted recovery codes and complete wipe** — new backups use
+  `lattice-key:v2:pbkdf2-sha256-aes-256-gcm:...` (PBKDF2-HMAC-SHA256 with
+  120,000 default iterations, 10,000–300,000 accepted, plus AES-256-GCM) while
+  legacy `lattice-key:v1:` codes remain importable. Restore and reset wipe the
+  database, identity-scoped preferences, sidecars, app-private files/caches,
+  and Keystore blobs/key, preserving only `lattice_profile/onboarded_v2` and
+  refusing to rebuild if the wipe fails.
+- **Signed profile revisions** — Rust signs and verifies canonical
+  `mesh/profile/v1` bytes with a monotonic revision; accepted peers reject bad
+  signatures, rollback, unsigned downgrade after a signed revision, and content
+  substitution.
+- **Reassembly and FFI hardening** — bounded per-peer/global reassembly quotas,
+  metadata caps, and link-peer origin binding; panic boundaries, fail-closed
+  poisoned-lock handling, bounded FFI inputs, and overflow-safe output helpers
+  across the exports.
+- **External release signing gate** — release Gradle tasks require private
+  keystore material via `lattice.release.*` properties or `LATTICE_RELEASE_*`
+  environment variables and fail without it; there is no debug fallback. No
+  release keystore, certificate rotation, release build, or publishing has been
+  performed.
+
+These changes have **not** had an independent cryptographic, protocol, FFI, or
+Android security review. Physical BLE/background validation was not re-run;
+emulator-only validation is recorded in [Testing and validation](docs/TESTING.md).
+
 ## What's new in 2.3.0
 
-- **Identity recovery codes** — Settings → Identity & keys now has **Restore
-  keys** beside **Backup keys**. Backup copies
+- **Identity recovery codes (v1; superseded by v2 in the v2.4.1 source)** — Settings → Identity & keys now has **Restore keys** beside
+  **Backup keys**. Backup copies
   `lattice-key:v1:<ed25519-seed>:<x25519-seed>` (64 hex characters per seed) to
   the clipboard; Restore validates it, tears the node down, wipes the local
   database and queued bundles, then reopens the node with the restored seeds
@@ -182,7 +221,7 @@ staying fully offline:
 | [Android setup and installation](android/HOW_TO_RUN.md) | Prerequisites, native builds, Android Studio, installation, and troubleshooting |
 | [System architecture](docs/ARCHITECTURE.md) | Modules, message flow, wire format, sealed envelopes, persistence, and routing |
 | [Security model](docs/SECURITY.md) | Cryptographic protections, identity verification, metadata boundaries, and limitations |
-| [Feature status](docs/FEATURE_STATUS.md) | Implemented hardening, remaining P1/P2 gaps, and validation scope for v2.4.0 |
+| [Feature status](docs/FEATURE_STATUS.md) | Implemented hardening, remaining P1/P2 gaps, and validation scope for v2.4.1 and the historical v2.4.0 baseline |
 | [Testing and validation](docs/TESTING.md) | Rust tests, simulator scenarios, recorded metrics, and physical-device checklists |
 | [Obsidian Grid design system](docs/DESIGN.md) | Visual principles, color tokens, geometric icons, screen rules, and accessibility |
 
@@ -200,7 +239,7 @@ staying fully offline:
 | **Understandable delivery** | Distinct sent, waiting, delivered, and expired states rather than ambiguous offline behavior |
 | **Conversation controls** | Pin, clear, delete, edit, delete-message, copy, and full-screen photo actions |
 | **Local backup** | User-selected JSON export/import for profile, media, groups, reactions and history (identity keys are not included) |
-| **Identity recovery** | Offline `lattice-key:v1:` code of the raw Ed25519/X25519 seeds, copied explicitly to the clipboard and restored with a destructive local wipe |
+| **Identity recovery** | Offline passphrase-encrypted `lattice-key:v2:` code (PBKDF2-HMAC-SHA256 + AES-256-GCM) with legacy `v1` import, full identity-change wipe, and preserved onboarding flag (v2.4.1 source) |
 | **Validated updates** | In-app manifest check, bounded download, SHA-256 and package/version/signing-certificate verification before installer handoff |
 | **Reproducible evaluation** | Seeded multi-node simulation using the real codec, envelope, router, and store |
 
@@ -355,8 +394,14 @@ earlier builds had no default update manifest URL and cannot discover v2.4.0
 in-app; install `Lattice-v2.4.0-debug.apk` manually once (or `adb install -r
 ...`). Installs signed by the same key keep existing data and migrate the legacy
 database on first launch; a signing-key mismatch requires uninstall and loses
-app-private data unless backed up. Future releases must keep the same signing
-certificate and attach a matching `update.json`.
+app-private data unless backed up. Future releases delivered in-app to existing
+debug-signed installs must keep that signing certificate and attach a matching
+`update.json`; a certificate change needs a planned manual migration. Release
+Gradle tasks in the v2.4.1 source require external private keystore
+material via `lattice.release.*` Gradle properties or `LATTICE_RELEASE_*`
+environment variables and fail if it is missing; there is no debug-signing
+fallback. No release keystore, certificate rotation, release build, or
+publishing has been performed.
 
 ## Android experience
 
@@ -436,9 +481,14 @@ numbers help users detect identity substitution. Message history, peers, and
 relay state are stored in a SQLCipher-encrypted database at rest; its random
 256-bit key and the Ed25519/X25519 identity seeds are wrapped by an Android
 Keystore AES-GCM key (StrongBox where available, TEE fallback otherwise). A
-legacy plaintext database is migrated on first open. There is no forward
+legacy plaintext database is migrated on first open. In the v2.4.1 source, new
+recovery codes are passphrase-encrypted (legacy v1 codes still
+import), profile updates carry signed monotonic revisions with rollback
+protection, BLE advertisements rotate a short-lived token, and delivery,
+receipt, and local-send store updates are transactional. There is no forward
 secrecy, group key ratchet, or cryptographic revocation protocol yet, and the
-new storage/crypto path has not had an independent security review.
+storage/crypto and v2.4.1 hardening paths have not had an independent
+security review.
 
 Lattice does **not** claim to be “unhackable.” Relay-visible metadata, physical
 device compromise, malicious recipients, group-member visibility, clipboard
@@ -488,6 +538,12 @@ physical-device checklists are in [Testing and validation](docs/TESTING.md).
   (no independent cryptographic review yet)
 - Authentication-gated destination packet-ID dedup, bounded non-persistent
   relay seen cache, and bounded per-peer BLE outbound queues (first pass)
+- v2.4.1 source hardening (not in published v2.4.0): passphrase-encrypted
+  v2 recovery codes with legacy v1 import and complete identity-change wipe;
+  transactional delivery/receipt storage; rotating BLE advertisement tokens;
+  signed profile revisions with rollback protection; bounded reassembly quotas
+  and link-origin binding; FFI panic/lock/input hardening; external release-signing
+  gate with no debug fallback (no release build or certificate migration done)
 
 ### Planned
 
@@ -496,11 +552,10 @@ physical-device checklists are in [Testing and validation](docs/TESTING.md).
 - Sender-key or MLS-style groups with cryptographic membership, ordering, and
   forward secrecy
 - Identity-key rotation/revocation and forward-secret session ratchets
-- Reassembly hardening, relay quotas/rate limits, capability negotiation, and
-  adversarial/fuzz testing across protocol and FFI boundaries
-- Expanded physical-device BLE reliability matrix, recovery/migration and
-  device-management hardening, storage cleanup, error taxonomy, and
-  accessibility validation
+- Relay quotas/rate limits, capability negotiation, and adversarial/fuzz testing
+  across protocol and FFI boundaries
+- Expanded physical-device BLE reliability matrix, selective storage-cleanup UI,
+  error taxonomy, accessibility validation, and an independent security review
 - Additional long-duration device, battery, and delivery-latency measurements
 - iOS transport and background restoration
 

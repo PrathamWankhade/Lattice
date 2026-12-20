@@ -151,16 +151,47 @@ fun presentThreadMessages(
     return LatticePresentedMessages(visible, editedIds)
 }
 
-/** Latest signed profile control received from each peer. */
-fun latestPeerProfiles(messages: List<UiMessage>): Map<String, LatticePayload.Content.Profile> {
+/**
+ * Latest profile control received from each peer, bounded by verified signed
+ * revision state.
+ *
+ * A signed profile is shown only when it matches the highest revision this
+ * device accepted for that sender after Ed25519 verification. Once any signed
+ * revision has been stored, unsigned legacy profiles and older signed
+ * revisions are ignored (rollback protection). Legacy unsigned profiles remain
+ * visible only while no signed revision exists for that peer, which keeps
+ * upgrades from v2.4.0 peers compatible.
+ */
+fun latestPeerProfiles(
+    messages: List<UiMessage>,
+    acceptedProfile: (String) -> LatticePeerProfileRevision? = { null }
+): Map<String, LatticePayload.Content.Profile> {
     val out = mutableMapOf<String, LatticePayload.Content.Profile>()
     messages.sortedBy { it.timestampMs }.forEach { message ->
         if (message.isOutgoing) return@forEach
         val content = LatticePayload.decode(message.body)
-        if (content is LatticePayload.Content.Profile && content.displayName.isNotBlank()) {
-            val hex = message.senderEd.joinToString("") { "%02x".format(it) }
-            out[hex] = content
+        if (content !is LatticePayload.Content.Profile || content.displayName.isBlank()) {
+            return@forEach
         }
+        val senderHex = message.senderEd.joinToString("") { "%02x".format(it) }
+        val accepted = acceptedProfile(senderHex)
+        val eligible = if (content.isSigned) {
+            val digest = LatticeProfileSigning.profileContentDigest(
+                content.revision,
+                content.displayName,
+                content.about,
+                content.photoBase64
+            )
+            content.revision > 0L &&
+                content.signature != null &&
+                accepted != null &&
+                accepted.revision == content.revision &&
+                accepted.signature == content.signature &&
+                accepted.contentDigest == digest
+        } else {
+            accepted == null
+        }
+        if (eligible) out[senderHex] = content
     }
     return out
 }

@@ -78,7 +78,9 @@ exchange messages**.
 A physical Bluetooth LE device is required for meaningful transport testing.
 Emulator-only verification is limited to build, user-interface, identity
 recovery, and updater checks; it does not validate radio range, vendor
-background policy, or multi-hop delivery.
+background policy, or multi-hop delivery. The v2.4.1 source's
+emulator-only validation is recorded in [the testing guide](../docs/TESTING.md);
+no physical-phone validation was run for those changes.
 
 ## 1. Configure JDK 17
 
@@ -241,20 +243,33 @@ APK output:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The current release is **Lattice v2.4.0** (`versionCode 8`, `versionName
-"2.4.0"`), supporting Android 7.0 (API 24) through Android 15 (API 35). v2.4.0
-replaces the native SQLite backend with bundled SQLCipher/LibTomCrypt and adds
-the keyed open and Keystore identity lifecycle, so rebuild the Rust libraries
-(step 3) for all three ABI targets before assembling. Native libraries from
-v2.3.0 or earlier are not compatible with the v2.4.0 Kotlin code. v2.3.0 added
-the `onebit_mesh_node_open_with_seeds` restore FFI call; v2.1.0 changed the
-native receipt path; v2.2.x was pure Kotlin.
+The latest published release is **Lattice v2.4.0** (`versionCode 8`,
+`versionName "2.4.0"`). The current source declares **v2.4.1** (`versionCode 9`,
+`versionName "2.4.1"`), which has not been published. Both support Android 7.0
+(API 24) through Android 15 (API 35). v2.4.0 replaces the native SQLite backend
+with bundled SQLCipher/LibTomCrypt and adds the keyed open and Keystore identity
+lifecycle, so rebuild the Rust libraries (step 3) for all three ABI targets
+before assembling. Native libraries from v2.3.0 or earlier are not compatible
+with the v2.4.0 Kotlin code. v2.3.0 added the
+`onebit_mesh_node_open_with_seeds` restore FFI call; v2.1.0 changed the native
+receipt path; v2.2.x was pure Kotlin.
 
 For test builds, Gradle accepts quoted overrides such as
 `"-Plattice.versionCode=7"`, `"-Plattice.versionName=2.3.0"`, and
 `"-Plattice.updateManifestUrl=http://10.0.2.2:8765/update.json"`. The checked-in
-defaults are `versionCode 8`, `versionName "2.4.0"`, and the GitHub
+defaults are `versionCode 9`, `versionName "2.4.1"`, and the GitHub
 `update.json` URL described in section 9.
+
+The v2.4.1 source adds a release-signing gate: any `:app` release task requires
+private keystore material via Gradle properties `lattice.release.storeFile`,
+`lattice.release.storePassword`, `lattice.release.keyAlias`, and
+`lattice.release.keyPassword`, or environment variables
+`LATTICE_RELEASE_STORE_FILE`, `LATTICE_RELEASE_STORE_PASSWORD`,
+`LATTICE_RELEASE_KEY_ALIAS`, and `LATTICE_RELEASE_KEY_PASSWORD`. The build fails
+if any value is missing or the keystore file does not exist; there is no
+debug-signing fallback. No release keystore, release build, certificate
+migration, or v2.4.1 publishing has been performed; the published v2.4.0 assets
+remain unchanged and debug-signed.
 
 To build and install in one step with an authorized device connected:
 
@@ -350,7 +365,13 @@ On first launch Lattice shows a three-page introduction:
    shown in Settings → Profile and in contact info. The original avatar file
    stays local; a compact JPEG thumbnail is carried inside sealed profile
    envelopes so known peers can show your photo in contact info and chat
-   headers, and the name and about line propagate to peers as well.
+   headers, and the name and about line propagate to peers as well. In the
+   v2.4.1 source, saving a profile also allocates a monotonic
+   `profile_revision` and signs canonical `mesh/profile/v1` bytes; incoming
+   profile updates are verified before acceptance and stale revisions, unsigned
+   downgrades after a signed revision, tampered signatures, and content
+   substitution are rejected. Accepted revision state is local, with no
+   key-transparency log or cross-device ordering.
 
 Settings → Profile lets you edit the name, about line, and photo later. Saving
 updates signed presence beacons immediately and sends a profile envelope to
@@ -375,25 +396,38 @@ published APK is debug-signed and debuggable, so `adb`/`run-as` can read app
 files (ciphertext) or instrument the running app; treat it as a development
 build.
 
-- **Settings → Identity & keys → Backup keys** copies
-  `lattice-key:v1:<64-hex-ed25519-seed>:<64-hex-x25519-seed>` to the Android
-  clipboard and shows “treat it like a private key.” Anyone who reads the code
-  can impersonate this identity and decrypt captured payloads addressed to it;
-  clipboard managers, keyboards, or other apps with clipboard access can observe
-  it, so store it offline and clear the clipboard afterward.
-- **Restore keys** opens a dialog that accepts the code (whitespace ignored;
-  both 64-hex fields and non-zero seeds required). A malformed code is rejected
-  with `INVALID RECOVERY CODE OR RESTORE FAILED` without changing the current
-  identity. A valid restore tears down the BLE service/node, deletes
-  `mesh_relay.db` plus its `-wal`/`-shm`/`-journal` files, clears wrapped
-  Keystore blobs and the wrapping-key alias, wraps the supplied seeds with a
-  fresh Keystore key, and reopens the node through
-  `onebit_mesh_node_open_with_seeds`. This wipes peers, verification state,
-  database-backed message history, seen IDs, and queued bundles from the
-  replaced identity; SharedPreferences (profile, local group records, chat
-  metadata) and media files are not deleted by this wipe. Contacts see a changed
-  key and must re-verify the restored identity.
-- **Reset identity** uses the same teardown/delete/rebuild path and generates
+The published v2.4.0 APK writes raw `lattice-key:v1:` seed codes and its
+identity restore/reset wipe removes the database, queued bundles, and Keystore
+material while leaving profile/group/chat SharedPreferences and media files.
+The v2.4.1 source changes this to:
+
+- **Settings → Identity & keys → Backup keys** prompts for a non-empty
+  passphrase (with confirmation and masked fields), then copies
+  `lattice-key:v2:pbkdf2-sha256-aes-256-gcm:<iterations>:<salt_hex>:<nonce_hex>:<ciphertext_hex>`
+  to the clipboard and shows “treat it like a private key.” New codes use
+  PBKDF2-HMAC-SHA256 with a 120,000-iteration default (10,000–300,000 accepted),
+  a random 16-byte salt, a 12-byte nonce, and AES-256-GCM with a 128-bit tag
+  and AAD `lattice-key:v2`; the clipboard is marked sensitive on Android 13+
+  where supported. Anyone who obtains the code and passphrase can impersonate
+  this identity and decrypt captured payloads addressed to it, so store it
+  offline and clear the clipboard afterward. Legacy `lattice-key:v1:` codes
+  remain importable.
+- **Restore keys** accepts either a pasted/typed v2 code with its passphrase or
+  a legacy `lattice-key:v1:<64-hex-ed25519-seed>:<64-hex-x25519-seed>` code
+  (whitespace ignored; both 64-hex fields and non-zero seeds required). Invalid
+  or malformed input, a wrong passphrase, or tampered fields is rejected without
+  changing the current identity. A valid restore tears down the BLE
+  service/node, runs `IdentityChangeWipe` to delete `mesh_relay.db` plus its
+  `-wal`/`-shm`/`-journal` siblings; clear known and discovered `lattice_` /
+  `mesh_` SharedPreferences and remove `.xml.bak`/`.xml.tmp` sidecars;
+  recursively clear `filesDir`, `cacheDir`, `externalCacheDir`, and
+  `noBackupFilesDir`; and clear all wrapped Keystore blobs and delete the
+  wrapping-key alias. Only `lattice_profile/onboarded_v2` is preserved. The
+  service refuses to rebuild if the wipe reports failure; otherwise it wraps the
+  supplied seeds with a fresh Keystore key and reopens the node through
+  `onebit_mesh_node_open_with_seeds`. Contacts see a changed key and must
+  re-verify the restored identity.
+- **Reset identity** uses the same teardown/wipe/rebuild path and generates
   fresh identity seeds and a database key before reopening. There is no
   key-rotation protocol, revocation broadcast, forward secrecy, or MLS group
   ratchet; a stolen old identity key can still decrypt previously captured
@@ -409,6 +443,20 @@ build.
   outbound queues are bounded per peer. There is still no anti-replay or
   anti-flooding protocol beyond those limits, and no independent security
   review of the storage/crypto integration.
+- In the v2.4.1 source, durable delivery, message insert,
+  status/seen-ID, custody, transmission-log, receipt-confirmation, and
+  local-send updates commit atomically in one SQLite transaction and roll back
+  together on failure; updates spanning SQLite, SharedPreferences, and media
+  files and the identity wipe/rebuild sequence remain non-atomic. BLE
+  advertisements carry a rotating 12-byte token per five-minute epoch instead of
+  the stable destination hint, duplicate links are reconciled by authenticated
+  presence identity, and scan results never create placeholder peers.
+  Reassembly is bounded by per-peer and global quotas, metadata caps, and
+  link-origin binding; FFI exports have panic boundaries, fail-closed
+  poisoned-lock handling, bounded inputs, and overflow-safe output helpers. No
+  independent cryptographic, protocol, FFI, or Android security review has been
+  performed, and emulator validation does not establish physical BLE radio or
+  background reliability.
 - Groups are local fan-out lists, not a group-key protocol. `groupcreate` and
   `groupchat` envelopes carry the group ID, name, and full member list inside
   each sealed point-to-point envelope, sealed separately for each member
@@ -618,6 +666,13 @@ Requirements and limits:
   `0f4705b28754bce34fca8fb0288221eead871cbff9348cb35279b10eadd2064b`);
   protect that keystore and verify the published SHA-256. A different signing
   key requires uninstall and loses app-private data unless backed up.
+- In the v2.4.1 source, Gradle release tasks require external private
+  keystore material via `lattice.release.*` Gradle properties or
+  `LATTICE_RELEASE_*` environment variables and fail if it is missing or the
+  keystore file does not exist; there is no fallback to the debug key. No
+  release keystore, certificate rotation, release build, or v2.4.1 publishing
+  has been performed, and the published v2.4.0 assets remain unchanged and
+  debug-signed.
 - **v2.2.1 and earlier cannot discover v2.4.0 in-app** because their compiled
   `UPDATE_MANIFEST_URL` was empty. Install `Lattice-v2.4.0-debug.apk` manually
   once (or `adb install -r Lattice-v2.4.0-debug.apk`), after which automatic
@@ -655,7 +710,7 @@ Requirements and limits:
 | Relay test does not use a relay | Increase A–C separation so they cannot form a direct link, then repeat the controlled A–B–C contact sequence |
 | App updates say no channel is configured | This build was compiled with an empty update manifest URL; rebuild with a URL (or the default) |
 | App updates fail with a network/HTTP error | Confirm connectivity and that the release has both `update.json` and the APK asset; automatic startup checks fail silently while manual Check shows the error |
-| Restore keys says invalid recovery code | Paste the full `lattice-key:v1:<64hex>:<64hex>` text with non-zero seeds; a failed parse does not change the current identity |
+| Restore keys says invalid recovery code | Paste the full recovery code with its passphrase (v2.4.1 `lattice-key:v2:pbkdf2-sha256-aes-256-gcm:...`) or a legacy `lattice-key:v1:<64hex>:<64hex>` code with non-zero seeds; a failed parse or wrong passphrase does not change the current identity |
 | Update rejected as wrong key/package/version/digest | Ensure the manifest matches the release APK's `versionCode`, `sha256`, `sizeBytes`, package name and signing key; rejected files are deleted |
 
 ## Next steps

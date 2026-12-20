@@ -70,8 +70,15 @@ object LatticePayload {
             val displayName: String,
             val about: String,
             /** Compact base64 JPEG avatar so peers can show the same photo. */
-            val photoBase64: String? = null
-        ) : Content
+            val photoBase64: String? = null,
+            /** Monotonic per-identity profile revision; 0 for legacy unsigned sends. */
+            val revision: Long = 0L,
+            /** Base64 Ed25519 signature over [LatticeProfileSigning.canonicalMessage]. */
+            val signature: String? = null
+        ) : Content {
+            /** Any revision or signature field means the signed verification path applies. */
+            val isSigned: Boolean get() = revision != 0L || signature != null
+        }
         /**
          * A message that belongs to a group conversation. The transport has no
          * group envelope, so the sender fans this out over direct links; the
@@ -156,6 +163,8 @@ object LatticePayload {
                 obj.put("name", content.displayName)
                 obj.put("about", content.about)
                 content.photoBase64?.takeIf { it.isNotBlank() }?.let { obj.put("photo", it) }
+                if (content.revision != 0L) obj.put("rev", content.revision)
+                content.signature?.takeIf { it.isNotBlank() }?.let { obj.put("sig", it) }
             }
             is Content.GroupChat -> {
                 obj.put("t", "groupchat")
@@ -217,7 +226,9 @@ object LatticePayload {
                 "profile" -> Content.Profile(
                     displayName = json.optString("name"),
                     about = json.optString("about"),
-                    photoBase64 = json.optString("photo").takeIf { it.isNotBlank() }
+                    photoBase64 = json.optString("photo").takeIf { it.isNotBlank() },
+                    revision = json.optLong("rev", 0L),
+                    signature = json.optString("sig").takeIf { it.isNotBlank() }
                 )
                 "groupchat" -> {
                     val membersArray = json.optJSONArray("members")

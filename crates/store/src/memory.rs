@@ -3,7 +3,10 @@ use std::collections::{HashMap, HashSet};
 use mesh_protocol::bundle::BundleStatus;
 use mesh_protocol::ids::{DestHint, PacketId};
 
-use crate::model::{BundleStore, NeighborRecord, StoreError, StoredBundle, TransmissionEntry};
+use crate::model::{
+    BundleStore, MessageRecord, NeighborRecord, StoreError, StoreOp, StoredBundle,
+    TransmissionEntry,
+};
 
 #[derive(Default)]
 pub struct MemoryStore {
@@ -13,11 +16,28 @@ pub struct MemoryStore {
     logs: Vec<TransmissionEntry>,
     log_ids: HashSet<[u8; 16]>,
     neighbors: HashMap<[u8; 32], NeighborRecord>,
+    messages: HashMap<[u8; 16], (MessageRecord, bool)>,
 }
 
 impl MemoryStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Committed messages, oldest first. Used by tests to assert transactional
+    /// delivery and local-send commits.
+    pub fn messages(&self) -> Vec<(MessageRecord, bool)> {
+        let mut out: Vec<_> = self
+            .messages
+            .values()
+            .map(|(record, confirmed)| (record.clone(), *confirmed))
+            .collect();
+        out.sort_by(|a, b| {
+            a.0.created_at
+                .cmp(&b.0.created_at)
+                .then_with(|| a.0.msg_id.cmp(&b.0.msg_id))
+        });
+        out
     }
 }
 
@@ -265,6 +285,72 @@ impl BundleStore for MemoryStore {
         Ok(next)
     }
 
+    fn apply_atomic(&mut self, ops: &[StoreOp]) -> Result<bool, StoreError> {
+        // Validate every conflict gate before mutating so the in-memory store
+        // has the same rollback semantics as the SQLite transaction.
+        let mut new_bundles: HashSet<PacketId> = HashSet::new();
+        let mut new_seen: HashSet<PacketId> = HashSet::new();
+        for op in ops {
+            match op {
+                StoreOp::InsertBundle(bundle) => {
+                    if self.bundles.contains_key(&bundle.packet_id)
+                        || !new_bundles.insert(bundle.packet_id)
+                    {
+                        return Ok(false);
+                    }
+                }
+                StoreOp::MarkSeen { packet_id, .. } => {
+                    if self.seen.contains_key(packet_id) || !new_seen.insert(*packet_id) {
+                        return Ok(false);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for op in ops {
+            match op {
+                StoreOp::InsertBundle(bundle) | StoreOp::StoreBundle(bundle) => {
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        self.bundles.entry(bundle.packet_id)
+                    {
+                        self.bytes += bundle.raw_frame.len();
+                        slot.insert(bundle.clone());
+                    }
+                }
+                StoreOp::MarkSeen { packet_id, now } => {
+                    self.seen.insert(*packet_id, *now);
+                }
+                StoreOp::SetStatus { packet_id, status } => {
+                    if let Some(bundle) = self.bundles.get_mut(packet_id) {
+                        bundle.status = *status;
+                    }
+                }
+                StoreOp::SetCustody { packet_id, custody } => {
+                    if let Some(bundle) = self.bundles.get_mut(packet_id) {
+                        bundle.custody = *custody;
+                    }
+                }
+                StoreOp::LogTransmission(entry) => {
+                    if self.log_ids.insert(entry.log_id) {
+                        self.logs.push(entry.clone());
+                    }
+                }
+                StoreOp::InsertMessage(record) => {
+                    self.messages
+                        .entry(record.msg_id)
+                        .or_insert_with(|| (record.clone(), false));
+                }
+                StoreOp::ConfirmMessage(msg_id) => {
+                    if let Some((_, confirmed)) = self.messages.get_mut(msg_id) {
+                        *confirmed = true;
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     fn neighbors(&self) -> Vec<NeighborRecord> {
         let mut out: Vec<NeighborRecord> = self.neighbors.values().cloned().collect();
         out.sort_by(|a, b| {
@@ -457,6 +543,72 @@ mod tests {
         assert_eq!(neighbors.len(), 1);
         assert_eq!(neighbors[0].encounter_count, 2);
         assert_eq!(neighbors[0].last_rssi, -60);
+    }
+
+    #[test]
+    fn atomic_commit_gates_roll_back_and_receipts_confirm() {
+        let mut store = MemoryStore::new();
+        let existing = bundle(1, 50, 10_000);
+        let existing_id = existing.packet_id;
+        store.insert(existing).unwrap();
+        store.mark_seen(&existing_id, 1);
+        let fresh = bundle(2, 50, 10_000);
+        let fresh_id = fresh.packet_id;
+
+        // Conflict on the second operation must not leave the first applied.
+        let conflict = [
+            StoreOp::InsertBundle(fresh.clone()),
+            StoreOp::MarkSeen {
+                packet_id: existing_id,
+                now: 10,
+            },
+        ];
+        assert!(!store.apply_atomic(&conflict).unwrap());
+        assert!(!store.contains(&fresh_id));
+        assert_eq!(store.seen_count(), 1);
+
+        let msg = MessageRecord {
+            msg_id: [0x12u8; 16],
+            conv_id: [0x13u8; 16],
+            sender_id: [0x14u8; 32],
+            peer_id: [0x15u8; 32],
+            body: "hello".into(),
+            created_at: 10,
+        };
+        let log = TransmissionEntry {
+            log_id: [0x16u8; 16],
+            packet_id: fresh_id,
+            peer_hint: DestHint([1u8; 8]),
+            action: 1,
+            timestamp: 10,
+            signature: vec![0u8; 64],
+        };
+        let commit = [
+            StoreOp::InsertBundle(fresh),
+            StoreOp::MarkSeen {
+                packet_id: fresh_id,
+                now: 10,
+            },
+            StoreOp::InsertMessage(msg.clone()),
+            StoreOp::LogTransmission(log),
+        ];
+        assert!(store.apply_atomic(&commit).unwrap());
+        assert!(store.contains(&fresh_id));
+        assert_eq!(store.messages().len(), 1);
+        assert!(!store.messages()[0].1);
+        assert!(!store.apply_atomic(&commit).unwrap(), "duplicate gate");
+
+        let confirm = [
+            StoreOp::ConfirmMessage(msg.msg_id),
+            StoreOp::MarkSeen {
+                packet_id: PacketId([0x17u8; 16]),
+                now: 20,
+            },
+        ];
+        assert!(store.apply_atomic(&confirm).unwrap());
+        assert!(store.messages()[0].1);
+        assert!(store.apply_atomic(&confirm).unwrap() == false);
+        assert_eq!(store.messages().len(), 1);
     }
 
     #[test]

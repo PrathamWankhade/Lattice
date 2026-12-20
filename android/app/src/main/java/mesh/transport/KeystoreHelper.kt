@@ -95,21 +95,29 @@ class KeystoreHelper private constructor(
 
     /** Clear all wrapped key material from SharedPreferences and delete the
      * wrapping key. Without either, the secrets are unrecoverable. Call this on
-     * identity reset. */
-    fun clearAllWrappedKeys() {
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .remove(PREF_DB_KEY_WRAPPED)
-            .remove(PREF_IDENTITY_ED_WRAPPED)
-            .remove(PREF_IDENTITY_X_WRAPPED)
-            .commit()
-        try {
+     * identity reset. Returns false if either step could not be confirmed. */
+    fun clearAllWrappedKeys(): Boolean {
+        val prefsCleared = try {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .remove(PREF_DB_KEY_WRAPPED)
+                .remove(PREF_IDENTITY_ED_WRAPPED)
+                .remove(PREF_IDENTITY_X_WRAPPED)
+                .commit()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not clear wrapped key preferences", e)
+            false
+        }
+        val keyDeleted = try {
             if (keyStore.containsAlias(KEYSTORE_ALIAS)) {
                 keyStore.deleteEntry(KEYSTORE_ALIAS)
             }
+            !keyStore.containsAlias(KEYSTORE_ALIAS)
         } catch (e: Exception) {
             Log.w(TAG, "Could not delete Keystore wrapping key", e)
+            false
         }
+        return prefsCleared && keyDeleted
     }
 
     /** Check whether a wrapped database key exists. */

@@ -32,6 +32,8 @@ device integrity, platform behavior, and the user's operational environment.
 | Sender authenticity | Ed25519 signatures are verified inside the recipient-only envelope |
 | Peer discovery authenticity | Presence beacons are signed by the discovered identity |
 | Identity verification | QR safety numbers let users detect identity substitution during verification |
+| Profile freshness (v2.4.1) | Signed monotonic profile revisions over canonical `mesh/profile/v1` bytes; rollback, unsigned downgrade after a signed revision, and content substitution are rejected (no key transparency) |
+| Discovery identity privacy (v2.4.1) | BLE service data carries a rotating 12-byte token per five-minute epoch instead of the stable destination hint; scan results do not create placeholder peers |
 | Relay isolation | Relays route outer headers and ciphertext without decrypting inner messages |
 | Recipient binding | Recipient information is checked inside the ciphertext |
 | Rich content protection | Photo thumbnails, coordinates, GIF IDs, emoji, and reactions travel inside the same sealed envelopes |
@@ -39,26 +41,34 @@ device integrity, platform behavior, and the user's operational environment.
 | Location consent | Coordinates are shared only after a per-action permission request and live sharing expires after 15 minutes |
 | Local retention control | Bundle age/hop expiry, storage caps, and eviction limit stale relay data |
 | Local data at rest | SQLCipher-encrypted database; its 256-bit key and identity private seeds are wrapped by an Android Keystore AES-GCM key |
+| Durable delivery bookkeeping (v2.4.1) | Delivery, message insert, status/seen-ID, custody, transmission log, receipt confirmation, and local-send mutations commit in one SQLite transaction and roll back together on failure |
 | Replay resistance (limited) | Destinations commit packet IDs to `seen_packets` only after authentication for the retention horizon; relays keep a bounded temporary in-memory seen cache. There is no full replay or anti-abuse protocol |
-| Identity recovery | Explicit offline recovery code restores raw Ed25519/X25519 seeds after wiping the local database, peers, trust state, and queued bundles |
+| Identity recovery | Explicit offline recovery code restores the Ed25519/X25519 seeds after a local identity wipe; new v2.4.1 backups are passphrase-encrypted (`lattice-key:v2:`, PBKDF2-HMAC-SHA256 + AES-256-GCM), while legacy `lattice-key:v1:` codes remain importable |
 | In-app updates | HTTPS manifest and APK, bounded download, mandatory SHA-256/size, and package/version/signing-certificate verification before installer handoff |
 
 These mechanisms protect specific parts of the system. They do not make a
 compromised endpoint trustworthy, hide all network metadata, or guarantee delivery.
-Version 2.4.0 implements the P0 storage, identity-key, log, packet-ID, and
-bounded-seen-cache fixes described here. Forward secrecy/session ratchets,
-MLS-style group membership and key rotation, relay quotas/rate limits, full
-reassembly hardening, capability negotiation, fuzzing, and independent
+The published v2.4.0 release implements the P0 storage, identity-key, log,
+packet-ID, bounded-seen-cache, and channel-bound queue fixes described here. The
+v2.4.1 source adds transactional delivery/receipt storage, rotating BLE
+advertisement tokens, passphrase-encrypted recovery codes with legacy import, a
+complete identity-change wipe, signed profile revisions with rollback
+protection, reassembly quotas/origin binding, FFI hardening, and an external
+release-signing gate; the source declares `2.4.1` / `versionCode 9`, and no
+v2.4.1 release has been published. Forward
+secrecy/session ratchets, MLS-style group membership and key rotation, relay
+quotas/rate limits, capability negotiation, fuzzing, and independent
 cryptographic review remain open (see [Feature status](FEATURE_STATUS.md)).
 
 ## Cryptographic building blocks
 
 | Primitive | Role in Lattice |
 | --- | --- |
-| **Ed25519** | Persistent device identity, presence signatures, and inner-message signatures |
+| **Ed25519** | Persistent device identity, presence signatures, inner-message signatures, and signed profile revisions |
 | **X25519** | Ephemeral-to-recipient key agreement for sealed messages |
-| **BLAKE3** | Key derivation, destination hints, safety-number derivation, and deterministic identifiers |
+| **BLAKE3** | Key derivation, destination hints, safety-number derivation, deterministic identifiers, and rotating BLE advertising tokens |
 | **ChaCha20-Poly1305** | Authenticated encryption of the inner envelope |
+| **PBKDF2-HMAC-SHA256 / AES-256-GCM** | Recovery-code v2 passphrase KDF and authenticated encryption (JCA, with PBKDF2 derived directly over `Mac` for API 24 compatibility) |
 | **SQLCipher (bundled)** | Full-database AES-256 encryption at rest (all tables, WAL, journal); raw 256-bit key wrapped by Android Keystore |
 | **Android Keystore** | Hardware-backed (StrongBox where available) AES-GCM wrapping of the SQLCipher key and identity private seeds; blobs stored in app-private SharedPreferences |
 
@@ -122,47 +132,68 @@ channel—for example, in person or through another channel the user already tru
 - The SQLCipher database is encrypted at rest with a random 256-bit key that is
   likewise wrapped by the same Android Keystore key. The database file, WAL,
   and journal siblings contain no plaintext.
-- **Backup keys** copies a recovery code
-  `lattice-key:v1:<64-hex-ed25519-seed>:<64-hex-x25519-seed>` to the Android
-  clipboard. Clipboard contents can be read by keyboards, clipboard managers,
-  and other apps with clipboard access; treat the code exactly like the private
-  key, store it offline, and clear the clipboard afterward.
-- **Restore keys** parses the code and rejects malformed input without changing
-  the current identity. On success it tears down the service node, deletes
-  `mesh_relay.db` and its `-wal`/`-shm` siblings, clears the wrapped blob
-  preferences and deletes the Keystore wrapping-key alias, clears in-memory
-  peer/message/queue state, wraps the supplied seeds with a fresh Keystore key,
-  and reopens the node through `onebit_mesh_node_open_with_seeds`. Peers,
-  verification state, database-backed message history, and queued bundles
-  belong to the replaced identity and are intentionally lost; contacts must
-  re-verify the restored key. Local SharedPreferences (profile, groups, chat
-  metadata) and media files such as avatars and photos are not deleted by the
-  identity wipe.
-- **Reset identity** uses the same teardown/wipe path, clears all Keystore
-  blobs and deletes the wrapping-key alias, then generates fresh identity seeds
-  and a new database key before the new database is opened.
+- **Backup keys** in v2.4.1 prompts for a non-empty
+  passphrase and copies a v2 code
+  `lattice-key:v2:pbkdf2-sha256-aes-256-gcm:<iterations>:<salt_hex>:<nonce_hex>:<ciphertext_hex>`
+  to the clipboard. The KDF is PBKDF2-HMAC-SHA256 implemented directly over
+  `Mac` for API 24 compatibility; by default it uses 120,000 iterations and
+  accepts 10,000–300,000. Each code uses a random 16-byte salt, a random 12-byte
+  nonce, AES-256-GCM with a 128-bit tag and AAD `lattice-key:v2`, and encrypts
+  the 64-byte Ed25519/X25519 seed pair. Legacy
+  `lattice-key:v1:<64-hex-ed25519-seed>:<64-hex-x25519-seed>` codes remain
+  importable. On Android 13+ the clipboard entry is marked sensitive where
+  supported, but keyboards, clipboard managers, and other apps with clipboard
+  access can still observe it; treat the code and passphrase like private keys,
+  store them separately, and clear the clipboard afterward.
+- **Restore keys** accepts a v2 code with its passphrase or a legacy v1 code.
+  Malformed input, wrong passphrases, altered headers/fields, and tampered
+  ciphertext are rejected without changing the current identity. On success it
+  tears down the node and BLE/GATT state, then `IdentityChangeWipe.wipe` removes
+  `mesh_relay.db` and its `-wal`/`-shm`/`-journal` siblings, clears known and
+  discovered `lattice_`/`mesh_` SharedPreferences and deletes `.xml.bak`/
+  `.xml.tmp` sidecars, recursively clears `filesDir`, `cacheDir`,
+  `externalCacheDir`, and `noBackupFilesDir`, clears the wrapped Keystore blobs,
+  and deletes the Keystore wrapping-key alias. Only
+  `lattice_profile/onboarded_v2` is preserved; all profile fields, peers,
+  verification state, database-backed message history, groups, chat metadata,
+  avatars/media, caches, and queued bundles belonging to the replaced identity
+  are intentionally lost. The restored seeds are wrapped under a fresh Keystore
+  key and the node is reopened through `onebit_mesh_node_open_with_seeds`.
+  Contacts must re-verify the restored key. If the wipe reports a failure, the
+  service refuses to rebuild.
+- **Reset identity** uses the same teardown/wipe path, clears all Keystore blobs
+  and deletes the wrapping-key alias, then generates fresh identity seeds and a
+  new database key before the new database is opened. It also preserves only
+  `lattice_profile/onboarded_v2` and refuses to rebuild if the wipe reports
+  failure.
 - **Fail closed:** if the database already records a local identity but the
   wrapped identity seeds are missing from Keystore-backed storage, native open
   fails and the service does not start. Lattice does not silently replace the
   user's identity in that situation; recovery requires **Restore keys** with a
   saved recovery code or an explicit **Reset identity**.
-- A recovery code is unauthenticated raw key material: anyone who possesses it
-  can impersonate that identity, decrypt future traffic addressed to it, and
-  decrypt captured payloads encrypted to that static identity key. There is no
-  passphrase-based wrapping or hardware-backed recovery of the recovery code itself.
-  There is no scheduled rotation, revocation broadcast, or key-transparency
-  mechanism; removing or re-verifying a contact is local state only. Previously
-  captured traffic remains decryptable if the old static identity key leaks.
-- **Crash recovery:** restore/reset deletes the database before rebuilding the
-  node. A crash or rebuild failure between those steps can leave the node
-  unstarted; on a later normal launch a missing identity row (fresh database)
-  starts a new identity, while a database that still has an identity row but no
-  protected seeds fails closed. Restoring an old identity then requires its
-  recovery code; queued data is not atomically preserved or restored. SQLite
-  WAL handles normal process crashes, not this explicit teardown window. On
-  first run or restore, identity seeds are wrapped in Keystore before the
-  database is opened, avoiding a window where a fresh database exists without
-  recoverable seeds.
+- A v2 recovery code is encrypted under the user's passphrase, so an attacker who
+  obtains only the code must guess the passphrase offline; weak or reused
+  passphrases provide little protection. A legacy v1 code remains raw,
+  unauthenticated key material. Anyone who possesses either code (and the v2
+  passphrase) can impersonate that identity, decrypt future traffic addressed to
+  it, and decrypt captured payloads encrypted to that static identity key. There
+  is no hardware-backed recovery of the code itself, scheduled rotation,
+  revocation broadcast, or key-transparency mechanism; removing or re-verifying
+  a contact is local state only. Previously captured traffic remains decryptable
+  if the old static identity key leaks.
+- **Crash recovery:** restore/reset tears down the node and wipes identity state
+  before rebuilding. A crash or rebuild failure between those steps can leave
+  the node unstarted; on a later normal launch a missing identity row (fresh
+  database) starts a new identity, while a database that still has an identity
+  row but no protected seeds fails closed. Restoring an old identity then
+  requires its recovery code; queued data is not atomically preserved or
+  restored. The identity wipe spans SQLite, SharedPreferences, files, and
+  Keystore rather than one transaction, and a wipe failure aborts reconstruction.
+  SQLite WAL and the transactional store operations described below handle
+  normal process crashes and individual delivery/receipt updates, not this
+  explicit teardown window. On first run or restore, identity seeds are wrapped
+  in Keystore before the database is opened, avoiding a window where a fresh
+  database exists without recoverable seeds.
 
 ## Group messaging
 
@@ -219,8 +250,18 @@ the outer protocol. Depending on their vantage point, this can include:
 - packet sizes, fragment counts, contact durations, and exchange timing;
 - outer packet IDs, packet types, destination hints, creation times, TTL, and hops;
 - signed presence information advertised for discovery;
+- rotating BLE advertising tokens and link timing;
 - approximate proximity inferred from Bluetooth signal behavior; and
 - delivery patterns inferred by repeatedly observing contacts.
+
+In the v2.4.1 source, BLE scan-response service data carries a
+12-byte token `BLAKE3("mesh/adv-ephemeral-v2" || dest_hint || process_nonce ||
+epoch)` with a five-minute epoch rather than the legacy stable
+`dest_hint[8] + nonce[4]` payload. Android deduplicates duplicate links by token
+within an epoch, reconciles them using authenticated Ed25519 presence identity,
+and scanning never creates placeholder peer rows. Other radio identifiers,
+presence timing, outer packet destination hints, and signed beacons can still
+permit correlation.
 
 Destination hints are not encryption keys and should not be treated as anonymous
 identifiers with no correlation risk. Users requiring protection against a global
@@ -239,7 +280,9 @@ operational measures beyond the current implementation.
 | Attacker physically controls a device | No guarantee for plaintext already accessible on that endpoint | Use OS lock, updates, encryption, and device revocation procedures |
 | Recipient retains or shares plaintext | The protocol cannot control an authorized recipient after decryption | Choose recipients carefully |
 | Group member or recipient observes group metadata | Members see the full group member list and sender name inside sealed group envelopes | Treat group membership as visible to every member; no MLS/revocation exists |
-| Attacker obtains a recovery code or clipboard contents | Full identity impersonation and decryption of traffic sealed to that identity | Treat the code as the private key; clipboard managers and keyboards are in the exposure surface |
+| Attacker obtains a recovery code or clipboard contents | For v2, offline passphrase guessing is required; once the passphrase is known (or for legacy v1), full identity impersonation and decryption of traffic sealed to that identity follows | Treat the code and passphrase like private keys; weak passphrases, clipboard managers, and keyboards are in the exposure surface |
+| Attacker replays, rolls back, or tampers with a signed profile update | Working tree verifies Ed25519 over canonical revision/content and stores accepted revision/signature/digest; rollback, unsigned downgrade, and content substitution are rejected | Legacy unsigned profiles are accepted until the first signed revision; revision state is local SharedPreferences with no key transparency or cross-device ordering |
+| Nearby observer tracks BLE discovery traffic | Working tree rotates the advertising service-data token every five minutes; scans create no placeholder peers | Other radio identifiers, link timing, and signed presence beacons can still correlate devices |
 | Attacker compromises the update manifest host TLS | Can alter manifest fields, but cannot install an APK signed by a different key | Package/signing-certificate verification against the installed app is the second barrier |
 | Adversary jams Bluetooth or refuses relay service | Not preventable by message cryptography | Delivery is opportunistic, not guaranteed |
 | Global observer analyzes contacts and timing | Current design does not provide strong traffic-analysis resistance | Treat metadata exposure as part of the risk model |
@@ -279,10 +322,14 @@ horizon.
 
 Limits and residual risks:
 
-- SQLCipher and the vendored build have **not yet had an independent
-  cryptographic/security review**. The published APK is debug-signed and
-  debuggable (`run-as` works on debug builds); treat it as a development build
-  rather than a hardened production distribution.
+- SQLCipher, the vendored build, the v2.4.1 recovery v2 KDF/AEAD,
+  rotating BLE token, signed-profile checks, FFI hardening, and transactional
+  store changes have **not had an independent cryptographic/security review**.
+  The published v2.4.0 APK is debug-signed and debuggable (`run-as` works on
+  debug builds); treat it as a development build rather than a hardened
+  production distribution. Release tasks in the v2.4.1 source require
+  external private keystore material and fail without it; no release build,
+  certificate rotation, or publishing has been performed.
 - Root access, a compromised OS, or code execution inside the app process can
   invoke Keystore operations as the app and read decrypted data or unwrap keys
   while the device is unlocked. Keystore raises the bar against raw file
@@ -291,12 +338,19 @@ Limits and residual risks:
   platform protection.
 - Android auto-backup is disabled (`allowBackup=false`, with backup and
   extraction rules excluding app data), but a user-selected Settings backup JSON
-  and recovery codes copied to the clipboard remain explicit plaintext exports.
-- SQLite WAL protects against ordinary process crashes, not every multi-store
-  update: profile/group/preferences, media files, and the database are not
-  written in one transaction. Identity restore/reset deletes the database before
-  reopening, so a crash in that window leaves the old database unrecoverable
-  unless the recovery code was saved.
+  and recovery codes copied to the clipboard remain explicit exports. New v2
+  recovery codes are passphrase-encrypted, while legacy v1 codes are raw seeds;
+  neither form is covered by Android auto-backup.
+- SQLite WAL protects against ordinary process crashes, and in the v2.4.1 source
+  `StoreOp`/`apply_atomic` commits delivery, message insert, status
+  and seen-ID, custody, transmission-log, receipt-confirmation, and local-send
+  mutations in a single SQLite transaction that rolls back on failure. Profile,
+  group, chat-metadata, media, and SharedPreferences updates spanning stores,
+  and the identity-change wipe/rebuild, are still not written in one
+  transaction. Identity restore/reset wipes database, preferences, files, and
+  Keystore state before reopening; a crash in that window can leave the old
+  state unrecoverable unless the recovery code was saved, and a wipe failure
+  refuses reconstruction.
 - There is no attestation, user-authentication-gated Keystore key, or backup of
   the Keystore wrapping key; factory reset or uninstall destroys it, and a
   failed unwrap fails closed rather than exposing data. If the Keystore key is
@@ -316,9 +370,17 @@ A receiver writes the compact JPEG under `filesDir/peer_avatars/<ed25519-hex>.jp
 the sender's original avatar file stays local. Relays see only outer routing
 metadata; peers attribute the update to the sealed sender's Ed25519 identity.
 Contact info derives a peer's Lattice ID from that key and shows a local default
-about line until a profile arrives. Profile envelopes are authenticated by the
-sender's identity key but have no freshness or rollback protection beyond the
-local thread/display order.
+about line until a profile arrives. In the v2.4.1 source, local profile
+saves allocate a strictly monotonic `profile_revision` and Rust signs canonical
+`mesh/profile/v1` bytes (`revision_be64`, length-prefixed UTF-8 name and about,
+and raw decoded photo bytes). Accepted peer state stores `(revision, signature,
+contentDigest)` with `contentDigest` equal to SHA-256 of the canonical signed
+bytes; incoming signed profiles are verified before acceptance, and bad
+signatures, rollback, unsigned downgrade after a signed revision, and history or
+content substitution are rejected. Legacy unsigned profiles remain accepted only
+while no signed revision is stored for that peer. There is no key-transparency
+log or cross-device ordering, and accepted revision state is local
+SharedPreferences.
 
 Chat photos chosen from the camera or gallery are decoded to a bitmap, resized to
 at most 1280 px, and re-encoded as JPEG, which discards EXIF metadata including
@@ -353,12 +415,13 @@ profile/media/group/history data from that JSON without restoring identity keys.
 
 Uninstalling Lattice removes its app-private database, preferences, and media.
 A Settings backup must be restored manually after reinstall; the identity can
-only be recovered if a `lattice-key:v1:` recovery code was saved separately.
-Debug-signed APKs are debuggable, so a host with ADB access can use `run-as` to
-read app files (the copied database and wrapped blobs are ciphertext) or
-instrument the app process while it runs. Do not treat the app sandbox or
-Keystore wrapping as protection against a host that controls a debuggable build
-or the running process.
+only be recovered if a saved `lattice-key:v2:` recovery code (with its
+passphrase) or a legacy `lattice-key:v1:` code was kept separately. Debug-signed
+APKs are debuggable, so a host with ADB access can use `run-as` to read app files
+(the copied database and wrapped blobs are ciphertext) or instrument the app
+process while it runs. Do not treat the app sandbox or Keystore wrapping as
+protection against a host that controls a debuggable build or the running
+process.
 
 ## In-app updater
 
@@ -404,9 +467,13 @@ APK with a different signing key, but it can withhold updates, point at a
 compatible malicious package signed with the same key (if that key is stolen),
 or trigger repeated bounded downloads. The published v2.4.0 APK is signed with
 the standard Android debug keystore (signing-certificate SHA-256
-`0f4705b28754bce34fca8fb0288221eead871cbff9348cb35279b10eadd2064b`); future
-compatible in-app updates must be signed with the same debug keystore, so
-protect that keystore accordingly. There
+`0f4705b28754bce34fca8fb0288221eead871cbff9348cb35279b10eadd2064b`); any
+in-app update delivered to an existing v2.4.0 install must be signed with that
+same certificate unless a certificate migration plan requires a manual install.
+The v2.4.1 source's release Gradle tasks require external/private
+keystore material (`lattice.release.*` Gradle properties or `LATTICE_RELEASE_*`
+environment variables) with no debug fallback; no release keystore, certificate
+rotation, migration plan, or release build has been performed. There
 is no downgrade/rollback support, and the app does not independently detect a
 successful system install until its own version changes on a later launch.
 Automatic startup checks are persisted (default enabled); turning them off
@@ -431,6 +498,13 @@ latency but does not change what the acknowledgement proves. It does not establi
 Similarly, **Waiting for connection** is a local transport state, not evidence that
 a recipient is permanently unreachable. **Expired before delivery** means the
 bundle is no longer eligible for forwarding under its current age or hop policy.
+
+In the v2.4.1 source, delivery, message-insert, packet-status,
+authenticated-seen-ID, custody, transmission-log, receipt-confirmation, and
+local-send bookkeeping commits in single SQLite transactions and rolls back on
+storage failure. That makes local accounting consistent, not a proof that a
+person received or read anything; a peer's acknowledgement still reflects
+transport receipt only.
 
 ## Background reliability
 
@@ -460,6 +534,10 @@ Lattice includes several resource controls:
 
 - per-link token buckets;
 - bounded relay storage and eviction;
+- bounded reassembly quotas (global and per-origin-peer pending-message limits,
+  metadata caps, and link-peer origin binding in the v2.4.1 source);
+- bounded FFI input sizes, panic boundaries, and poisoned-lock fail-closed
+  behavior in the v2.4.1 source;
 - anti-entropy exchange instead of unrestricted flooding;
 - deterministic receipt identifiers;
 - Bloom false-positive recovery probes;
@@ -471,8 +549,9 @@ not eliminate denial of service. A nearby adversary can still jam radio channels
 advertise malformed or excessive traffic, force repeated reconnects, send
 oversized rich payloads up to the fragmentation limit, or discard bundles. A
 malicious update host can also withhold updates or cause bounded repeat
-downloads. Rate limits, group fan-out, and resource budgets should be evaluated
-against real-device capacity before deployment.
+downloads. Relay quotas/rate limits, group fan-out, and resource budgets should
+be evaluated against real-device capacity before deployment; no continuous
+fuzzing, sanitizer run, or independent adversarial review has been performed.
 
 ## Operational recommendations
 
@@ -480,9 +559,11 @@ against real-device capacity before deployment.
    conversations.
 2. **Protect the endpoint.** Use a strong device lock, current OS updates, and
    disk encryption. Lattice's database and identity seeds are encrypted or
-   Keystore-wrapped, but the debug-signed release APK is debuggable, the device
-   UI still displays decrypted messages while the app runs, and a compromised
-   OS or unlocked running device can invoke Keystore operations as the app.
+   Keystore-wrapped, but the published debug-signed release APK is debuggable,
+   the device UI still displays decrypted messages while the app runs, and a
+   compromised OS or unlocked running device can invoke Keystore operations as
+   the app. The v2.4.1 source adds an external-keystore requirement
+   for release builds but has not produced a production-signed APK.
 3. **Treat delivery as transport evidence.** Do not interpret it as a read receipt.
 4. **Expect metadata exposure.** Avoid assuming that sealed sender hides proximity,
    contact timing, or traffic volume.
@@ -492,20 +573,28 @@ against real-device capacity before deployment.
    and physical security can differ substantially from simulator results.
 7. **Review changes cryptographically.** Protocol, identity, envelope, and storage
    changes deserve focused review and regression tests before release.
-8. **Guard recovery codes.** Save any `lattice-key:v1:` code offline like a
-   private key, clear the clipboard after use, and remember that restoring wipes
-   peers, trust state, database history, and queued bundles; contacts must
-   re-verify.
+8. **Guard recovery codes and passphrases.** Save the code offline like a private
+   key, keep the v2 passphrase separate and strong, clear the clipboard after
+   use, and remember that restoring wipes identity-scoped preferences, media,
+   peers, trust state, database history, and queued bundles (preserving only the
+   onboarding flag); contacts must re-verify. Legacy `lattice-key:v1:` codes are
+   raw unencrypted seeds and should be replaced with v2 backups.
 9. **Treat groups as point-to-point fan-out.** Members see the full member list,
    there is no MLS-style membership or ordering, no post-creation membership UI,
    and no cryptographic revocation.
-10. **Protect release signing.** Future in-app updates are accepted only when
-    signed by the same certificate as the installed app; the current release uses
-    the Android debug keystore, so keep it private and verify published SHA-256
-    values independently. Older builds (through v2.2.1) require a one-time manual
-    install before in-app updates work.
+10. **Protect release signing.** Any in-app update accepted by the published
+    debug-signed v2.4.0 app must match that certificate unless users perform a
+    planned manual migration; the v2.4.1 source's release tasks require external
+    private keystore material and never fall back to debug signing. No release
+    keystore or certificate rotation/migration has been performed; verify
+    published SHA-256 values independently. Older builds (through v2.2.1)
+    require a one-time manual install before in-app updates work.
 11. **Do not assume background delivery.** Keep the app available for critical
     transfers or plan for later opportunistic delivery.
+12. **Do not over-trust profile freshness.** Signed revisions reject local
+    rollback, unsigned downgrade after the first signed profile, and content
+    substitution, but there is no key-transparency log or cross-device ordering;
+    verify identity changes through an out-of-band channel.
 
 ---
 

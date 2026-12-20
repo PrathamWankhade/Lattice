@@ -27,7 +27,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use mesh_crypto::provision::{Enrollment, ProvisionedPeer};
 use mesh_protocol::ids::{DestHint, PacketId};
 
-use crate::model::{BundleStore, NeighborRecord, StoreError, StoredBundle, TransmissionEntry};
+use crate::model::{
+    BundleStore, MessageRecord, NeighborRecord, StoreError, StoreOp, StoredBundle,
+    TransmissionEntry,
+};
 
 const SCHEMA: &str = include_str!("../schema.sql");
 
@@ -305,25 +308,14 @@ impl SqliteStore {
         body: &str,
         now: u64,
     ) -> Result<(), StoreError> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO conversations (conv_id, conv_type, updated_at)
-             VALUES (?1, 1, ?2)
-             ON CONFLICT(conv_id) DO UPDATE SET updated_at = excluded.updated_at",
-            params![&conv_id[..], now as i64],
-        )?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO messages
-                (msg_id, conv_id, sender_id, peer_id, body_text, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
-            params![
-                &msg_id[..],
-                &conv_id[..],
-                &sender_id[..],
-                &peer_id[..],
-                body,
-                now as i64
-            ],
-        )?;
+        self.apply_atomic(&[StoreOp::InsertMessage(MessageRecord {
+            msg_id: *msg_id,
+            conv_id: *conv_id,
+            sender_id: *sender_id,
+            peer_id: *peer_id,
+            body: body.to_string(),
+            created_at: now,
+        })])?;
         Ok(())
     }
 
@@ -333,16 +325,17 @@ impl SqliteStore {
     /// The newest `limit` rows are selected first and then reversed so a long
     /// history still shows the most recent conversation without loading the
     /// whole database.
-    pub fn get_messages(&self, limit: usize) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>, String, i64, i64)> {
-        let Ok(mut stmt) = self.conn.prepare(
+    pub fn get_messages(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>, String, i64, i64)>, StoreError> {
+        let mut stmt = self.conn.prepare(
             "SELECT msg_id, sender_id, peer_id, COALESCE(body_text, ''), status, created_at
              FROM messages
              ORDER BY created_at DESC, rowid DESC
              LIMIT ?1",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map(params![limit as i64], |row| {
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
             Ok((
                 row.get::<_, Vec<u8>>(0)?,
                 row.get::<_, Vec<u8>>(1)?,
@@ -351,45 +344,48 @@ impl SqliteStore {
                 row.get::<_, i64>(4)?,
                 row.get::<_, i64>(5)?,
             ))
-        }) else {
-            return Vec::new();
-        };
-        let mut messages: Vec<_> = rows.flatten().collect();
+        })?;
+        let mut messages = Vec::new();
+        for row in rows {
+            messages.push(row?);
+        }
         messages.reverse();
-        messages
+        Ok(messages)
     }
 
     /// Mark an outgoing message as acknowledged by its recipient.
-    pub fn mark_message_confirmed(&mut self, msg_id: &[u8; 16]) -> bool {
-        self.conn
-            .execute(
-                "UPDATE messages SET status = 1 WHERE msg_id = ?1",
-                params![&msg_id[..]],
-            )
-            .map(|changed| changed > 0)
-            .unwrap_or(false)
+    pub fn mark_message_confirmed(&mut self, msg_id: &[u8; 16]) -> Result<bool, StoreError> {
+        self.apply_atomic(&[StoreOp::ConfirmMessage(*msg_id)])
     }
 
     /// Drop every queued bundle of one packet type. Used to purge presence
     /// beacons that older builds stored as relayable bundles.
-    pub fn purge_packet_type(&mut self, packet_type: u8) -> usize {
-        self.conn
-            .execute(
-                "DELETE FROM relay_bundles WHERE packet_type = ?1",
-                params![packet_type as i64],
-            )
-            .unwrap_or(0)
+    pub fn purge_packet_type(&mut self, packet_type: u8) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM relay_bundles WHERE packet_type = ?1",
+            params![packet_type as i64],
+        )?)
     }
 
     /// Forget a peer row, for example this device's own identity left behind
     /// by a self-beacon stored by an older build.
-    pub fn delete_peer(&mut self, peer_id: &[u8; 32]) -> usize {
-        self.conn
-            .execute(
-                "DELETE FROM peers WHERE peer_id = ?1",
-                params![&peer_id[..]],
-            )
-            .unwrap_or(0)
+    pub fn delete_peer(&mut self, peer_id: &[u8; 32]) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM peers WHERE peer_id = ?1",
+            params![&peer_id[..]],
+        )?)
+    }
+
+    /// Delete synthetic peer rows left by older builds' passive scan
+    /// encounters. Those rows were keyed by the 8-byte hint repeated to 32
+    /// bytes with an all-zero X25519 key; scanning no longer creates them.
+    pub fn purge_placeholder_peers(&mut self) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM peers
+             WHERE x25519_pub = x'0000000000000000000000000000000000000000000000000000000000000000'
+               AND hex(peer_id) = hex(dest_hint) || hex(dest_hint) || hex(dest_hint) || hex(dest_hint)",
+            [],
+        )?)
     }
 
     pub fn seen_contains(&self, id: &PacketId) -> bool {
@@ -797,6 +793,88 @@ impl BundleStore for SqliteStore {
         Ok(predictability as f32)
     }
 
+    fn apply_atomic(&mut self, ops: &[StoreOp]) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        for op in ops {
+            match op {
+                StoreOp::InsertBundle(bundle) => {
+                    if insert_bundle_row(&tx, bundle)? == 0 {
+                        return Ok(false);
+                    }
+                }
+                StoreOp::StoreBundle(bundle) => {
+                    insert_bundle_row(&tx, bundle)?;
+                }
+                StoreOp::MarkSeen { packet_id, now } => {
+                    let changed = tx.execute(
+                        "INSERT OR IGNORE INTO seen_packets (packet_id, seen_at)
+                         VALUES (?1, ?2)",
+                        params![&packet_id.0[..], *now as i64],
+                    )?;
+                    if changed == 0 {
+                        return Ok(false);
+                    }
+                }
+                StoreOp::SetStatus { packet_id, status } => {
+                    tx.execute(
+                        "UPDATE relay_bundles SET status = ?2 WHERE packet_id = ?1",
+                        params![&packet_id.0[..], *status as i64],
+                    )?;
+                }
+                StoreOp::SetCustody { packet_id, custody } => {
+                    tx.execute(
+                        "UPDATE relay_bundles SET custody = ?2 WHERE packet_id = ?1",
+                        params![&packet_id.0[..], *custody as i64],
+                    )?;
+                }
+                StoreOp::LogTransmission(entry) => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO transmission_logs
+                            (log_id, packet_id, peer_hint, action, timestamp, signature)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![
+                            &entry.log_id[..],
+                            &entry.packet_id.0[..],
+                            &entry.peer_hint.0[..],
+                            entry.action as i64,
+                            entry.timestamp as i64,
+                            &entry.signature,
+                        ],
+                    )?;
+                }
+                StoreOp::InsertMessage(record) => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO conversations (conv_id, conv_type, updated_at)
+                         VALUES (?1, 1, ?2)
+                         ON CONFLICT(conv_id) DO UPDATE SET updated_at = excluded.updated_at",
+                        params![&record.conv_id[..], record.created_at as i64],
+                    )?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO messages
+                            (msg_id, conv_id, sender_id, peer_id, body_text, status, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+                        params![
+                            &record.msg_id[..],
+                            &record.conv_id[..],
+                            &record.sender_id[..],
+                            &record.peer_id[..],
+                            record.body,
+                            record.created_at as i64,
+                        ],
+                    )?;
+                }
+                StoreOp::ConfirmMessage(msg_id) => {
+                    tx.execute(
+                        "UPDATE messages SET status = 1 WHERE msg_id = ?1",
+                        params![&msg_id[..]],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     fn neighbors(&self) -> Vec<NeighborRecord> {
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT peer_id, dest_hint, nickname, trust_level, last_seen_at,
@@ -829,14 +907,14 @@ impl BundleStore for SqliteStore {
 /// Additional SqliteStore methods not part of the BundleStore trait.
 impl SqliteStore {
     /// Get all known peers, ordered by last_seen_at DESC.
-    pub fn get_all_peers(&self) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>, String, i64, i64)> {
-        let Ok(mut stmt) = self.conn.prepare(
+    pub fn get_all_peers(
+        &self,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>, Vec<u8>, String, i64, i64)>, StoreError> {
+        let mut stmt = self.conn.prepare(
             "SELECT peer_id, dest_hint, x25519_pub, nickname, trust_level, last_seen_at FROM peers
              ORDER BY last_seen_at DESC",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map([], |row| {
+        )?;
+        let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, Vec<u8>>(0)?,
                 row.get::<_, Vec<u8>>(1)?,
@@ -845,10 +923,12 @@ impl SqliteStore {
                 row.get::<_, i64>(4)?,
                 row.get::<_, i64>(5)?,
             ))
-        }) else {
-            return Vec::new();
-        };
-        rows.flatten().collect()
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Drop bundles whose `created_at` is newer than `cutoff`.
@@ -859,13 +939,11 @@ impl SqliteStore {
     /// magnitude too large; those bundles are long past their real expiry and
     /// would otherwise linger forever, because the garbage collector compares
     /// them against a seconds clock too.
-    pub fn drop_bundles_created_after(&mut self, cutoff: u64) -> usize {
-        self.conn
-            .execute(
-                "DELETE FROM relay_bundles WHERE created_at > ?1",
-                params![cutoff as i64],
-            )
-            .unwrap_or(0)
+    pub fn drop_bundles_created_after(&mut self, cutoff: u64) -> Result<usize, StoreError> {
+        Ok(self.conn.execute(
+            "DELETE FROM relay_bundles WHERE created_at > ?1",
+            params![cutoff as i64],
+        )?)
     }
 
     /// Get a peer by their destination hint.
@@ -974,15 +1052,13 @@ impl SqliteStore {
     }
 
     /// Every node this device has enrolled, newest grant first.
-    pub fn get_provisioned_peers(&self) -> Vec<ProvisionedPeer> {
-        let Ok(mut stmt) = self.conn.prepare(
+    pub fn get_provisioned_peers(&self) -> Result<Vec<ProvisionedPeer>, StoreError> {
+        let mut stmt = self.conn.prepare(
             "SELECT peer_id, network_id, role_flags, ttl_secs, storage_bytes,
                     grant_id, granted_by, issued_at, expires_at
              FROM provisioned_peers ORDER BY issued_at DESC",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map([], |row| {
+        )?;
+        let rows = stmt.query_map([], |row| {
             Ok(ProvisionedPeer {
                 peer_id: fixed_bytes(row.get::<_, Vec<u8>>(0)?, 0, "peer_id")?,
                 network_id: fixed_bytes(row.get::<_, Vec<u8>>(1)?, 1, "network_id")?,
@@ -994,10 +1070,12 @@ impl SqliteStore {
                 issued_at: row.get::<_, i64>(7)? as u64,
                 expires_at: row.get::<_, i64>(8)? as u64,
             })
-        }) else {
-            return Vec::new();
-        };
-        rows.flatten().collect()
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Look up the enrollment record of a node this device provisioned.
@@ -1030,6 +1108,33 @@ impl SqliteStore {
             Err(e) => Err(e.into()),
         }
     }
+}
+
+/// Insert one bundle row. With `ignore` false an existing packet ID reports
+/// zero changed rows so [`BundleStore::apply_atomic`] can roll the batch back
+/// as a duplicate conflict.
+fn insert_bundle_row(conn: &Connection, bundle: &StoredBundle) -> Result<usize, StoreError> {
+    Ok(conn.execute(
+        "INSERT OR IGNORE INTO relay_bundles
+            (packet_id, dest_hint, source_hint, packet_type, ttl, max_hops,
+             hop_count, priority, status, custody, raw_frame, expires_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        params![
+            &bundle.packet_id.0[..],
+            &bundle.dest_hint.0[..],
+            &bundle.source_hint.0[..],
+            bundle.packet_type as i64,
+            bundle.ttl as i64,
+            bundle.max_hops as i64,
+            bundle.hop_count as i64,
+            bundle.priority as i64,
+            bundle.status as i64,
+            bundle.custody as i64,
+            &bundle.raw_frame,
+            bundle.expires_at as i64,
+            bundle.created_at as i64,
+        ],
+    )?)
 }
 
 /// Apply a raw 256-bit SQLCipher key. SQLCipher's raw-key syntax bypasses the
@@ -1396,6 +1501,8 @@ fn map_bundle(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredBundle> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::TransmissionAction;
+    use mesh_protocol::bundle::BundleStatus;
 
     fn bundle(n: u8, priority: u8, expires_at: u64) -> StoredBundle {
         let mut packet_id = [0u8; 16];
@@ -1453,6 +1560,28 @@ mod tests {
         assert_eq!(neighbors[0].peer_id, real_id);
         assert_eq!(neighbors[0].last_seen_at, 200);
         assert_eq!(neighbors[0].encounter_count, 1);
+    }
+
+    #[test]
+    fn placeholder_peer_rows_are_purged() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let hint = [7u8; 8];
+        let placeholder_id = [7u8; 32];
+        store
+            .record_encounter(&placeholder_id, &hint, -60, 100)
+            .unwrap();
+        let real_id = [0x11u8; 32];
+        let real_key = [0x22u8; 32];
+        store
+            .upsert_peer(&real_id, &[9u8; 8], &real_key, "peer", 1, 100)
+            .unwrap();
+
+        assert_eq!(store.purge_placeholder_peers().unwrap(), 1);
+        let peers = store.get_all_peers().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].0, real_id.to_vec());
+        // Idempotent once the legacy rows are gone.
+        assert_eq!(store.purge_placeholder_peers().unwrap(), 0);
     }
 
     #[test]
@@ -1573,7 +1702,7 @@ mod tests {
         store.insert(fresh).unwrap();
 
         let cutoff = 1_700_000_000u64 * 100;
-        assert_eq!(store.drop_bundles_created_after(cutoff), 1);
+        assert_eq!(store.drop_bundles_created_after(cutoff).unwrap(), 1);
         assert_eq!(store.len(), 1);
         assert_eq!(
             store.get(&fresh_id).expect("kept").created_at,
@@ -1686,7 +1815,7 @@ mod tests {
         store
             .upsert_peer(&[9u8; 32], &[7u8; 8], &[8u8; 32], "legacy", 1, 1_234)
             .expect("presence upsert on a migrated peers table");
-        let peers = store.get_all_peers();
+        let peers = store.get_all_peers().unwrap();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].0, vec![9u8; 32]);
         assert_eq!(peers[0].2, vec![8u8; 32], "the X25519 key is persisted");
@@ -1832,10 +1961,10 @@ mod tests {
         let identity = store.get_local_identity().unwrap().unwrap();
         assert_eq!(identity.0, ed_pub);
         assert_eq!(identity.1, x_pub);
-        let messages = store.get_messages(10);
+        let messages = store.get_messages(10).unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].3.as_bytes(), message_marker);
-        let peers = store.get_all_peers();
+        let peers = store.get_all_peers().unwrap();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].3.as_bytes(), peer_marker);
         assert!(store.get(&PacketId([0x44u8; 16])).unwrap().raw_frame == bundle_marker);
@@ -1913,8 +2042,8 @@ mod tests {
         // reopening with the correct key must still work and see the rows.
         let reopened = SqliteStore::open_with_key(&path, &key).expect("right key reopens");
         assert!(reopened.legacy_identity_seeds().unwrap().is_none());
-        assert_eq!(reopened.get_messages(10).len(), 1);
-        assert_eq!(reopened.get_all_peers().len(), 2);
+        assert_eq!(reopened.get_messages(10).unwrap().len(), 1);
+        assert_eq!(reopened.get_all_peers().unwrap().len(), 2);
         drop(reopened);
         cleanup_db(&path);
     }
@@ -1993,7 +2122,7 @@ mod tests {
 
         // Correct key reads the rows; wrong key fails before any write.
         let store = SqliteStore::open_with_key(&path, &key).expect("reopen with right key");
-        let messages = store.get_messages(10);
+        let messages = store.get_messages(10).unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].3, message_marker);
         assert_eq!(store.get_local_identity().unwrap().unwrap().0, ed_pub);
@@ -2055,13 +2184,13 @@ mod tests {
     #[test]
     fn provisioned_peer_roundtrip() {
         let mut store = SqliteStore::open_in_memory().unwrap();
-        assert!(store.get_provisioned_peers().is_empty());
+        assert!(store.get_provisioned_peers().unwrap().is_empty());
 
         let p = provisioned_peer(1);
         store.put_provisioned_peer(&p).unwrap();
         store.put_provisioned_peer(&provisioned_peer(2)).unwrap();
 
-        let all = store.get_provisioned_peers();
+        let all = store.get_provisioned_peers().unwrap();
         assert_eq!(all.len(), 2);
         // Newest grant first.
         assert_eq!(all[0].peer_id, [2u8; 32]);
@@ -2070,6 +2199,184 @@ mod tests {
         let one = store.get_provisioned_peer(&[1u8; 32]).unwrap().unwrap();
         assert_eq!(one, provisioned_peer(1));
         assert!(store.get_provisioned_peer(&[9u8; 32]).unwrap().is_none());
+    }
+
+    #[test]
+    fn atomic_delivery_rolls_back_as_a_unit_on_late_storage_failure() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let bundle = bundle(1, 50, 10_000);
+        let id = bundle.packet_id;
+        store.insert(bundle).unwrap();
+
+        let record = MessageRecord {
+            msg_id: [0x21u8; 16],
+            conv_id: [0x22u8; 16],
+            sender_id: [0x23u8; 32],
+            peer_id: [0x24u8; 32],
+            body: "atomic hello".into(),
+            created_at: 100,
+        };
+        let entry = log_entry(id, 9, TransmissionAction::Received.code(), 1);
+        let ops = [
+            StoreOp::MarkSeen {
+                packet_id: id,
+                now: 100,
+            },
+            StoreOp::SetStatus {
+                packet_id: id,
+                status: BundleStatus::Delivered.code(),
+            },
+            StoreOp::InsertMessage(record.clone()),
+            StoreOp::LogTransmission(entry.clone()),
+        ];
+
+        // Make the final write fail after the seen ID, status and message were
+        // written inside the transaction: all of them must roll back.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_txlog BEFORE INSERT ON transmission_logs
+                 BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+            )
+            .unwrap();
+        assert!(store.apply_atomic(&ops).is_err());
+        assert!(!store.seen_contains(&id), "seen ID must roll back");
+        assert_eq!(
+            store.get(&id).unwrap().status,
+            BundleStatus::Pending.code(),
+            "bundle status must roll back"
+        );
+        assert!(
+            store.get_messages(10).unwrap().is_empty(),
+            "message row must roll back"
+        );
+        assert!(store.transmission_logs(10).is_empty());
+
+        // Dropping the failing trigger makes the same batch commit cleanly.
+        store
+            .conn
+            .execute_batch("DROP TRIGGER fail_txlog;")
+            .unwrap();
+        assert!(store.apply_atomic(&ops).unwrap());
+        assert!(store.seen_contains(&id));
+        assert_eq!(
+            store.get(&id).unwrap().status,
+            BundleStatus::Delivered.code()
+        );
+        assert_eq!(store.get_messages(10).unwrap().len(), 1);
+        assert_eq!(store.transmission_logs(10).len(), 1);
+
+        // Retrying the authenticated delivery is a duplicate: the whole batch
+        // reports no commit and does not duplicate rows.
+        assert!(!store.apply_atomic(&ops).unwrap());
+        assert_eq!(store.get_messages(10).unwrap().len(), 1);
+        assert_eq!(store.transmission_logs(10).len(), 1);
+    }
+
+    #[test]
+    fn receipt_confirmation_rolls_back_and_commits_atomically() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        let msg_id = [0x31u8; 16];
+        store
+            .insert_message(
+                &[0x32u8; 16],
+                &msg_id,
+                &[0x33u8; 32],
+                &[0x34u8; 32],
+                "ack me",
+                100,
+            )
+            .unwrap();
+        let receipt_packet = PacketId([0x35u8; 16]);
+        let entry = log_entry(receipt_packet, 4, TransmissionAction::Received.code(), 2);
+        let ops = [
+            StoreOp::ConfirmMessage(msg_id),
+            StoreOp::MarkSeen {
+                packet_id: receipt_packet,
+                now: 200,
+            },
+            StoreOp::LogTransmission(entry),
+        ];
+
+        // Fail the seen-packet gate write; the earlier message confirmation
+        // must roll back with the rest of the receipt transaction.
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_seen BEFORE INSERT ON seen_packets
+                 BEGIN SELECT RAISE(ABORT, 'injected seen failure'); END;",
+            )
+            .unwrap();
+        assert!(store.apply_atomic(&ops).is_err());
+        assert_eq!(
+            store.get_messages(10).unwrap()[0].4,
+            0,
+            "message must remain unconfirmed"
+        );
+        assert!(!store.seen_contains(&receipt_packet));
+
+        store.conn.execute_batch("DROP TRIGGER fail_seen;").unwrap();
+        assert!(store.apply_atomic(&ops).unwrap());
+        assert_eq!(store.get_messages(10).unwrap()[0].4, 1);
+        // Replayed receipt: duplicate gate, no state change.
+        assert!(!store.apply_atomic(&ops).unwrap());
+        assert_eq!(store.get_messages(10).unwrap()[0].4, 1);
+    }
+
+    #[test]
+    fn local_send_commit_survives_reopen_and_duplicate_gate_rolls_back() {
+        let path = temp_db("atomic-send");
+        let key = [0x5Au8; DB_KEY_LEN];
+        let _ = remove_db_files(&path);
+        let send_id = PacketId([0x41u8; 16]);
+        let msg = MessageRecord {
+            msg_id: send_id.0,
+            conv_id: [0x42u8; 16],
+            sender_id: [0x43u8; 32],
+            peer_id: [0x44u8; 32],
+            body: "outbound".into(),
+            created_at: 100,
+        };
+        let bundle = bundle(3, 50, 10_000);
+        let bundle_id = bundle.packet_id;
+        let entry = log_entry(send_id, 5, TransmissionAction::Sent.code(), 3);
+        let send_ops = [
+            StoreOp::InsertBundle(bundle),
+            StoreOp::MarkSeen {
+                packet_id: send_id,
+                now: 100,
+            },
+            StoreOp::InsertMessage(msg),
+            StoreOp::LogTransmission(entry),
+        ];
+
+        {
+            let mut store = SqliteStore::open_with_key(&path, &key).unwrap();
+            assert!(store.apply_atomic(&send_ops).unwrap());
+            // A duplicate-gated batch rolls back earlier non-gated writes.
+            let conflicting = [
+                StoreOp::SetStatus {
+                    packet_id: bundle_id,
+                    status: BundleStatus::Delivered.code(),
+                },
+                StoreOp::MarkSeen {
+                    packet_id: send_id,
+                    now: 101,
+                },
+            ];
+            assert!(!store.apply_atomic(&conflicting).unwrap());
+            assert_eq!(store.get(&bundle_id).unwrap().status, 0);
+        }
+
+        let store = SqliteStore::open_with_key(&path, &key).expect("reopen");
+        let messages = store.get_messages(10).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].3, "outbound");
+        assert!(store.seen_contains(&send_id));
+        assert!(store.get(&bundle_id).is_some());
+        assert_eq!(store.transmission_logs(10).len(), 1);
+        drop(store);
+        cleanup_db(&path);
     }
 
     #[test]
@@ -2082,7 +2389,7 @@ mod tests {
         updated.expires_at = 42;
         store.put_provisioned_peer(&updated).unwrap();
 
-        let all = store.get_provisioned_peers();
+        let all = store.get_provisioned_peers().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].role_flags, 0b1111);
         assert_eq!(all[0].expires_at, 42);
