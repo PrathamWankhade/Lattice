@@ -165,13 +165,18 @@ $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
 ### Compile the FFI library
 
 ```powershell
-cargo ndk `
+cargo ndk --platform 24 `
   -t arm64-v8a `
   -t armeabi-v7a `
   -t x86_64 `
   -o android/app/src/main/jniLibs `
   build --release -p mesh-ffi
 ```
+
+The first Rust build compiles bundled SQLCipher and LibTomCrypt through the
+vendored `libsqlite3-sys` patch and the `sqlcipher-src` crate (no OpenSSL or
+system SQLite); Cargo fetches dependencies as usual on the first build. Use
+`--platform 24` to match the app's minimum Android API level.
 
 The expected outputs are:
 
@@ -236,17 +241,19 @@ APK output:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The current release is **Lattice v2.3.0** (`versionCode 7`, `versionName
-"2.3.0"`), supporting Android 7.0 (API 24) through Android 15 (API 35). v2.3.0
-adds the `onebit_mesh_node_open_with_seeds` restore FFI call, so rebuild the
-Rust libraries (step 3) before assembling if you are upgrading from v2.2.1 or
-older. v2.1.0 changed the native receipt path for older upgrades; v2.2.x was
-pure Kotlin.
+The current release is **Lattice v2.4.0** (`versionCode 8`, `versionName
+"2.4.0"`), supporting Android 7.0 (API 24) through Android 15 (API 35). v2.4.0
+replaces the native SQLite backend with bundled SQLCipher/LibTomCrypt and adds
+the keyed open and Keystore identity lifecycle, so rebuild the Rust libraries
+(step 3) for all three ABI targets before assembling. Native libraries from
+v2.3.0 or earlier are not compatible with the v2.4.0 Kotlin code. v2.3.0 added
+the `onebit_mesh_node_open_with_seeds` restore FFI call; v2.1.0 changed the
+native receipt path; v2.2.x was pure Kotlin.
 
 For test builds, Gradle accepts quoted overrides such as
-`"-Plattice.versionCode=6"`, `"-Plattice.versionName=2.2.1"`, and
+`"-Plattice.versionCode=7"`, `"-Plattice.versionName=2.3.0"`, and
 `"-Plattice.updateManifestUrl=http://10.0.2.2:8765/update.json"`. The checked-in
-defaults are `versionCode 7`, `versionName "2.3.0"`, and the GitHub
+defaults are `versionCode 8`, `versionName "2.4.0"`, and the GitHub
 `update.json` URL described in section 9.
 
 To build and install in one step with an authorized device connected:
@@ -354,13 +361,19 @@ and recovery codes are not exported.
 
 ### Identity backup, restore, and reset
 
-Onboarding generates an Ed25519/X25519 identity and stores its raw 32-byte
-seeds as plaintext rows in the app-private SQLite database
-(`databases/mesh_relay.db`). The app does **not** use SQLCipher or Android
-Keystore/StrongBox wrapping; at-rest protection depends on the Android app
-sandbox, device lock, and platform file-based/full-disk encryption. The
-published APK is debug-signed, so `adb`/`run-as` can read app data on debuggable
-builds.
+Onboarding generates an Ed25519/X25519 identity and wraps its raw 32-byte seeds
+with an Android Keystore AES-GCM key (StrongBox where available, with a TEE
+fallback); the wrapped blobs live in app-private SharedPreferences and the seeds
+never enter the database. Messages, peers, and relay state live in a
+SQLCipher-encrypted database (`databases/mesh_relay.db`) whose random 256-bit
+key is wrapped by the same Keystore key. A legacy plaintext database is
+migrated on first open and its plaintext file and WAL/journal siblings are
+deleted. If the database has an identity row but wrapped seeds are missing, the
+service refuses to start rather than silently replacing the identity. SQLCipher
+and this integration have not yet had an independent security review. The
+published APK is debug-signed and debuggable, so `adb`/`run-as` can read app
+files (ciphertext) or instrument the running app; treat it as a development
+build.
 
 - **Settings → Identity & keys → Backup keys** copies
   `lattice-key:v1:<64-hex-ed25519-seed>:<64-hex-x25519-seed>` to the Android
@@ -372,23 +385,30 @@ builds.
   both 64-hex fields and non-zero seeds required). A malformed code is rejected
   with `INVALID RECOVERY CODE OR RESTORE FAILED` without changing the current
   identity. A valid restore tears down the BLE service/node, deletes
-  `mesh_relay.db` plus its `-wal`/`-shm` files, and reopens the node with the
-  restored seeds through `onebit_mesh_node_open_with_seeds`. This wipes peers,
-  verification state, database-backed message history, seen IDs, and queued
-  bundles from the replaced identity; SharedPreferences (profile, local group
-  records, chat metadata) and media files are not deleted by this wipe.
-  Contacts see a changed key and must re-verify the restored identity.
-- **Reset identity** uses the same teardown/delete/rebuild path without seeded
-  keys and generates a fresh identity. There is no key-rotation protocol,
-  revocation broadcast, forward secrecy, or MLS group ratchet; a stolen old
-  identity key can still decrypt previously captured traffic.
+  `mesh_relay.db` plus its `-wal`/`-shm`/`-journal` files, clears wrapped
+  Keystore blobs and the wrapping-key alias, wraps the supplied seeds with a
+  fresh Keystore key, and reopens the node through
+  `onebit_mesh_node_open_with_seeds`. This wipes peers, verification state,
+  database-backed message history, seen IDs, and queued bundles from the
+  replaced identity; SharedPreferences (profile, local group records, chat
+  metadata) and media files are not deleted by this wipe. Contacts see a changed
+  key and must re-verify the restored identity.
+- **Reset identity** uses the same teardown/delete/rebuild path and generates
+  fresh identity seeds and a database key before reopening. There is no
+  key-rotation protocol, revocation broadcast, forward secrecy, or MLS group
+  ratchet; a stolen old identity key can still decrypt previously captured
+  traffic.
 
 ### Storage, groups, and background limits
 
-- Plain app-private SQLite stores identity seeds, peers, messages, seen packet
-  IDs, and queued relay bundles. Relay storage, bundle age/hops, and the
-  `seen_packets` dedup horizon are bounded, but there is no anti-replay or
-  anti-flooding protocol beyond that finite duplicate window.
+- A SQLCipher-encrypted app-private database stores peers, messages, seen
+  packet IDs, and queued relay bundles; the database key and identity seeds are
+  wrapped by Android Keystore. Relay storage, bundle age/hops, and the
+  `seen_packets` dedup horizon are bounded, destinations commit seen IDs only
+  after authentication, relays use a bounded in-memory seen cache, and BLE
+  outbound queues are bounded per peer. There is still no anti-replay or
+  anti-flooding protocol beyond those limits, and no independent security
+  review of the storage/crypto integration.
 - Groups are local fan-out lists, not a group-key protocol. `groupcreate` and
   `groupchat` envelopes carry the group ID, name, and full member list inside
   each sealed point-to-point envelope, sealed separately for each member
@@ -568,11 +588,11 @@ Each release publishes two assets on the matching GitHub release:
 
 ```json
 {
-  "versionCode": 7,
-  "versionName": "2.3.0",
-  "apkUrl": "https://github.com/PrathamWankhade/Lattice/releases/download/v2.3.0/Lattice-v2.3.0-debug.apk",
-  "sha256": "<64 lowercase hex characters>",
-  "sizeBytes": 35797745,
+  "versionCode": 8,
+  "versionName": "2.4.0",
+  "apkUrl": "https://github.com/PrathamWankhade/Lattice/releases/download/v2.4.0/Lattice-v2.4.0-debug.apk",
+  "sha256": "943a2418d363ffd286a3ffb1fb8c346e455da4f2d3025cd6d73b7fbaa3193602",
+  "sizeBytes": 36092601,
   "notes": "optional release notes"
 }
 ```
@@ -593,14 +613,17 @@ Requirements and limits:
 
 - The manifest is not separately signed; its integrity rests on GitHub/TLS.
   The signing-certificate match against the installed app is the final barrier.
-- Future updates must be signed with the same certificate. The v2.3.0 release
-  APK uses the standard debug keystore; protect that keystore and verify the
-  published SHA-256. A different signing key requires uninstall and loses
-  app-private data unless backed up.
-- **v2.2.1 and earlier cannot discover v2.3.0 in-app** because their compiled
-  `UPDATE_MANIFEST_URL` was empty. v2.3.0 requires a one-time manual install
-  (or `adb install -r Lattice-v2.3.0-debug.apk`), after which automatic checks
-  work. Installs signed by the same debug key keep existing data.
+- Future updates must be signed with the same certificate. The v2.4.0 release
+  APK uses the standard debug keystore (signing-certificate SHA-256
+  `0f4705b28754bce34fca8fb0288221eead871cbff9348cb35279b10eadd2064b`);
+  protect that keystore and verify the published SHA-256. A different signing
+  key requires uninstall and loses app-private data unless backed up.
+- **v2.2.1 and earlier cannot discover v2.4.0 in-app** because their compiled
+  `UPDATE_MANIFEST_URL` was empty. Install `Lattice-v2.4.0-debug.apk` manually
+  once (or `adb install -r Lattice-v2.4.0-debug.apk`), after which automatic
+  checks work. v2.3.0 and later already check the default manifest and can
+  update in-app; installs signed by the same debug key keep existing data (a
+  legacy database is encrypted on first v2.4.0 launch).
 - Automatic startup failures (offline, DNS, or an unpublished manifest 404)
   are silent and leave the previous UI state. Manual Check reports errors and
   offers Retry. There is no downgrade/rollback flow.
@@ -619,7 +642,7 @@ Requirements and limits:
 | `cargo ndk` is not recognized | Run `cargo install cargo-ndk` and add `$env:USERPROFILE\.cargo\bin` to `PATH` |
 | Rust target is missing | Run the `rustup target add ...` command in step 3 |
 | NDK cannot be found | Install NDK r27+ and set `ANDROID_NDK_HOME` to the versioned NDK directory |
-| `libonebit_ffi.so` missing or `UnsatisfiedLinkError` | Rebuild the native libraries, confirm the device ABI artifact exists, then clean/rebuild the Android app. Upgrading from v2.2.1 to v2.3.0 also needs rebuilt libs for `onebit_mesh_node_open_with_seeds` |
+| `libonebit_ffi.so` missing or `UnsatisfiedLinkError` | Rebuild the native libraries for all three ABIs, confirm the device ABI artifact exists, then clean/rebuild the Android app. Upgrading to v2.4.0 needs rebuilt SQLCipher-based libraries; upgrading from v2.2.1 to v2.3.0 also needed rebuilt libs for `onebit_mesh_node_open_with_seeds` |
 | App crashes immediately | Capture `adb logcat -s AndroidRuntime:E OneBitMeshBLE:V MeshNodeWrapper:V` and check native-library loading and permissions |
 | No peers appear | Enable Bluetooth, grant Nearby devices, keep both apps open, and wait about 30 seconds. On Android 11 and earlier, also grant Location and enable Location services |
 | Service remains disconnected | Check Bluetooth state and runtime permissions, then inspect `OneBitMeshBLE` logs for permission or adapter failures |

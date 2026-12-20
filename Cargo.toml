@@ -17,6 +17,9 @@ default-members = [
     "crates/ffi",
 ]
 
+[patch.crates-io]
+libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

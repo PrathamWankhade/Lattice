@@ -208,10 +208,14 @@ unsafe fn str_from(ptr: *const u8, len: u32) -> Option<&'static str> {
 
 // ── C ABI exports ──
 
+/// Open an encrypted node with a 256-bit raw key (passed from Android Keystore).
+/// Returns null for invalid arguments, wrong key, or store errors.
 #[no_mangle]
-pub extern "C" fn onebit_mesh_node_open(
+pub extern "C" fn onebit_mesh_node_open_with_key(
     db_path: *const u8,
     db_path_len: u32,
+    key: *const u8,
+    key_len: u32,
     nickname: *const u8,
     nickname_len: u32,
 ) -> *mut MeshNode {
@@ -219,23 +223,32 @@ pub extern "C" fn onebit_mesh_node_open(
         Some(s) => s,
         None => return std::ptr::null_mut(),
     };
+    if key.is_null() || key_len != 32 {
+        return std::ptr::null_mut();
+    }
+    let mut db_key = [0u8; 32];
+    unsafe {
+        std::ptr::copy_nonoverlapping(key, db_key.as_mut_ptr(), 32);
+    }
     let nickname = match unsafe { str_from(nickname, nickname_len) } {
         Some(s) => s,
         None => return std::ptr::null_mut(),
     };
-    let _ = nickname; // Persisted via save_identity_seeds on first run.
-    open_node(db_path, None)
+    let _ = nickname;
+    open_node(db_path, &db_key, None)
 }
 
-/// Open a node with an explicit Ed25519/X25519 seed pair, replacing any
-/// identity already stored in the database. The Android recovery flow tears the
-/// old node down and wipes the local database before calling this, so the
-/// restored identity starts with no carried-over peers, trust, or bundles.
-/// Returns null for invalid arguments or store errors.
+/// Open an encrypted node with a 256-bit raw key and explicit identity seeds.
+/// The Android recovery flow tears the old node down and wipes the local
+/// database before calling this, so the restored identity starts with no
+/// carried-over peers, trust, or bundles. Returns null for invalid arguments
+/// or store errors.
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_open_with_seeds(
     db_path: *const u8,
     db_path_len: u32,
+    key: *const u8,
+    key_len: u32,
     nickname: *const u8,
     nickname_len: u32,
     ed_seed: *const u8,
@@ -245,6 +258,13 @@ pub extern "C" fn onebit_mesh_node_open_with_seeds(
         Some(s) => s,
         None => return std::ptr::null_mut(),
     };
+    if key.is_null() || key_len != 32 {
+        return std::ptr::null_mut();
+    }
+    let mut db_key = [0u8; 32];
+    unsafe {
+        std::ptr::copy_nonoverlapping(key, db_key.as_mut_ptr(), 32);
+    }
     let nickname = match unsafe { str_from(nickname, nickname_len) } {
         Some(s) => s,
         None => return std::ptr::null_mut(),
@@ -259,39 +279,77 @@ pub extern "C" fn onebit_mesh_node_open_with_seeds(
         std::ptr::copy_nonoverlapping(ed_seed, ed.as_mut_ptr(), 32);
         std::ptr::copy_nonoverlapping(x_seed, x.as_mut_ptr(), 32);
     }
-    open_node(db_path, Some((ed, x)))
+    open_node(db_path, &db_key, Some((ed, x)))
 }
 
-fn open_node(db_path: &str, restored: Option<([u8; 32], [u8; 32])>) -> *mut MeshNode {
-    let mut store = match SqliteStore::open(db_path) {
+fn open_node(
+    db_path: &str,
+    key: &[u8; 32],
+    restored: Option<([u8; 32], [u8; 32])>,
+) -> *mut MeshNode {
+    // Open (or migrate) the encrypted database with the provided key.
+    let mut store = match SqliteStore::open_or_migrate(db_path, key) {
         Ok(s) => s,
         Err(_) => return std::ptr::null_mut(),
     };
 
-    // Use the explicitly restored seeds, otherwise reuse persisted seeds, and
-    // generate new ones only for a first run.
+    // Use the explicitly restored seeds (normally unwrapped from Android
+    // Keystore). Without them, only two cases may proceed:
+    //   1. a migrated legacy database still holds its old seeds, which the
+    //      caller must wrap in protected storage before clearing them, or
+    //   2. a genuinely fresh database, where a new identity is generated and
+    //      exported once for the caller to wrap.
+    // An existing identity row with no seeds means protected storage was lost;
+    // fail closed rather than silently replacing the user's identity.
     let identity = match restored {
         Some((ed_seed, x_seed)) => {
             let restored = Identity::from_seeds(ed_seed, x_seed);
             let pub_id = restored.public();
             if store
-                .save_identity_seeds(&ed_seed, &x_seed, &pub_id.ed25519, &pub_id.x25519)
+                .ensure_local_identity(&pub_id.ed25519, &pub_id.x25519)
                 .is_err()
             {
                 return std::ptr::null_mut();
             }
             restored
         }
-        None => match store.get_identity_seeds() {
-            Ok(Some((ed_seed, x_seed))) => Identity::from_seeds(ed_seed, x_seed),
-            _ => {
-                let generated = Identity::generate();
-                let (ed_seed, x_seed) = generated.seeds();
-                let pub_id = generated.public();
-                let _ =
-                    store.save_identity_seeds(&ed_seed, &x_seed, &pub_id.ed25519, &pub_id.x25519);
-                generated
+        None => match store.legacy_identity_seeds() {
+            Ok(Some((ed_seed, x_seed))) => {
+                // Keep the legacy columns populated until the caller has
+                // confirmed it wrapped the seeds in protected storage; it then
+                // calls onebit_mesh_node_clear_legacy_identity.
+                let restored = Identity::from_seeds(ed_seed, x_seed);
+                let pub_id = restored.public();
+                if store
+                    .ensure_local_identity(&pub_id.ed25519, &pub_id.x25519)
+                    .is_err()
+                {
+                    return std::ptr::null_mut();
+                }
+                restored
             }
+            Ok(None) => {
+                match store.get_local_identity() {
+                    // Identity row exists but its seeds are not in protected
+                    // storage. Refuse to mint a replacement identity.
+                    Ok(Some(_)) => return std::ptr::null_mut(),
+                    Ok(None) => {
+                        // First run: generate a fresh identity. The caller
+                        // reads the seeds once via load_identity and wraps them.
+                        let generated = Identity::generate();
+                        let pub_id = generated.public();
+                        if store
+                            .ensure_local_identity(&pub_id.ed25519, &pub_id.x25519)
+                            .is_err()
+                        {
+                            return std::ptr::null_mut();
+                        }
+                        generated
+                    }
+                    Err(_) => return std::ptr::null_mut(),
+                }
+            }
+            Err(_) => return std::ptr::null_mut(),
         },
     };
     let nonce = rand::random::<u32>();
@@ -304,7 +362,10 @@ fn open_node(db_path: &str, restored: Option<([u8; 32], [u8; 32])>) -> *mut Mesh
 
     let router = Router::new(router_identity, Box::new(store), RouterConfig::default());
 
-    let mut second_store = match SqliteStore::open(db_path) {
+    // Open a second read-only handle to the same encrypted database for
+    // one-time startup repairs. The key is the same; the connection is
+    // independent so we can run cleanup without blocking the router's handle.
+    let mut second_store = match SqliteStore::open_with_key(db_path, key) {
         Ok(s) => s,
         Err(_) => return std::ptr::null_mut(),
     };
@@ -1262,21 +1323,10 @@ pub extern "C" fn onebit_mesh_compute_safety_number(
     }
 }
 
-/// Export our own Ed25519 public key (32 bytes).
-#[no_mangle]
-pub extern "C" fn onebit_mesh_node_our_public_key(node: *const MeshNode, out: *mut u8) {
-    if node.is_null() || out.is_null() {
-        return;
-    }
-    let node = unsafe { &*node };
-    let inner = node.inner.lock().unwrap();
-    unsafe {
-        std::ptr::copy_nonoverlapping(inner.identity.public().ed25519.as_ptr(), out, 32);
-    }
-}
-
-/// Load persisted identity from the database. Returns 0 on success with seeds
-/// written to out_ed_seed/out_x_seed, -1 if no identity, -2 on error.
+/// Export the node's current identity seeds (32 bytes each). The Android layer
+/// calls this exactly once after a first-run open or a legacy migration, wraps
+/// the result in Keystore, and then clears any legacy database columns.
+/// Returns 0 on success, -2 on invalid arguments.
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_load_identity(
     node: *const MeshNode,
@@ -1288,20 +1338,32 @@ pub extern "C" fn onebit_mesh_node_load_identity(
     }
     let node = unsafe { &*node };
     let inner = node.inner.lock().unwrap();
-    match inner.store.get_identity_seeds() {
-        Ok(Some((ed_seed, x_seed))) => {
-            unsafe {
-                std::ptr::copy_nonoverlapping(ed_seed.as_ptr(), out_ed_seed, 32);
-                std::ptr::copy_nonoverlapping(x_seed.as_ptr(), out_x_seed, 32);
-            }
-            0
-        }
-        Ok(None) => -1,
-        Err(_) => -2,
+    let (ed_seed, x_seed) = inner.identity.seeds();
+    unsafe {
+        std::ptr::copy_nonoverlapping(ed_seed.as_ptr(), out_ed_seed, 32);
+        std::ptr::copy_nonoverlapping(x_seed.as_ptr(), out_x_seed, 32);
+    }
+    0
+}
+
+/// Clear legacy identity seeds from the database after migrating them to
+/// Keystore. Returns 0 on success, -1 on error.
+#[no_mangle]
+pub extern "C" fn onebit_mesh_node_clear_legacy_identity(node: *const MeshNode) -> i32 {
+    if node.is_null() {
+        return -1;
+    }
+    let node = unsafe { &*node };
+    let mut inner = node.inner.lock().unwrap();
+    match inner.store.clear_legacy_identity_seeds() {
+        Ok(()) => 0,
+        Err(_) => -1,
     }
 }
 
-/// Persist the current identity seeds to the database.
+/// Persist the local identity public keys to the database. Identity private
+/// seeds are never stored; they live in Android Keystore. Returns 0 on success,
+/// -1 on error.
 #[no_mangle]
 pub extern "C" fn onebit_mesh_node_save_identity(node: *const MeshNode) -> i32 {
     if node.is_null() {
@@ -1309,14 +1371,26 @@ pub extern "C" fn onebit_mesh_node_save_identity(node: *const MeshNode) -> i32 {
     }
     let node = unsafe { &*node };
     let mut inner = node.inner.lock().unwrap();
-    let (ed_seed, x_seed) = inner.identity.seeds();
     let pub_id = inner.identity.public();
     match inner
         .store
-        .save_identity_seeds(&ed_seed, &x_seed, &pub_id.ed25519, &pub_id.x25519)
+        .ensure_local_identity(&pub_id.ed25519, &pub_id.x25519)
     {
         Ok(()) => 0,
         Err(_) => -1,
+    }
+}
+
+/// Export our own Ed25519 public key (32 bytes).
+#[no_mangle]
+pub extern "C" fn onebit_mesh_node_our_public_key(node: *const MeshNode, out: *mut u8) {
+    if node.is_null() || out.is_null() {
+        return;
+    }
+    let node = unsafe { &*node };
+    let inner = node.inner.lock().unwrap();
+    unsafe {
+        std::ptr::copy_nonoverlapping(inner.identity.public().ed25519.as_ptr(), out, 32);
     }
 }
 
@@ -2493,6 +2567,8 @@ mod tests {
 
     /// Largest frame the default 185-byte BLE MTU can carry.
     const BLE_MTU: usize = 185;
+    /// Fixed test key for file-backed tests (all 0x42).
+    const TEST_KEY: [u8; 32] = [0x42u8; 32];
 
     fn node_inner(seed: u8) -> NodeInner {
         let identity = Identity::from_seeds([seed; 32], [seed.wrapping_add(1); 32]);
@@ -2534,11 +2610,8 @@ mod tests {
 
     // ── C ABI tests over a real, file-backed node ──
     //
-    // These exercise the exported functions the Android app actually calls, so
-    // they cover the wire conventions and the clock conversions in one place.
-
     /// A node whose router store and read-side store share one database file,
-    /// exactly like `onebit_mesh_node_open` builds it.
+    /// opened with a key exactly like the production FFI does.
     fn file_node(tag: &str) -> (*mut MeshNode, std::path::PathBuf) {
         file_node_seeded(tag, 11)
     }
@@ -2556,9 +2629,9 @@ mod tests {
 
         let identity = Identity::from_seeds([seed; 32], [seed.wrapping_add(1); 32]);
         let router_identity = Identity::from_seeds([seed; 32], [seed.wrapping_add(1); 32]);
-        let store = SqliteStore::open(&path).expect("store");
+        let store = SqliteStore::open_with_key(&path, &TEST_KEY).expect("store");
         let router = Router::new(router_identity, Box::new(store), RouterConfig::default());
-        let second_store = SqliteStore::open(&path).expect("second store");
+        let second_store = SqliteStore::open_with_key(&path, &TEST_KEY).expect("second store");
 
         let node = Box::into_raw(Box::new(MeshNode {
             inner: Mutex::new(NodeInner {
@@ -3473,10 +3546,13 @@ mod tests {
         let nick = b"restore";
         let ed = [0x11u8; 32];
         let x = [0x22u8; 32];
+        let key = [0x55u8; 32];
 
         let node = onebit_mesh_node_open_with_seeds(
             path_bytes.as_ptr(),
             path_bytes.len() as u32,
+            key.as_ptr(),
+            32,
             nick.as_ptr(),
             nick.len() as u32,
             ed.as_ptr(),
@@ -3486,6 +3562,8 @@ mod tests {
 
         let mut out_ed = [0u8; 32];
         let mut out_x = [0u8; 32];
+        // load_identity exports the live identity so Android can wrap it in
+        // Keystore and encode recovery codes.
         assert_eq!(
             onebit_mesh_node_load_identity(node, out_ed.as_mut_ptr(), out_x.as_mut_ptr()),
             0
@@ -3498,12 +3576,17 @@ mod tests {
         assert_eq!(pub_ed, expected.ed25519);
         onebit_mesh_node_free(node);
 
-        // A normal reopen keeps the restored identity instead of generating one.
-        let reopened = onebit_mesh_node_open(
+        // A normal reopen MUST provide the same identity seeds (from Keystore).
+        // The DB stores only public keys; private seeds never leave Keystore.
+        let reopened = onebit_mesh_node_open_with_seeds(
             path_bytes.as_ptr(),
             path_bytes.len() as u32,
+            key.as_ptr(),
+            32,
             nick.as_ptr(),
             nick.len() as u32,
+            ed.as_ptr(),
+            x.as_ptr(),
         );
         assert!(!reopened.is_null());
         let mut again_ed = [0u8; 32];
@@ -3514,15 +3597,21 @@ mod tests {
         );
         assert_eq!(again_ed, ed);
         assert_eq!(again_x, x);
+        let mut pub_ed2 = [0u8; 32];
+        onebit_mesh_node_our_public_key(reopened, pub_ed2.as_mut_ptr());
+        assert_eq!(pub_ed2, expected.ed25519);
         onebit_mesh_node_free(reopened);
 
-        // Null seed pointers are rejected.
+        // Wrong key is rejected.
+        let wrong_key = [0x56u8; 32];
         assert!(onebit_mesh_node_open_with_seeds(
             path_bytes.as_ptr(),
             path_bytes.len() as u32,
+            wrong_key.as_ptr(),
+            32,
             nick.as_ptr(),
             nick.len() as u32,
-            std::ptr::null(),
+            ed.as_ptr(),
             x.as_ptr(),
         )
         .is_null());
@@ -3530,5 +3619,110 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn first_run_exports_seeds_that_reopen_the_same_identity() {
+        let path = std::env::temp_dir().join(format!(
+            "onebit-ffi-first-run-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        cleanup(&path);
+        let path_str = path.to_string_lossy().into_owned();
+        let path_bytes = path_str.as_bytes();
+        let nick = b"first-run";
+        let key = [0x77u8; 32];
+
+        // First run without seeds: Rust generates an identity so the caller can
+        // immediately wrap the exported seeds in Keystore.
+        let node = onebit_mesh_node_open_with_key(
+            path_bytes.as_ptr(),
+            path_bytes.len() as u32,
+            key.as_ptr(),
+            32,
+            nick.as_ptr(),
+            nick.len() as u32,
+        );
+        assert!(!node.is_null(), "first run must generate an identity");
+
+        let mut ed = [0u8; 32];
+        let mut x = [0u8; 32];
+        assert_eq!(
+            onebit_mesh_node_load_identity(node, ed.as_mut_ptr(), x.as_mut_ptr()),
+            0
+        );
+        assert_ne!(ed, [0u8; 32]);
+        assert_ne!(x, [0u8; 32]);
+        let expected = Identity::from_seeds(ed, x).public();
+        let mut pub_ed = [0u8; 32];
+        onebit_mesh_node_our_public_key(node, pub_ed.as_mut_ptr());
+        assert_eq!(pub_ed, expected.ed25519);
+        onebit_mesh_node_free(node);
+
+        // Reopening with the exported seeds keeps the identity stable.
+        let reopened = onebit_mesh_node_open_with_seeds(
+            path_bytes.as_ptr(),
+            path_bytes.len() as u32,
+            key.as_ptr(),
+            32,
+            nick.as_ptr(),
+            nick.len() as u32,
+            ed.as_ptr(),
+            x.as_ptr(),
+        );
+        assert!(!reopened.is_null());
+        let mut reopened_pub = [0u8; 32];
+        onebit_mesh_node_our_public_key(reopened, reopened_pub.as_mut_ptr());
+        assert_eq!(reopened_pub, expected.ed25519);
+        onebit_mesh_node_free(reopened);
+
+        cleanup(&path);
+    }
+
+    #[test]
+    fn existing_identity_without_protected_seeds_fails_closed() {
+        let path = std::env::temp_dir().join(format!(
+            "onebit-ffi-no-seeds-{}-{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        cleanup(&path);
+        let path_str = path.to_string_lossy().into_owned();
+        let path_bytes = path_str.as_bytes();
+        let nick = b"no-seeds";
+        let key = [0x78u8; 32];
+        let ed = [0x31u8; 32];
+        let x = [0x32u8; 32];
+
+        let node = onebit_mesh_node_open_with_seeds(
+            path_bytes.as_ptr(),
+            path_bytes.len() as u32,
+            key.as_ptr(),
+            32,
+            nick.as_ptr(),
+            nick.len() as u32,
+            ed.as_ptr(),
+            x.as_ptr(),
+        );
+        assert!(!node.is_null());
+        onebit_mesh_node_free(node);
+
+        // The database now records an identity, but its seeds were never put in
+        // protected storage. Opening without seeds must not mint a replacement.
+        let unseeded = onebit_mesh_node_open_with_key(
+            path_bytes.as_ptr(),
+            path_bytes.len() as u32,
+            key.as_ptr(),
+            32,
+            nick.as_ptr(),
+            nick.len() as u32,
+        );
+        assert!(
+            unseeded.is_null(),
+            "an existing identity must not be silently replaced"
+        );
+
+        cleanup(&path);
     }
 }

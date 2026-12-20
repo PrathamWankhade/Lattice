@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use thiserror::Error;
 
@@ -44,6 +44,12 @@ pub struct RouterConfig {
     pub max_bytes_per_dest: usize,
     /// Forwarding strategy. See [`crate::strategy`].
     pub strategy: StrategyKind,
+    /// Maximum number of packet IDs held in the bounded temporary relay seen
+    /// cache. Relays cannot authenticate sealed payloads, so their duplicate
+    /// suppression is deliberately temporary and never persisted.
+    pub relay_seen_limit: usize,
+    /// Seconds a relay packet ID remains in the temporary seen cache.
+    pub relay_seen_ttl_secs: u64,
 }
 
 impl Default for RouterConfig {
@@ -56,6 +62,8 @@ impl Default for RouterConfig {
             frames_per_minute: 240,
             max_bytes_per_dest: 5 * 1024 * 1024,
             strategy: StrategyKind::Epidemic,
+            relay_seen_limit: 4_096,
+            relay_seen_ttl_secs: 60 * 60,
         }
     }
 }
@@ -118,6 +126,12 @@ pub struct Router {
     pub strategy: Box<dyn RoutingStrategy>,
     /// Remaining spray copies per bundle for bounded strategies.
     spray: HashMap<PacketId, u32>,
+    /// Bounded, in-memory seen cache for frames a relay accepted. Never written
+    /// to the persistent `seen_packets` table because relays cannot verify the
+    /// sealed payload, so committing an attacker-chosen ID for the lifetime of
+    /// the database would poison dedup and grow without bound.
+    relay_seen: HashMap<PacketId, u64>,
+    relay_seen_order: VecDeque<PacketId>,
 }
 
 impl Router {
@@ -133,7 +147,47 @@ impl Router {
             probes: HashMap::new(),
             strategy,
             spray: HashMap::new(),
+            relay_seen: HashMap::new(),
+            relay_seen_order: VecDeque::new(),
         }
+    }
+
+    /// True when `id` is in the bounded temporary relay seen cache.
+    fn relay_seen_contains(&self, id: &PacketId, now: u64) -> bool {
+        self.relay_seen
+            .get(id)
+            .is_some_and(|seen_at| now.saturating_sub(*seen_at) <= self.config.relay_seen_ttl_secs)
+    }
+
+    /// Remember a packet ID a relay accepted. The cache is capped by entry
+    /// count and evicts the oldest entry first; maintenance also expires old
+    /// entries by age.
+    fn note_relay_seen(&mut self, id: PacketId, now: u64) {
+        if self.config.relay_seen_limit == 0 {
+            return;
+        }
+        if let Some(seen_at) = self.relay_seen.get_mut(&id) {
+            *seen_at = now;
+            return;
+        }
+        while self.relay_seen.len() >= self.config.relay_seen_limit {
+            let Some(oldest) = self.relay_seen_order.pop_front() else {
+                break;
+            };
+            self.relay_seen.remove(&oldest);
+        }
+        self.relay_seen.insert(id, now);
+        self.relay_seen_order.push_back(id);
+    }
+
+    fn prune_relay_seen(&mut self, cutoff: u64) -> usize {
+        let before = self.relay_seen.len();
+        self.relay_seen.retain(|_, seen_at| *seen_at >= cutoff);
+        if self.relay_seen.len() != before {
+            self.relay_seen_order
+                .retain(|id| self.relay_seen.contains_key(id));
+        }
+        before - self.relay_seen.len()
     }
 
     /// Swap the forwarding policy at runtime. Clears bounded-copy state so the
@@ -298,6 +352,9 @@ impl Router {
         self.store_frame_from(frame, now, priority, origin)
     }
 
+    /// Persist a frame we originated ourselves (or that a caller has already
+    /// authenticated). Commits the packet ID to the durable seen set so sync
+    /// summaries advertise it.
     pub fn store_frame_from(
         &mut self,
         frame: &Frame,
@@ -305,6 +362,18 @@ impl Router {
         priority: u8,
         source_hint: DestHint,
     ) -> bool {
+        if !self.insert_bundle(frame, priority, source_hint) {
+            return false;
+        }
+        self.store.mark_seen(&frame.header.packet_id, now);
+        self.stats.stored += 1;
+        true
+    }
+
+    /// Insert a bundle without changing the durable seen table. Relays cannot
+    /// authenticate sealed payloads, so relayed frames only enter the bounded
+    /// in-memory relay cache; they must never persist attacker-chosen IDs.
+    fn insert_bundle(&mut self, frame: &Frame, priority: u8, source_hint: DestHint) -> bool {
         let packet_id = frame.header.packet_id;
         if self.store.contains(&packet_id) {
             return false;
@@ -348,14 +417,7 @@ impl Router {
                 .saturating_add(self.config.max_bundle_age_secs),
             created_at: frame.header.created_at,
         };
-        match self.store.insert(bundle) {
-            Ok(true) => {
-                self.store.mark_seen(&packet_id, now);
-                self.stats.stored += 1;
-                true
-            }
-            _ => false,
-        }
+        matches!(self.store.insert(bundle), Ok(true))
     }
 
     /// Process one complete outer frame with an unknown previous hop.
@@ -380,10 +442,8 @@ impl Router {
         self.stats.frames_in += 1;
         self.stats.bytes_in += bytes.len() as u64;
 
-        if !self.store.mark_seen(&packet_id, now) {
-            self.stats.duplicates += 1;
-            return IngestOutcome::Duplicate { packet_id };
-        }
+        // Expiry is checked before any seen bookkeeping: an expired frame must
+        // never poison duplicate suppression for a later valid frame.
         if frame.is_expired(now, self.config.max_bundle_age_secs) {
             self.stats.dropped += 1;
             self.log_tx(packet_id, peer_hint, TransmissionAction::Dropped, now);
@@ -405,6 +465,10 @@ impl Router {
                     };
                 }
             };
+            if !self.store.mark_seen(&packet_id, now) {
+                self.stats.duplicates += 1;
+                return IngestOutcome::Duplicate { packet_id };
+            }
             self.store.set_custody(&receipt.packet_id, true);
             self.store
                 .set_status(&receipt.packet_id, BundleStatus::InTransit.code());
@@ -440,6 +504,13 @@ impl Router {
                 &envelope,
             ) {
                 Ok(message) => {
+                    // A destination commits a seen ID only after the sealed
+                    // envelope has authenticated. Malformed, forged or expired
+                    // frames with the same ID never suppress this valid one.
+                    if !self.store.mark_seen(&packet_id, now) {
+                        self.stats.duplicates += 1;
+                        return IngestOutcome::Duplicate { packet_id };
+                    }
                     self.stats.delivered += 1;
                     self.store
                         .set_status(&packet_id, BundleStatus::Delivered.code());
@@ -460,6 +531,14 @@ impl Router {
             };
         }
 
+        // Relay path. Relays cannot verify the sealed payload, so duplicate
+        // suppression uses the bounded in-memory cache and the queued bundle
+        // table only; nothing here writes to the durable destination seen set.
+        if self.store.contains(&packet_id) || self.relay_seen_contains(&packet_id, now) {
+            self.stats.duplicates += 1;
+            return IngestOutcome::Duplicate { packet_id };
+        }
+
         let Some(forwarded) = frame.forward() else {
             self.stats.dropped += 1;
             self.log_tx(packet_id, peer_hint, TransmissionAction::Dropped, now);
@@ -470,10 +549,13 @@ impl Router {
         };
 
         let priority = BundlePriority::from_flags(forwarded.header.flags).code();
-        if self.store_frame_from(&forwarded, now, priority, peer_hint) {
+        if self.insert_bundle(&forwarded, priority, peer_hint) {
+            self.note_relay_seen(packet_id, now);
+            self.stats.stored += 1;
             self.log_tx(packet_id, peer_hint, TransmissionAction::Received, now);
             IngestOutcome::Stored { packet_id }
         } else {
+            self.stats.duplicates += 1;
             IngestOutcome::Duplicate { packet_id }
         }
     }
@@ -514,9 +596,10 @@ impl Router {
         let _ = self.store.log_transmission(&entry);
     }
 
-    /// Bloom filter of every ID this node has processed. Advertising seen IDs,
-    /// not just stored bundles, is what stops peers re-offering a packet this
-    /// node already delivered or dropped.
+    /// Bloom filter of authenticated/local IDs this node has finished with
+    /// (delivered, or originated locally). Advertising these lets peers stop
+    /// re-offering packets this node already accepted. Unauthenticated,
+    /// malformed, expired or merely relayed frames are never committed here.
     pub fn sync_summary(&self) -> SyncSummary {
         let mut ids = self.store.seen_ids();
         // Sorted insertion makes the Bloom bit pattern independent of hash-map
@@ -684,6 +767,7 @@ impl Router {
         self.stats.expired += self.store.prune_expired(now) as u64;
         self.store
             .prune_seen(now.saturating_sub(self.config.max_bundle_age_secs));
+        self.prune_relay_seen(now.saturating_sub(self.config.relay_seen_ttl_secs));
         self.reassembler.prune(now, 300);
 
         // Forget links that have not been seen for an hour so a long-running
@@ -885,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn dropped_packets_are_advertised_as_seen() {
+    fn dropped_unauthenticated_packets_are_not_advertised_as_seen() {
         let mut alice = router(1);
         let mut relay = router(2);
         let carol = router(3);
@@ -905,10 +989,182 @@ mod tests {
             IngestOutcome::Dropped { .. }
         ));
         assert!(!dave.store.contains(&packet_id));
-        assert!(
-            dave.sync_summary().bloom.may_contain(&packet_id),
-            "a dropped packet must still be advertised so peers stop resending it"
+        assert_eq!(
+            dave.store.seen_count(),
+            0,
+            "an unauthenticated dropped frame must not commit a seen ID"
         );
+        assert!(
+            !dave.sync_summary().bloom.may_contain(&packet_id),
+            "unauthenticated dropped IDs must not be advertised"
+        );
+        // A later valid frame with the same ID is not suppressed.
+        assert!(matches!(
+            dave.ingest(&frame.encode(), 1_000),
+            IngestOutcome::Stored { .. }
+        ));
+        assert_eq!(dave.store.seen_count(), 0, "relays never persist seen IDs");
+    }
+
+    #[test]
+    fn malformed_and_expired_frames_do_not_poison_destination_dedup() {
+        let alice = router(1);
+        let mut bob = router(2);
+        let frame = alice
+            .compose_direct(&bob.identity.public(), b"valid", 1_000, 7, false)
+            .unwrap();
+        let packet_id = frame.header.packet_id;
+        let dest = bob.identity.dest_hint();
+
+        // Structurally valid outer frame whose sealed payload is bogus.
+        let bogus = Frame::new(
+            PacketType::Direct,
+            Flags::default(),
+            7,
+            dest,
+            packet_id,
+            1_000,
+            vec![0u8; 64],
+        )
+        .unwrap()
+        .encode();
+        assert!(matches!(
+            bob.ingest(&bogus, 1_000),
+            IngestOutcome::Dropped {
+                reason: DropReason::BadFrame,
+                ..
+            }
+        ));
+        assert_eq!(bob.store.seen_count(), 0);
+
+        // Valid sealed envelope with a tampered ciphertext/tag.
+        let mut tampered = frame.encode();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(matches!(
+            bob.ingest(&tampered, 1_000),
+            IngestOutcome::Dropped {
+                reason: DropReason::BadFrame,
+                ..
+            }
+        ));
+        assert_eq!(bob.store.seen_count(), 0);
+
+        // Expired copy of the valid frame.
+        assert!(matches!(
+            bob.ingest(&frame.encode(), 1_000 + 3_601),
+            IngestOutcome::Dropped {
+                reason: DropReason::Expired,
+                ..
+            }
+        ));
+        assert_eq!(bob.store.seen_count(), 0);
+        assert!(!bob.sync_summary().bloom.may_contain(&packet_id));
+
+        // Now the authentic frame arrives with the same packet ID.
+        assert!(matches!(
+            bob.ingest(&frame.encode(), 2_000),
+            IngestOutcome::Delivered { .. }
+        ));
+        assert_eq!(bob.store.seen_count(), 1);
+        assert!(bob.sync_summary().bloom.may_contain(&packet_id));
+
+        // Once authenticated, a replay is still rejected as a duplicate.
+        assert!(matches!(
+            bob.ingest(&frame.encode(), 2_001),
+            IngestOutcome::Duplicate { .. }
+        ));
+        assert_eq!(bob.store.seen_count(), 1);
+    }
+
+    #[test]
+    fn relay_seen_cache_is_bounded_temporary_and_not_persisted() {
+        let alice = router(1);
+        let carol = router(3);
+        let mut relay = Router::new(
+            Identity::from_seeds([2; 32], [3; 32]),
+            Box::new(MemoryStore::new()),
+            RouterConfig {
+                relay_seen_limit: 2,
+                relay_seen_ttl_secs: 30,
+                ..config()
+            },
+        );
+        let dest = carol.identity.dest_hint();
+        let mut ids = Vec::new();
+        for n in 0..4u8 {
+            let id = PacketId::derive(b"relay-cache-test", &[&[n]]);
+            ids.push(id);
+            let frame = alice
+                .compose_direct_with_id(&carol.identity.public(), b"relay", id, 1_000, 7, false)
+                .unwrap();
+            assert!(matches!(
+                relay.ingest(&frame.encode(), 1_000),
+                IngestOutcome::Stored { .. }
+            ));
+        }
+        assert_eq!(
+            relay.store.seen_count(),
+            0,
+            "relays must not commit seen IDs to durable storage"
+        );
+        assert_eq!(relay.store.seen_count(), 0);
+        assert!(
+            relay.relay_seen.len() <= 2,
+            "relay seen cache must be bounded"
+        );
+        // The most recent IDs are still suppressed while in the cache.
+        let latest = alice
+            .compose_direct_with_id(&carol.identity.public(), b"relay", ids[3], 1_000, 7, false)
+            .unwrap();
+        assert!(matches!(
+            relay.ingest(&latest.encode(), 1_000),
+            IngestOutcome::Duplicate { .. }
+        ));
+
+        // An expired relay cache entry no longer suppresses a packet once the
+        // queued bundle is gone.
+        relay.store.remove(&ids[2]);
+        assert!(relay.relay_seen.contains_key(&ids[2]));
+        relay.maintenance(1_031);
+        assert!(!relay.relay_seen.contains_key(&ids[2]));
+        assert!(relay.relay_seen.len() <= 2);
+        let retry = alice
+            .compose_direct_with_id(&carol.identity.public(), b"relay", ids[2], 1_000, 7, false)
+            .unwrap();
+        assert!(matches!(
+            relay.ingest(&retry.encode(), 1_031),
+            IngestOutcome::Stored { .. }
+        ));
+        let _ = dest;
+    }
+
+    #[test]
+    fn expired_and_malformed_frames_do_not_suppress_relay_forwarding() {
+        let alice = router(1);
+        let carol = router(3);
+        let mut relay = router(2);
+        let id = PacketId::derive(b"relay-expiry-test", &[b"id"]);
+        let frame = alice
+            .compose_direct_with_id(&carol.identity.public(), b"later", id, 1_000, 7, false)
+            .unwrap();
+
+        // Expired first: dropped without entering the temporary seen cache.
+        assert!(matches!(
+            relay.ingest(&frame.encode(), 1_000 + 3_601),
+            IngestOutcome::Dropped {
+                reason: DropReason::Expired,
+                ..
+            }
+        ));
+        assert_eq!(relay.store.seen_count(), 0);
+        assert!(relay.relay_seen.is_empty());
+
+        // A later valid copy with the same ID is forwarded normally.
+        assert!(matches!(
+            relay.ingest(&frame.encode(), 1_005),
+            IngestOutcome::Stored { .. }
+        ));
     }
 
     #[test]

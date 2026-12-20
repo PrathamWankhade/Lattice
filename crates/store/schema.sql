@@ -1,8 +1,13 @@
 -- Mesh relay schema. Executed on every open; all statements are idempotent.
--- Persistence is plain app-private SQLite (bundled rusqlite); there is no
--- SQLCipher or application-level at-rest encryption. The database file and its
--- WAL/SHM siblings contain identity seeds, peers, and message history in the
--- clear, relying on the Android app sandbox and device storage encryption.
+-- The database is encrypted at rest with SQLCipher (bundled by the vendored
+-- libsqlite3-sys build) using a random 256-bit key held only in memory and
+-- wrapped by an Android Keystore AES-GCM key. The database file and its
+-- WAL/SHM/journal siblings are all encrypted.
+--
+-- Identity private seeds are NOT stored here. They live in Android
+-- Keystore-wrapped storage; the ed25519_seed/x25519_seed columns below exist
+-- only so a database from a pre-encryption build can be migrated, and are
+-- cleared once the seeds have been moved into protected storage.
 --
 -- NOTE: indexes are deliberately NOT created here. A database written by an
 -- older build may lack columns that newer indexes reference, and failing to
@@ -13,6 +18,7 @@ CREATE TABLE IF NOT EXISTS local_identity (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     ed25519_pub BLOB NOT NULL,
     x25519_pub BLOB NOT NULL,
+    -- Legacy-only: migrated to Keystore-wrapped storage and then NULLed.
     ed25519_seed BLOB,
     x25519_seed BLOB,
     keystore_alias TEXT NOT NULL,

@@ -252,9 +252,9 @@ active emergency mode, and enabled convergence layers. Backup exposes explicit
 media, groups, reactions, pins and history; identity private keys and recovery
 codes are never included. **Security** contains **Identity &amp; keys**, whose
 self-identity card offers **Copy QR**, **Backup keys** and **Restore keys** beside
-the fingerprint, plus a storage note stating that keys and history live in
-plain app-private SQLite without app-level database encryption, forward secrecy,
-or a group key ratchet.
+the fingerprint, plus a storage note stating that the database is encrypted
+at rest with SQLCipher and identity seeds are protected by Android Keystore.
+There is no forward secrecy or group key ratchet yet.
 
 **Appearance** offers System / Light / Dark as a segmented selector; every token
 cross-fades between the Obsidian and Daybreak palettes, and the launcher icon

@@ -105,6 +105,13 @@ pub struct NeighborRecord {
 pub enum StoreError {
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    /// The database could not be opened with the supplied key. This is
+    /// deliberately coarse: SQLite/SQLCipher report wrong keys, plaintext
+    /// files and corrupt headers with the same "not a database" error.
+    #[error("database key rejected or file is not an encrypted Lattice database")]
+    InvalidKey,
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
     #[error("{0}")]
     Other(String),
 }
@@ -140,9 +147,11 @@ pub trait BundleStore: Send {
     /// Bytes currently queued for one destination hint.
     fn bytes_for_dest(&self, dest: &DestHint) -> usize;
 
-    /// Every ID the node has processed, stored or not. Sync summaries must
-    /// advertise this set, not just stored bundles: a packet dropped for TTL or
-    /// expiry would otherwise be re-offered by every peer forever.
+    /// Every authenticated or locally originated ID this node has committed.
+    /// Sync summaries advertise this set, not stored or relayed bundles:
+    /// relays cannot authenticate sealed payloads, so durable seen IDs are
+    /// only written once the destination has authenticated a frame (or the
+    /// local node originated it).
     fn seen_ids(&self) -> Vec<PacketId>;
 
     /// Bundles still live at `now`, highest priority first, oldest first.

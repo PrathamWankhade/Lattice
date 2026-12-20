@@ -647,7 +647,7 @@ private fun OnboardingIdentityPage(
         }
         Spacer(modifier = Modifier.height(12.dp))
         Text(
-            text = "Your identity keys are stored in app-private storage on this device. " +
+            text = "Your identity keys are protected by Android Keystore (hardware-backed where available). " +
                 "You can export or restore them later in Settings.",
             style = LatticeType.Caption.copy(fontSize = 11.sp),
             color = LatticeColors.TextTertiary,

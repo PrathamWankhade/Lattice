@@ -15,6 +15,7 @@ they do not exercise real BLE radio or vendor background management.
 - [Network simulation](#network-simulation)
 - [Recorded baseline](#recorded-baseline)
 - [Android build verification](#android-build-verification)
+- [Emulator validation for 2.4.0](#emulator-validation-for-240)
 - [Emulator validation for 2.3.0](#emulator-validation-for-230)
 - [Two-phone acceptance test](#two-phone-acceptance-test)
 - [Three-phone relay test](#three-phone-relay-test)
@@ -39,7 +40,7 @@ single handset test is not evidence of multi-hop delivery.
 Run from the repository root:
 
 ```powershell
-# Workspace tests use bundled SQLite only; no SQLCipher/OpenSSL build exists.
+# Workspace tests use bundled SQLCipher + LibTomCrypt (no OpenSSL).
 cargo test --workspace
 
 # Formatting check.
@@ -51,17 +52,30 @@ The FFI crate includes a protocol-level fragmentation round trip,
 payload larger than one BLE frame with an explicit `max_payload` budget, checks
 that it leaves as multiple `IS_FRAGMENT` frames, feeds them back through
 `on_bytes_received`, and confirms the recipient decrypts the original body. The
-`mesh-ffi` suite has 16 tests covering fragmentation, custody, sync,
-provisioning frames, and identity seed restore
-(`open_with_seeds_restores_identity_and_persists_it`).
+`mesh-ffi` suite has 18 tests covering fragmentation, custody, sync,
+provisioning frames, identity seed restore
+(`open_with_seeds_restores_identity_and_persists_it`), first-run seed export,
+and fail-closed open when protected seeds are missing.
+
+The security regression suites include:
+
+- `mesh-store`: `legacy_plaintext_data_and_seeds_are_encrypted_and_cleared_after_migration`
+  and `encrypted_database_hides_plaintext_in_db_and_wal` verify ciphertext at
+  rest, plaintext/WAL/key failure, and legacy migration cleanup.
+- `mesh-dtn`: `dropped_unauthenticated_packets_are_not_advertised_as_seen`,
+  `malformed_and_expired_frames_do_not_poison_destination_dedup`,
+  `relay_seen_cache_is_bounded_temporary_and_not_persisted`, and
+  `expired_and_malformed_frames_do_not_suppress_relay_forwarding` cover
+  packet-ID poisoning and bounded relay dedup.
+- `mesh-ffi`: `existing_identity_without_protected_seeds_fails_closed` and
+  `first_run_exports_seeds_that_reopen_the_same_identity` cover identity storage
+  lifecycle at the FFI boundary.
 
 `cargo clippy --workspace --all-targets -- -D warnings` is not a clean gate on
 this revision: the workspace has pre-existing baseline lints (for example
 `type_complexity`, derivable impls, and FFI `not_unsafe_ptr_arg_deref`). Keep
 Clippy cleanup separate from release verification and do not report a clean
-`-D warnings` run unless the baseline has been fixed. `mesh-store` has no
-`sqlcipher` feature or dependency; persistence tests run against bundled SQLite
-with no OpenSSL build step.
+`-D warnings` run unless the baseline has been fixed.
 
 ## Network simulation
 
@@ -163,19 +177,19 @@ The APK should exist at:
 android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Version 2.3.0 uses `versionCode = 7` and `versionName = "2.3.0"`. If native code
-under `crates/ffi`, `crates/dtn`, or `crates/store` changed, rebuild the JNI
-libraries for all three Android ABIs before assembling the APK so the packaged
-`libonebit_ffi.so` matches the Kotlin interface. v2.3.0 adds
-`onebit_mesh_node_open_with_seeds` (identity restore), so the native libraries
-must be rebuilt when upgrading from v2.2.1. v2.1.0 added the immediate same-link
-receipt path, so the native library must also be rebuilt when upgrading from
-v2.0.0.
+Version 2.4.0 uses `versionCode = 8` and `versionName = "2.4.0"`. It replaces the
+bundled SQLite backend with bundled SQLCipher + LibTomCrypt through the vendored
+`libsqlite3-sys` patch and changes the native lifecycle, so rebuild the JNI
+libraries for all three Android ABIs (step 3 uses
+`cargo ndk --platform 24 ...`) before assembling the APK so the packaged
+`libonebit_ffi.so` matches the Kotlin interface. Earlier notes: v2.3.0 added
+`onebit_mesh_node_open_with_seeds` (identity restore), v2.1.0 changed the native
+receipt path, and v2.2.x was pure Kotlin.
 
 For release tests, `android/app/build.gradle` accepts quoted Gradle overrides:
-`"-Plattice.versionCode=6"`, `"-Plattice.versionName=2.2.1"`, and
+`"-Plattice.versionCode=7"`, `"-Plattice.versionName=2.3.0"`, and
 `"-Plattice.updateManifestUrl=http://10.0.2.2:8765/update.json"`. These are for
-test fixture builds only; the release defaults remain `7` / `2.3.0` and the
+test fixture builds only; the release defaults remain `8` / `2.4.0` and the
 GitHub release manifest URL.
 
 Install it on an attached, authorized device:
@@ -410,7 +424,48 @@ again returned a null root when attempted.
 </p>
 <p align="center"><sub>Original device captures: the group-creation sheet on the Note 8 (v2.2.1), the saved profile with its avatar, and the 256×256 avatar JPEG stored by the Redmi 9A after the sealed profile envelope arrived. More captures are in <a href="screenshots">docs/screenshots</a>.</sub></p>
 
+## Emulator validation for 2.4.0
+
+The final v2.4.0 debug APK (`versionCode 8`, `versionName 2.4.0`, 36,092,601
+bytes, SHA-256
+`943a2418d363ffd286a3ffb1fb8c346e455da4f2d3025cd6d73b7fbaa3193602`) was
+validated on the `Pixel_4` x86_64 emulator (`emulator-5554`, API 37). The
+physical Redmi phones were not installed on or touched during this run; real
+BLE radio, vendor background behavior, and multi-device tests were not
+re-executed and remain covered only by the earlier recorded runs below.
+
+Workspace checks before the emulator pass:
+
+- `cargo fmt --all -- --check` passed.
+- `cargo test --workspace` passed: `mesh-crypto` 33, `mesh-dtn` 28, `mesh-ffi`
+  18, `mesh-protocol` 27, `mesh-store` 25, plus 2 simulator tests. The wrong-key
+  SQLCipher tests print expected `hmac check failed` diagnostics on stderr.
+- `:app:compileDebugKotlin` and `:app:assembleDebug` succeeded. The APK packages
+  SQLCipher-linked `libonebit_ffi.so` for `arm64-v8a` (3,365,744 bytes),
+  `armeabi-v7a` (3,063,088 bytes), and `x86_64` (3,368,608 bytes).
+- Signing-certificate SHA-256 of the v2.4.0 debug APK:
+  `0f4705b28754bce34fca8fb0288221eead871cbff9348cb35279b10eadd2064b`.
+
+| Area | Observed result |
+| --- | --- |
+| Legacy upgrade and migration | Installed over v2.3.0 with a plaintext probe database (122,880 bytes, DELETE journal) containing legacy `local_identity` seeds `0x11`×32 / `0x22`×32 (Ed25519 public key `d04ab232…8737`), peer `MigrationProbe`, and message body `migration probe message 7f3a`. First v2.4.0 launch logged `StrongBox unavailable; using standard Keystore key`, `Generated new database encryption key`, and `Restored 1 messages from the local store`; the UI showed the probe peer/message and Settings → Identity & keys displayed the same `D04AB232742BB4AB3A1368BD4615E4E6D0224AB71A016BAF8520A332C9778737` fingerprint. No `-journal` remained |
+| At-rest secrecy | Pulled `mesh_relay.db` (122,880 B), `-wal` (4,152 B), `-shm` (32,768 B), and `mesh_keystore.xml` (451 B) while running. None of the database/WAL/SHM files contained `SQLite format 3`, the raw `0x11`×32/`0x22`×32 seeds, `MigrationProbe`, or `migration probe message 7f3a`. Keystore prefs held `identity_ed_wrapped`, `identity_x_wrapped`, and `db_key_wrapped`, each 60 decoded bytes (12-byte GCM IV + 32-byte ciphertext + 16-byte tag), with no raw or base64 seed. Python `sqlite3` unkeyed open failed with `file is not a database` |
+| Force-stop/relaunch | After `am force-stop` and relaunch, logs showed `Restored 1 messages from the local store`, the probe peer/message reappeared, and the identity fingerprint remained `D04AB232…` (exercising Keystore unwrap of the database key and identity seeds) |
+| Fail-closed missing seeds | With the service stopped, removed `identity_ed_wrapped`/`identity_x_wrapped` from `mesh_keystore.xml` while keeping `db_key_wrapped`. Launch logged `Failed to initialize native MeshNode` / `IllegalStateException: Failed to create MeshNode`; the UI showed no messages, peers, or group membership (`1 member`, `No messages yet`), and `mesh_relay.db` stayed 122,880 bytes/encrypted. Restoring the original prefs and relaunching recovered the data |
+| Wrong/corrupt database key | Replaced `db_key_wrapped` with an invalid 60-byte blob while keeping identity seeds. Launch logged Keystore `VERIFICATION_FAILED` (GCM tag), then `Generated new database encryption key` and `Failed to initialize native MeshNode`; no data appeared and database/WAL sizes and timestamps were unchanged. Because the app stores a fresh wrapped key when unwrap fails, the original prefs and database were restored from test backups before relaunching, which reopened the data |
+| Fresh install | Uninstalled and reinstalled the final v2.4.0 APK. First launch logged `StrongBox unavailable; using standard Keystore key`, `Generated new database encryption key`, and GATT/BLE initialization; prefs held three 60-byte wrapped blobs, and `mesh_relay.db` (4,096 B) plus `-wal` (247,232 B) contained no SQLite header/table markers and failed unkeyed SQLite open. Force-stop/relaunch reinitialized the service without `Failed to initialize native MeshNode` (the API 37 emulator showed its system App Compatibility dialog for targetSdk 35 before onboarding) |
+| Log audit | Android `Log.*` and Rust output were audited and emulator logs scanned during migration/startup; remaining lines contain IDs, sender keys, lengths, counts, and lifecycle messages. No message body or identity seed appeared in logs |
+| Updater | v2.4.0 uses the same validator as v2.3.0; the updater happy-path and rejection suite was not re-executed for this APK. Same-key `adb install -r` upgrade from v2.3.0 was exercised with the migration above; an in-app production update to v2.4.0 was not exercised on this build |
+
+Not validated in this pass: physical-device BLE/background behavior, independent
+cryptographic or protocol review, and real-device battery/performance. See
+[Feature status](FEATURE_STATUS.md) for the remaining P1/P2 gaps.
+
 ## Emulator validation for 2.3.0
+
+> Historical record: v2.3.0 stored identity seeds in a plaintext app-private
+> database (read back via `run-as` during testing). v2.4.0 replaces that with
+> SQLCipher encryption and Keystore-wrapped seeds as validated above.
 
 The final v2.3.0 debug APK (`versionCode 7`, `versionName 2.3.0`, 35,797,745
 bytes, SHA-256

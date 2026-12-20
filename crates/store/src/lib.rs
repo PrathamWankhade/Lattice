@@ -1,7 +1,8 @@
 //! Persistence for the DTN relay queue and local chat history.
 //!
 //! `MemoryStore` is the simulator backend. `sqlite::SqliteStore` is the
-//! production backend, compiled with bundled SQLite (no OpenSSL required).
+//! production backend, compiled with bundled SQLCipher + LibTomCrypt (no
+//! OpenSSL or system SQLite required).
 
 pub mod memory;
 pub mod model;

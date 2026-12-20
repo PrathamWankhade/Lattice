@@ -330,7 +330,7 @@ fun SettingsDrawer(
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "Local data stays in app-private storage without an account.",
+            text = "Local data is encrypted at rest (SQLCipher) and keys are protected by Android Keystore; no account required.",
             style = LatticeType.Caption,
             color = LatticeColors.TextTertiary,
             modifier = Modifier.padding(start = 26.dp)

@@ -56,6 +56,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import mesh.transport.KeystoreHelper
 import mesh.ui.MeshDiagnosticActivity
 import java.io.File
 import java.nio.ByteBuffer
@@ -322,7 +323,7 @@ class MeshForegroundService : Service() {
         var gattClient: BluetoothGatt? = null,
         var rxChar: BluetoothGattCharacteristic? = null,
         var device: BluetoothDevice? = null,
-        val outboundQueue: Channel<ByteArray> = Channel(Channel.UNLIMITED),
+        val outboundQueue: Channel<ByteArray> = Channel(128),
         var inFlightAck: CompletableDeferred<Boolean>? = null,
         var writerJob: Job? = null
     )
@@ -391,7 +392,7 @@ class MeshForegroundService : Service() {
                 senderId: ByteArray,
                 body: String
             ) {
-                Log.d(TAG, "Message received: ${body.take(50)}")
+                Log.d(TAG, "Message received: id=${msgId.joinToString("") { "%02x".format(it) }} sender=${senderId.joinToString("") { "%02x".format(it) }} len=${body.length}")
             }
 
             override fun onDeliveryConfirmed(msgId: ByteArray) {
@@ -405,15 +406,19 @@ class MeshForegroundService : Service() {
                 Log.e(TAG, "FFI error", throwable)
             }
         }
+
+        // Get or generate the database encryption key from Keystore.
+        val keystore = KeystoreHelper.getInstance(this)
+        val dbKey = keystore.unwrapDbKey() ?: keystore.generateAndWrapDbKey().also { Log.i(TAG, "Generated new database encryption key") }
+
         meshNode = try {
-            MeshNodeWrapper.init(
-                context = this,
-                listener = listener!!,
-            )
+            openNode(dbKey)
         } catch (t: Throwable) {
             Log.e(TAG, "Failed to initialize native MeshNode", t)
             stopSelf()
             return
+        } finally {
+            dbKey.fill(0)
         }
 
         setupGattServer()
@@ -1780,8 +1785,98 @@ class MeshForegroundService : Service() {
         refreshNodes()
     }
 
-    /** Export the persisted Ed25519/X25519 seeds for an offline backup. */
-    fun loadIdentitySeeds(): Pair<ByteArray, ByteArray>? = meshNode?.loadIdentitySeeds()
+    /** Export the Ed25519/X25519 seeds for an offline backup. */
+    fun loadIdentitySeeds(): Pair<ByteArray, ByteArray>? {
+        KeystoreHelper.getInstance(this).unwrapIdentitySeeds()?.let { return it }
+        return meshNode?.loadIdentitySeeds()
+    }
+
+    /**
+     * Open the native node with identity seeds protected by Android Keystore.
+     *
+     * On first run the seeds are generated in Kotlin and wrapped before the
+     * database is created. A pre-encryption database is migrated by Rust and
+     * exports its legacy identity once so it can be wrapped before the legacy
+     * columns are cleared. If an identity row already exists but protected
+     * storage is empty, the open fails closed instead of silently replacing
+     * the user's identity.
+     */
+    private fun openNode(
+        dbKey: ByteArray,
+        restoredSeeds: Pair<ByteArray, ByteArray>? = null
+    ): MeshNodeWrapper {
+        val keystore = KeystoreHelper.getInstance(this)
+
+        if (restoredSeeds != null) {
+            keystore.wrapAndStoreIdentitySeeds(restoredSeeds.first, restoredSeeds.second)
+            return MeshNodeWrapper.init(
+                this,
+                listener!!,
+                restoredSeeds = restoredSeeds,
+                dbKey = dbKey
+            )
+        }
+
+        val stored = keystore.unwrapIdentitySeeds()
+        if (stored != null) {
+            try {
+                val wrapper = MeshNodeWrapper.init(
+                    this,
+                    listener!!,
+                    restoredSeeds = stored,
+                    dbKey = dbKey
+                )
+                // A previous migration may have been interrupted before the
+                // legacy columns were cleared; the encrypted database is still
+                // the right place to finish that cleanup.
+                wrapper.clearLegacyIdentity()
+                return wrapper
+            } finally {
+                stored.first.fill(0)
+                stored.second.fill(0)
+            }
+        }
+
+        val dbFile = getDatabasePath("mesh_relay.db")
+        if (!dbFile.exists() || dbFile.length() == 0L) {
+            // Fresh install: generate before opening so the seeds are durable
+            // in Keystore even if the process dies immediately afterwards.
+            val generated = keystore.generateAndWrapIdentitySeeds()
+            try {
+                return MeshNodeWrapper.init(
+                    this,
+                    listener!!,
+                    restoredSeeds = generated,
+                    dbKey = dbKey
+                )
+            } finally {
+                generated.first.fill(0)
+                generated.second.fill(0)
+            }
+        }
+
+        // Existing database without wrapped seeds: Rust only succeeds here when
+        // it migrated legacy seeds out of the old plaintext schema. Capture and
+        // protect them before clearing the legacy columns.
+        val wrapper = MeshNodeWrapper.init(this, listener!!, dbKey = dbKey)
+        try {
+            val legacy = wrapper.loadIdentitySeeds()
+                ?: throw IllegalStateException(
+                    "Identity seeds are missing from protected storage; refusing to replace the identity"
+                )
+            try {
+                keystore.wrapAndStoreIdentitySeeds(legacy.first, legacy.second)
+                wrapper.clearLegacyIdentity()
+            } finally {
+                legacy.first.fill(0)
+                legacy.second.fill(0)
+            }
+            return wrapper
+        } catch (t: Throwable) {
+            wrapper.shutdown()
+            throw t
+        }
+    }
 
     /**
      * Rotate the local identity: tear the node down, delete the on-device
@@ -1812,7 +1907,7 @@ class MeshForegroundService : Service() {
     }
 
     private fun teardownForIdentityChange(): Boolean {
-        val node = meshNode ?: return false
+        val node = meshNode
 
         try { scanner?.stopScan(scanCallback) } catch (_: Throwable) {}
         try { advertiser?.stopAdvertising(advertiseCallback) } catch (_: Throwable) {}
@@ -1826,7 +1921,7 @@ class MeshForegroundService : Service() {
         gattServer = null
         txCharacteristic = null
 
-        node.shutdown()
+        try { node?.shutdown() } catch (_: Throwable) {}
         meshNode = null
         addressPeer.clear()
         addressRssi.clear()
@@ -1844,18 +1939,33 @@ class MeshForegroundService : Service() {
         dbFile.delete()
         File(dbFile.path + "-wal").delete()
         File(dbFile.path + "-shm").delete()
+        File(dbFile.path + "-journal").delete()
+
+        // Clear all wrapped key material from Keystore (DB key and identity seeds).
+        // The Keystore key itself cannot be deleted, but without the blobs the
+        // secrets are unrecoverable. A new DB key and identity seeds will be
+        // generated on the next init.
+        KeystoreHelper.getInstance(this).clearAllWrappedKeys()
+
         return true
     }
 
     private fun startRebuiltNode(restoredSeeds: Pair<ByteArray, ByteArray>?): Boolean {
         return try {
-            meshNode = MeshNodeWrapper.init(this, listener!!, restoredSeeds = restoredSeeds)
+            val keystore = KeystoreHelper.getInstance(this)
+            val dbKey = keystore.unwrapDbKey() ?: keystore.generateAndWrapDbKey().also { Log.i(TAG, "Generated new database encryption key after identity change") }
+            try {
+                // Restore supplies its own seeds; reset generates a fresh
+                // identity wrapped in Keystore before the database is created.
+                meshNode = openNode(dbKey, restoredSeeds)
+            } finally {
+                dbKey.fill(0)
+            }
             setupGattServer()
             startAdvertising()
             startScanning()
             restoreMessages()
             refreshNodes()
-            meshNode?.saveIdentity()
             publishProvisioningState()
             true
         } catch (t: Throwable) {
@@ -1995,7 +2105,7 @@ class MeshForegroundService : Service() {
                 listener?.onDeliveryConfirmed(ackFor)
             } else {
                 val body = String(msg.body, Charsets.UTF_8)
-                Log.i(TAG, "Delivered message from ${msg.senderEd.joinToString("") { "%02x".format(it) }.take(16)}…: ${body.take(50)}")
+                Log.i(TAG, "Delivered message from ${msg.senderEd.joinToString("") { "%02x".format(it) }.take(16)}… len=${body.length}")
                 val message = UiMessage(
                     id = msg.packetId.joinToString("") { "%02x".format(it) },
                     senderEd = msg.senderEd,

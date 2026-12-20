@@ -38,12 +38,18 @@ device integrity, platform behavior, and the user's operational environment.
 | Local data minimization | Profile, full photos, and reactions stay in app-private storage; media is re-encoded to strip EXIF |
 | Location consent | Coordinates are shared only after a per-action permission request and live sharing expires after 15 minutes |
 | Local retention control | Bundle age/hop expiry, storage caps, and eviction limit stale relay data |
-| Replay resistance (limited) | Packet IDs are deduplicated in `seen_packets` for the retention horizon; there is no full replay or anti-abuse protocol |
+| Local data at rest | SQLCipher-encrypted database; its 256-bit key and identity private seeds are wrapped by an Android Keystore AES-GCM key |
+| Replay resistance (limited) | Destinations commit packet IDs to `seen_packets` only after authentication for the retention horizon; relays keep a bounded temporary in-memory seen cache. There is no full replay or anti-abuse protocol |
 | Identity recovery | Explicit offline recovery code restores raw Ed25519/X25519 seeds after wiping the local database, peers, trust state, and queued bundles |
 | In-app updates | HTTPS manifest and APK, bounded download, mandatory SHA-256/size, and package/version/signing-certificate verification before installer handoff |
 
 These mechanisms protect specific parts of the system. They do not make a
 compromised endpoint trustworthy, hide all network metadata, or guarantee delivery.
+Version 2.4.0 implements the P0 storage, identity-key, log, packet-ID, and
+bounded-seen-cache fixes described here. Forward secrecy/session ratchets,
+MLS-style group membership and key rotation, relay quotas/rate limits, full
+reassembly hardening, capability negotiation, fuzzing, and independent
+cryptographic review remain open (see [Feature status](FEATURE_STATUS.md)).
 
 ## Cryptographic building blocks
 
@@ -53,19 +59,24 @@ compromised endpoint trustworthy, hide all network metadata, or guarantee delive
 | **X25519** | Ephemeral-to-recipient key agreement for sealed messages |
 | **BLAKE3** | Key derivation, destination hints, safety-number derivation, and deterministic identifiers |
 | **ChaCha20-Poly1305** | Authenticated encryption of the inner envelope |
-| **Bundled SQLite** | Plain app-private persistence for identity seeds, peers, messages, seen IDs, and relay bundles; no SQLCipher or Keystore wrapping |
+| **SQLCipher (bundled)** | Full-database AES-256 encryption at rest (all tables, WAL, journal); raw 256-bit key wrapped by Android Keystore |
+| **Android Keystore** | Hardware-backed (StrongBox where available) AES-GCM wrapping of the SQLCipher key and identity private seeds; blobs stored in app-private SharedPreferences |
 
 Each sealed envelope generates a fresh ephemeral X25519 key pair from `OsRng`, a
 fresh random 96-bit ChaCha20-Poly1305 nonce, and a per-packet UUIDv7 packet ID.
 The associated data binds the ciphertext to `packet_id`, `dest_hint`, and
 `packet_type`; the inner signed header binds the sender keys, recipient key,
-creation time, content type, and body length. Relays store and reconcile using
-the outer packet ID; `seen_packets` deduplication is bounded by the same
-retention horizon as bundles (`max_bundle_age_secs`), so replay protection is a
-finite-window duplicate filter, not a strong anti-replay or anti-flooding
-service. There is no symmetric session ratchet: the recipient's static X25519
-key and sender's long-term Ed25519 key make compromise of an identity seed
-retroactively damaging for captured payloads.
+creation time, content type, and body length. Destinations commit a packet ID to
+the encrypted `seen_packets` table only after the sealed envelope authenticates;
+malformed, unauthenticated, or expired frames do not consume a legitimate ID.
+Relays cannot authenticate inner envelopes, so they keep a bounded in-memory
+seen cache (expiry-checked first, never persisted) and forward authenticated
+custody traffic; duplicate suppression there is temporary and not a durable
+replay policy. Replay protection is therefore a finite-window duplicate filter,
+not a strong anti-replay or anti-flooding service. There is no symmetric session
+ratchet: the recipient's static X25519 key and sender's long-term Ed25519 key
+make compromise of an identity seed retroactively damaging for captured
+payloads.
 
 The exact formats and validation rules are part of the protocol implementation in
 `crates/crypto` and `crates/protocol`. See [System architecture](ARCHITECTURE.md)
@@ -100,37 +111,58 @@ channel—for example, in person or through another channel the user already tru
 
 ### Identity recovery and key lifecycle
 
-- Identity keys are generated on first run (`Identity::generate`) and persisted as
-  raw 32-byte Ed25519 and X25519 seeds in the `local_identity` table of the
-  app-private SQLite database. They are not generated, stored, or wrapped by
-  Android Keystore/StrongBox and are not encrypted by the application.
-- **Backup keys** copies `lattice-key:v1:<64-hex-ed25519-seed>:<64-hex-x25519-seed>`
-  to the Android clipboard. Clipboard contents can be read by keyboards, clipboard
-  managers, and other apps with clipboard access; treat the code exactly like the
-  private key, store it offline, and clear the clipboard afterward.
+- Identity keys are generated on first run. On Android, `KeystoreHelper`
+  generates the seeds before the database is opened and passes them to
+  `onebit_mesh_node_open_with_seeds`; other callers/tests can use Rust's
+  `Identity::generate`. The raw 32-byte Ed25519 and X25519 seeds are **never
+  stored in the database**. They are wrapped by an Android Keystore AES-GCM key
+  (StrongBox where available) and the encrypted blobs are stored in app-private
+  SharedPreferences. The `local_identity` table holds only the public keys and
+  a `keystore_alias` metadata column.
+- The SQLCipher database is encrypted at rest with a random 256-bit key that is
+  likewise wrapped by the same Android Keystore key. The database file, WAL,
+  and journal siblings contain no plaintext.
+- **Backup keys** copies a recovery code
+  `lattice-key:v1:<64-hex-ed25519-seed>:<64-hex-x25519-seed>` to the Android
+  clipboard. Clipboard contents can be read by keyboards, clipboard managers,
+  and other apps with clipboard access; treat the code exactly like the private
+  key, store it offline, and clear the clipboard afterward.
 - **Restore keys** parses the code and rejects malformed input without changing
   the current identity. On success it tears down the service node, deletes
-  `mesh_relay.db` and its `-wal`/`-shm` siblings, clears in-memory peer/message/
-  queue state, and reopens a node seeded with the supplied pair through
-  `onebit_mesh_node_open_with_seeds`. Peers, verification state, database-backed
-  message history, and queued bundles belong to the replaced identity and are
-  intentionally lost; contacts must re-verify the restored key. Local
-  SharedPreferences (profile, groups, chat metadata) and media files such as
-  avatars and photos are not deleted by the identity wipe.
+  `mesh_relay.db` and its `-wal`/`-shm` siblings, clears the wrapped blob
+  preferences and deletes the Keystore wrapping-key alias, clears in-memory
+  peer/message/queue state, wraps the supplied seeds with a fresh Keystore key,
+  and reopens the node through `onebit_mesh_node_open_with_seeds`. Peers,
+  verification state, database-backed message history, and queued bundles
+  belong to the replaced identity and are intentionally lost; contacts must
+  re-verify the restored key. Local SharedPreferences (profile, groups, chat
+  metadata) and media files such as avatars and photos are not deleted by the
+  identity wipe.
+- **Reset identity** uses the same teardown/wipe path, clears all Keystore
+  blobs and deletes the wrapping-key alias, then generates fresh identity seeds
+  and a new database key before the new database is opened.
+- **Fail closed:** if the database already records a local identity but the
+  wrapped identity seeds are missing from Keystore-backed storage, native open
+  fails and the service does not start. Lattice does not silently replace the
+  user's identity in that situation; recovery requires **Restore keys** with a
+  saved recovery code or an explicit **Reset identity**.
 - A recovery code is unauthenticated raw key material: anyone who possesses it
   can impersonate that identity, decrypt future traffic addressed to it, and
   decrypt captured payloads encrypted to that static identity key. There is no
-  passphrase-based wrapping or hardware-backed recovery.
-- **Reset identity** uses the same teardown/wipe path and generates fresh keys.
+  passphrase-based wrapping or hardware-backed recovery of the recovery code itself.
   There is no scheduled rotation, revocation broadcast, or key-transparency
   mechanism; removing or re-verifying a contact is local state only. Previously
   captured traffic remains decryptable if the old static identity key leaks.
 - **Crash recovery:** restore/reset deletes the database before rebuilding the
   node. A crash or rebuild failure between those steps can leave the node
-  unstarted or, on a later normal launch against an absent identity row, generate
-  a fresh identity. Restoring an old identity then requires its recovery code;
-  queued data is not atomically preserved or restored. SQLite WAL handles normal
-  process crashes, not this explicit teardown window.
+  unstarted; on a later normal launch a missing identity row (fresh database)
+  starts a new identity, while a database that still has an identity row but no
+  protected seeds fails closed. Restoring an old identity then requires its
+  recovery code; queued data is not atomically preserved or restored. SQLite
+  WAL handles normal process crashes, not this explicit teardown window. On
+  first run or restore, identity seeds are wrapped in Keystore before the
+  database is opened, avoiding a window where a fresh database exists without
+  recoverable seeds.
 
 ## Group messaging
 
@@ -214,23 +246,49 @@ operational measures beyond the current implementation.
 
 ## Storage and platform security
 
-Lattice stores relay/protocol state and local identity in a plain SQLite database
-at the app's private `databases/mesh_relay.db` (bundled `rusqlite`; WAL mode,
-`synchronous=NORMAL`, `foreign_keys=ON`, and a busy timeout on every open).
-Relay storage is bounded, expired bundles are pruned, and `seen_packets` is
-pruned on the same retention horizon. There is **no SQLCipher**, no
-application-level field or database encryption, and no Android Keystore/StrongBox
-wrapping: Ed25519/X25519 identity seeds, peers, messages, and queued bundles are
-plaintext rows in the app-private database. The legacy `keystore_alias` column is
-metadata only and is written as `app-private`.
+Lattice stores relay/protocol state, messages, peers, and local identity public
+keys in a bundled **SQLCipher** database at the app's private
+`databases/mesh_relay.db` (vendored `libsqlite3-sys` built with SQLCipher and
+LibTomCrypt; WAL mode, `synchronous=NORMAL`, `temp_store=MEMORY`,
+`foreign_keys=ON`, and a busy timeout on every open). The entire database,
+including WAL and journal files, is encrypted at rest; relay storage is bounded,
+expired bundles are pruned, and `seen_packets` is pruned on the same retention
+horizon.
 
-At-rest confidentiality therefore depends on the Android app sandbox, device
-lock, and platform file-based/full-disk encryption. Consequences:
+- **Database key:** a random 256-bit key is generated on first run and supplied
+  to SQLCipher as a raw key, bypassing passphrase KDF. It is never written to
+  the database or logs; it is wrapped with an Android Keystore AES-GCM key and
+  stored as an app-private SharedPreferences blob.
+- **Identity seeds:** the Ed25519 and X25519 private seeds are stored only as
+  separate Keystore-wrapped blobs, not in the database. The `local_identity`
+  row stores public keys and `keystore_alias = 'android-keystore'` metadata
+  only. Legacy `ed25519_seed`/`x25519_seed` columns in a migrated plaintext
+  database are cleared after the seeds are wrapped.
+- **Keystore key:** generated with `AndroidKeyStore`, AES-256-GCM, no user
+  authentication requirement, StrongBox-backed when API 28+ and available, with
+  fallback to a TEE/software-backed Keystore key otherwise. The key is
+  non-exportable. Wrapped blobs use per-encryption random IVs and `commit()` so
+  key material is durable before the database is opened.
+- **Migration:** a legacy plaintext database is exported with
+  `sqlcipher_export()` into a fresh encrypted file, verified with
+  `PRAGMA integrity_check`, swapped into place, and its plaintext file and
+  WAL/SHM/journal siblings are deleted.
+- **Verification guard:** `verify_sqlcipher` checks `PRAGMA cipher_version` and
+  refuses to open if the linked native library is not SQLCipher; opening with a
+  wrong key or an unkeyed plaintext file fails with `StoreError::InvalidKey`.
 
-- Root access, a compromised OS, or the unlocked app sandbox can read identity
-  seeds and history directly. `run-as` works on debug builds, and the published
-  APK is debug-signed, so treat it as a development build rather than a hardened
-  production distribution.
+Limits and residual risks:
+
+- SQLCipher and the vendored build have **not yet had an independent
+  cryptographic/security review**. The published APK is debug-signed and
+  debuggable (`run-as` works on debug builds); treat it as a development build
+  rather than a hardened production distribution.
+- Root access, a compromised OS, or code execution inside the app process can
+  invoke Keystore operations as the app and read decrypted data or unwrap keys
+  while the device is unlocked. Keystore raises the bar against raw file
+  extraction and offline database copying; it is not a defense against a fully
+  compromised running device. A locked device with file-based encryption adds
+  platform protection.
 - Android auto-backup is disabled (`allowBackup=false`, with backup and
   extraction rules excluding app data), but a user-selected Settings backup JSON
   and recovery codes copied to the clipboard remain explicit plaintext exports.
@@ -239,9 +297,13 @@ lock, and platform file-based/full-disk encryption. Consequences:
   written in one transaction. Identity restore/reset deletes the database before
   reopening, so a crash in that window leaves the old database unrecoverable
   unless the recovery code was saved.
-- There is no hardware-backed key storage, attestation, or keystore wrapping to
-  verify on this revision. A production deployment should add platform-backed
-  key wrapping with a reviewed migration path rather than assume it exists.
+- There is no attestation, user-authentication-gated Keystore key, or backup of
+  the Keystore wrapping key; factory reset or uninstall destroys it, and a
+  failed unwrap fails closed rather than exposing data. If the Keystore key is
+  invalidated or a wrapped blob fails AES-GCM authentication, the service cannot
+  decrypt the existing database; it generates and stores a fresh database key
+  and the native open fails, leaving the old encrypted database inaccessible.
+  Old data requires the recovery-code/settings backup path, not key recovery.
 
 ### Local profile, media, and location
 
@@ -292,8 +354,11 @@ profile/media/group/history data from that JSON without restoring identity keys.
 Uninstalling Lattice removes its app-private database, preferences, and media.
 A Settings backup must be restored manually after reinstall; the identity can
 only be recovered if a `lattice-key:v1:` recovery code was saved separately.
-Debug-signed APKs can be backed up with `adb`/`run-as` on debuggable builds, so
-do not treat the app sandbox as protection against a host that has ADB access.
+Debug-signed APKs are debuggable, so a host with ADB access can use `run-as` to
+read app files (the copied database and wrapped blobs are ciphertext) or
+instrument the app process while it runs. Do not treat the app sandbox or
+Keystore wrapping as protection against a host that controls a debuggable build
+or the running process.
 
 ## In-app updater
 
@@ -337,9 +402,11 @@ tampering relative to that manifest. The final barrier is the signing-certificat
 match against the installed app: a compromised manifest host cannot install an
 APK with a different signing key, but it can withhold updates, point at a
 compatible malicious package signed with the same key (if that key is stolen),
-or trigger repeated bounded downloads. The published v2.3.0 APK is signed with
-the standard Android debug keystore; future compatible in-app updates must be
-signed with the same debug keystore, so protect that keystore accordingly. There
+or trigger repeated bounded downloads. The published v2.4.0 APK is signed with
+the standard Android debug keystore (signing-certificate SHA-256
+`0f4705b28754bce34fca8fb0288221eead871cbff9348cb35279b10eadd2064b`); future
+compatible in-app updates must be signed with the same debug keystore, so
+protect that keystore accordingly. There
 is no downgrade/rollback support, and the app does not independently detect a
 successful system install until its own version changes on a later launch.
 Automatic startup checks are persisted (default enabled); turning them off
@@ -412,8 +479,10 @@ against real-device capacity before deployment.
 1. **Verify important contacts in person.** Do not rely on TOFU alone for sensitive
    conversations.
 2. **Protect the endpoint.** Use a strong device lock, current OS updates, and
-   disk encryption; remember that Lattice's own database and debug-signed APK
-   are not encrypted or hardware-key-wrapped by the app.
+   disk encryption. Lattice's database and identity seeds are encrypted or
+   Keystore-wrapped, but the debug-signed release APK is debuggable, the device
+   UI still displays decrypted messages while the app runs, and a compromised
+   OS or unlocked running device can invoke Keystore operations as the app.
 3. **Treat delivery as transport evidence.** Do not interpret it as a read receipt.
 4. **Expect metadata exposure.** Avoid assuming that sealed sender hides proximity,
    contact timing, or traffic volume.

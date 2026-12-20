@@ -7,7 +7,7 @@
 **Nearby delivery over Bluetooth. Store-and-forward when contacts are out of range.<br>
 End-to-end sealed messages, verifiable identities, and no internet dependency.**
 
-[![Release v2.3.0](https://img.shields.io/badge/release-v2.3.0-FF7A24)](https://github.com/PrathamWankhade/Lattice/releases/tag/v2.3.0)
+[![Release v2.4.0](https://img.shields.io/badge/release-v2.4.0-FF7A24)](https://github.com/PrathamWankhade/Lattice/releases/tag/v2.4.0)
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-11151B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Android SDK 35](https://img.shields.io/badge/Android-SDK%2035-11151B?logo=android&logoColor=32D583)](android/HOW_TO_RUN.md)
 [![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose-11151B?logo=jetpackcompose&logoColor=00D5E8)](android/HOW_TO_RUN.md)
@@ -36,6 +36,42 @@ multi-node simulator**, and a **Kotlin/Jetpack Compose Android application**.
 Lattice is not an internet messenger with an offline toggle: nearby links, delayed
 delivery, and message custody are fundamental parts of the product experience.
 
+## What's new in 2.4.0
+
+Lattice 2.4.0 is the **Security & Reliability Release**. It addresses the P0
+findings from the security red-flags review:
+
+- **Database encryption at rest** — bundled SQLCipher (LibTomCrypt provider via
+  a vendored `libsqlite3-sys` patch, no OpenSSL or system SQLite) encrypts the
+  entire app-private database, including WAL and journal siblings. The random
+  256-bit database key is passed as a raw key, never stored in the database,
+  and wrapped by an Android Keystore AES-GCM key (StrongBox where available on
+  API 28+, TEE fallback otherwise). Opening an unkeyed file or using the wrong
+  key fails. A legacy plaintext database is migrated on first open into a new
+  encrypted file, verified with `PRAGMA integrity_check`, and its plaintext file
+  and WAL/SHM/journal siblings are deleted.
+- **Protected identity private keys** — Ed25519/X25519 seeds are wrapped by
+  Android Keystore and never stored in the database. Fresh installs generate
+  and wrap seeds before the database is opened; a migrating database exports
+  its legacy seeds once so Android can wrap them before the legacy columns are
+  cleared. If an identity row exists without protected seeds, the service fails
+  closed instead of minting a replacement identity. Reset/restore clears the
+  wrapped blobs and deletes the Keystore wrapping-key alias.
+- **Plaintext log removal** — message bodies and secret material are no longer
+  written to Android logs or Rust output; remaining lines carry only IDs,
+  sender keys, lengths, and counts.
+- **Packet-ID deduplication hardening** — destinations commit `seen_packets`
+  only after a packet authenticates, so malformed, unauthenticated, or expired
+  frames no longer poison deduplication or suppress a later valid packet.
+  Relays use a bounded, temporary in-memory seen-ID cache (4,096 entries,
+  3,600-second TTL, expiry checked first) that is never persisted, and per-peer
+  BLE outbound queues are bounded as a first pass.
+- **Honest limits remain documented** — there is still no forward secrecy or
+  session ratchet, no MLS-style group keys/membership, no independent
+  cryptographic review, and no anti-abuse protocol beyond bounded storage,
+  bounded relay seen state, and expiry. See [Security model](docs/SECURITY.md)
+  and [Feature status](docs/FEATURE_STATUS.md).
+
 ## What's new in 2.3.0
 
 - **Identity recovery codes** — Settings → Identity & keys now has **Restore
@@ -54,12 +90,6 @@ delivery, and message custody are fundamental parts of the product experience.
   version code, SHA-256, and signing certificate before opening the system
   installer. Rejected packages are deleted and failures are logged under
   `LatticeUpdater`.
-- **Honest storage and crypto documentation** — removed the unused
-  `KeystoreHelper` and `androidx.security:security-crypto` dependency. Lattice
-  stores identity seeds, peers, and message history in plain app-private SQLite
-  without SQLCipher or Android Keystore wrapping; the documentation now states
-  that boundary, the lack of forward secrecy and MLS-style group keys, and the
-  cost and membership limits of group fan-out.
 - **Group and profile fixes carried forward** — group-creation announcements,
   member-side group threads, shared profile photos, and refresh indicators from
   v2.2.0/v2.2.1 are included; see the notes below.
@@ -152,6 +182,7 @@ staying fully offline:
 | [Android setup and installation](android/HOW_TO_RUN.md) | Prerequisites, native builds, Android Studio, installation, and troubleshooting |
 | [System architecture](docs/ARCHITECTURE.md) | Modules, message flow, wire format, sealed envelopes, persistence, and routing |
 | [Security model](docs/SECURITY.md) | Cryptographic protections, identity verification, metadata boundaries, and limitations |
+| [Feature status](docs/FEATURE_STATUS.md) | Implemented hardening, remaining P1/P2 gaps, and validation scope for v2.4.0 |
 | [Testing and validation](docs/TESTING.md) | Rust tests, simulator scenarios, recorded metrics, and physical-device checklists |
 | [Obsidian Grid design system](docs/DESIGN.md) | Visual principles, color tokens, geometric icons, screen rules, and accessibility |
 
@@ -210,7 +241,7 @@ Lattice/
 ├── crates/
 │   ├── protocol/       Frame codec, UUIDv7 IDs, fragmentation, layered Bloom sync
 │   ├── crypto/         Ed25519/X25519 identity and sealed-sender envelopes
-│   ├── store/          BundleStore abstraction, memory backend, plain SQLite store
+│   ├── store/          BundleStore abstraction, memory backend, SQLCipher store
 │   ├── dtn/            Routing, deduplication, custody, priority, and eviction
 │   ├── sim/            Deterministic multi-node network simulator
 │   └── ffi/            Plain C ABI used by the Android shell
@@ -229,7 +260,7 @@ Lattice/
 ### Build and test the Rust workspace
 
 ```powershell
-# Workspace tests use bundled SQLite only; no OpenSSL or SQLCipher is required.
+# Workspace tests use bundled SQLCipher + LibTomCrypt; no OpenSSL is required.
 cargo test --workspace
 
 # Formatting check.
@@ -253,13 +284,17 @@ the repository root:
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 cargo install cargo-ndk
 
-cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 `
+cargo ndk --platform 24 -t arm64-v8a -t armeabi-v7a -t x86_64 `
   -o android/app/src/main/jniLibs `
   build --release -p mesh-ffi
 
 Set-Location android
 .\gradlew.bat :app:assembleDebug
 ```
+
+The first Rust build compiles bundled SQLCipher and LibTomCrypt through the
+vendored `libsqlite3-sys` patch and the `sqlcipher-src` crate (no OpenSSL or
+system SQLite); dependencies are fetched by Cargo as usual on the first build.
 
 The debug APK is written to:
 
@@ -272,10 +307,10 @@ troubleshooting, follow the [Android guide](android/HOW_TO_RUN.md).
 
 ## Releases and in-app updates
 
-v2.3.0 publishes two assets on the GitHub release:
+v2.4.0 publishes two assets on the GitHub release:
 
-- `Lattice-v2.3.0-debug.apk` — the debug-signed APK (`versionCode 7`,
-  `versionName "2.3.0"`).
+- `Lattice-v2.4.0-debug.apk` — the debug-signed APK (`versionCode 8`,
+  `versionName "2.4.0"`, 36,092,601 bytes).
 - `update.json` — the manifest read by the in-app updater.
 
 Builds from v2.3.0 onward default to
@@ -290,11 +325,11 @@ Check remains available.
 
 ```json
 {
-  "versionCode": 7,
-  "versionName": "2.3.0",
-  "apkUrl": "https://github.com/PrathamWankhade/Lattice/releases/download/v2.3.0/Lattice-v2.3.0-debug.apk",
-  "sha256": "<64 lowercase hex characters>",
-  "sizeBytes": 35797745,
+  "versionCode": 8,
+  "versionName": "2.4.0",
+  "apkUrl": "https://github.com/PrathamWankhade/Lattice/releases/download/v2.4.0/Lattice-v2.4.0-debug.apk",
+  "sha256": "943a2418d363ffd286a3ffb1fb8c346e455da4f2d3025cd6d73b7fbaa3193602",
+  "sizeBytes": 36092601,
   "notes": "optional release notes"
 }
 ```
@@ -310,12 +345,18 @@ protected by HTTPS/GitHub rather than a separate signature; the signing
 certificate check is what prevents an attacker-controlled manifest from
 installing a foreign-signed APK.
 
-**One-time manual install:** v2.2.1 and earlier builds had no default update
-manifest URL, so they cannot discover v2.3.0 through the in-app updater. Install
-`Lattice-v2.3.0-debug.apk` manually once (or `adb install -r ...`); installs
-signed by the same debug key keep existing data, while a signing-key mismatch
-requires uninstall and loses app-private data unless backed up. Future releases
-must keep the same signing certificate and attach a matching `update.json`.
+The v2.4.0 APK is signed with the standard Android debug keystore (signing
+certificate SHA-256
+`0f4705b28754bce34fca8fb0288221eead871cbff9348cb35279b10eadd2064b`).
+
+**Upgrading:** v2.3.0 and later builds already check the default manifest and can
+update in-app to v2.4.0 (same signing key, higher `versionCode`). v2.2.1 and
+earlier builds had no default update manifest URL and cannot discover v2.4.0
+in-app; install `Lattice-v2.4.0-debug.apk` manually once (or `adb install -r
+...`). Installs signed by the same key keep existing data and migrate the legacy
+database on first launch; a signing-key mismatch requires uninstall and loses
+app-private data unless backed up. Future releases must keep the same signing
+certificate and attach a matching `update.json`.
 
 ## Android experience
 
@@ -391,11 +432,13 @@ runtime-permission models.
 
 Lattice protects message contents with an opaque, signed, encrypted inner envelope
 while exposing only the mutable outer header required for relay routing. QR safety
-numbers help users detect identity substitution. Identity seeds and message
-history are stored in plain app-private SQLite (no SQLCipher or Android Keystore
-wrapping), so at-rest protection depends on the Android app sandbox, device lock,
-and full-disk/file-based encryption. There is no forward secrecy, group key
-ratchet, or cryptographic revocation protocol yet.
+numbers help users detect identity substitution. Message history, peers, and
+relay state are stored in a SQLCipher-encrypted database at rest; its random
+256-bit key and the Ed25519/X25519 identity seeds are wrapped by an Android
+Keystore AES-GCM key (StrongBox where available, TEE fallback otherwise). A
+legacy plaintext database is migrated on first open. There is no forward
+secrecy, group key ratchet, or cryptographic revocation protocol yet, and the
+new storage/crypto path has not had an independent security review.
 
 Lattice does **not** claim to be “unhackable.” Relay-visible metadata, physical
 device compromise, malicious recipients, group-member visibility, clipboard
@@ -440,7 +483,11 @@ physical-device checklists are in [Testing and validation](docs/TESTING.md).
   fan-out envelopes, plus shared profile/avatar propagation and refresh controls
 - Offline identity recovery codes with destructive restore, and a hardened
   GitHub-backed in-app update path with package/signature verification
-- Plain app-private SQLite persistence (no SQLCipher/Keystore wrapping)
+- SQLCipher-encrypted at-rest persistence with Android Keystore-wrapped
+  database key and identity seeds, including legacy plaintext migration
+  (no independent cryptographic review yet)
+- Authentication-gated destination packet-ID dedup, bounded non-persistent
+  relay seen cache, and bounded per-peer BLE outbound queues (first pass)
 
 ### Planned
 
@@ -449,6 +496,11 @@ physical-device checklists are in [Testing and validation](docs/TESTING.md).
 - Sender-key or MLS-style groups with cryptographic membership, ordering, and
   forward secrecy
 - Identity-key rotation/revocation and forward-secret session ratchets
+- Reassembly hardening, relay quotas/rate limits, capability negotiation, and
+  adversarial/fuzz testing across protocol and FFI boundaries
+- Expanded physical-device BLE reliability matrix, recovery/migration and
+  device-management hardening, storage cleanup, error taxonomy, and
+  accessibility validation
 - Additional long-duration device, battery, and delivery-latency measurements
 - iOS transport and background restoration
 

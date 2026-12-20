@@ -270,9 +270,11 @@ data class QueuedBundleInfo(
  * Kotlin side can use ordinary `Int`/`IntArray` values on all Android ABIs.
  */
 interface MeshLib : Library {
-    fun onebit_mesh_node_open(
+    fun onebit_mesh_node_open_with_key(
         dbPath: ByteArray,
         dbPathLen: Int,
+        key: ByteArray,
+        keyLen: Int,
         nickname: ByteArray,
         nicknameLen: Int
     ): Pointer?
@@ -280,6 +282,8 @@ interface MeshLib : Library {
     fun onebit_mesh_node_open_with_seeds(
         dbPath: ByteArray,
         dbPathLen: Int,
+        key: ByteArray,
+        keyLen: Int,
         nickname: ByteArray,
         nicknameLen: Int,
         edSeed: ByteArray,
@@ -407,6 +411,8 @@ interface MeshLib : Library {
         edSeedOut: ByteArray,
         xSeedOut: ByteArray
     ): Int
+
+    fun onebit_mesh_node_clear_legacy_identity(node: Pointer): Int
 
     fun onebit_mesh_node_save_identity(node: Pointer): Int
 
@@ -591,7 +597,8 @@ class MeshNodeWrapper private constructor(
             context: Context,
             listener: Listener,
             scope: CoroutineScope = CoroutineScope(Dispatchers.Default),
-            restoredSeeds: Pair<ByteArray, ByteArray>? = null
+            restoredSeeds: Pair<ByteArray, ByteArray>? = null,
+            dbKey: ByteArray
         ): MeshNodeWrapper {
             return synchronized(this) {
                 instance ?: run {
@@ -602,16 +609,19 @@ class MeshNodeWrapper private constructor(
 
                     val dbBytes = dbPath.toByteArray(Charsets.UTF_8)
                     val nickBytes = nickname.toByteArray(Charsets.UTF_8)
+                    val keyBytes = dbKey
                     val ptr = if (restoredSeeds == null) {
-                        lib.onebit_mesh_node_open(
-                            dbBytes, dbBytes.size, nickBytes, nickBytes.size
+                        lib.onebit_mesh_node_open_with_key(
+                            dbBytes, dbBytes.size, keyBytes, keyBytes.size,
+                            nickBytes, nickBytes.size
                         )
                     } else {
                         require(
                             restoredSeeds.first.size == 32 && restoredSeeds.second.size == 32
                         ) { "identity seeds must be 32 bytes" }
                         lib.onebit_mesh_node_open_with_seeds(
-                            dbBytes, dbBytes.size, nickBytes, nickBytes.size,
+                            dbBytes, dbBytes.size, keyBytes, keyBytes.size,
+                            nickBytes, nickBytes.size,
                             restoredSeeds.first, restoredSeeds.second
                         )
                     } ?: throw IllegalStateException(
@@ -759,14 +769,19 @@ class MeshNodeWrapper private constructor(
         return parseStoredMessages(buf)
     }
 
-    /** Load persisted identity seeds. Returns null if none stored. */
+    /** Export the node's current identity seeds once so Android can wrap them
+     * in Keystore or encode a recovery code. Returns null only on ABI error. */
     fun loadIdentitySeeds(): Pair<ByteArray, ByteArray>? {
         val ed = ByteArray(32)
         val x = ByteArray(32)
         return if (lib.onebit_mesh_node_load_identity(node(), ed, x) == 0) ed to x else null
     }
 
-    /** Persist the current identity seeds. */
+    /** Clear legacy identity seeds from the database after migrating them to Keystore. */
+    fun clearLegacyIdentity(): Boolean = lib.onebit_mesh_node_clear_legacy_identity(node()) == 0
+
+    /** Persist the local identity public keys to the database. Identity private
+     * seeds are never stored; they live in Android Keystore. */
     fun saveIdentity(): Boolean = lib.onebit_mesh_node_save_identity(node()) == 0
 
     /** Symmetric 60-bit safety number between two Ed25519 public keys. */

@@ -398,7 +398,7 @@ private fun SelfIdentityCard(
             )
             Spacer(modifier = Modifier.width(6.dp))
             Text(
-                text = "Keys live in app-private storage; Backup keys copies the raw seed to the clipboard.",
+                text = "Identity keys are protected by Android Keystore (hardware-backed where available). Backup copies the recovery code to clipboard.",
                 style = LatticeType.BodySecondary,
                 color = LatticeColors.TextTertiary
             )
@@ -489,8 +489,8 @@ private fun KeyModelCard() {
         )
         Spacer(modifier = Modifier.height(12.dp))
         Text(
-            text = "Keys and message history are stored in app-private SQLite without app-level " +
-                "database encryption. There is no forward secrecy or group key ratchet yet, so a " +
+            text = "The database is encrypted at rest with SQLCipher; identity private seeds are wrapped by Android Keystore. " +
+                "There is no forward secrecy or group key ratchet yet, so a " +
                 "stolen identity key can decrypt old captured payloads and impersonate this device. " +
                 "Rotate the identity if a device may be compromised.",
             style = LatticeType.Caption,

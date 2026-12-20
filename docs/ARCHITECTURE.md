@@ -218,54 +218,71 @@ workspace tests.
 The envelope has no session ratchet and no forward secrecy: the recipient's
 static X25519 key and the sender's long-term Ed25519 key remain the trust
 anchors, so compromise of an identity seed exposes captured traffic addressed to
-that identity. Outer packet IDs are deduplicated through `seen_packets` for the
-same retention window as relay bundles (`max_bundle_age_secs`); this suppresses
-duplicates but is not a cryptographic anti-replay or anti-flooding mechanism.
-There is no revocation or key-transparency protocol.
+that identity. Destinations commit outer packet IDs to `seen_packets` only after
+the sealed envelope authenticates, for the same retention window as relay
+bundles (`max_bundle_age_secs`); relays use a bounded in-memory seen cache that
+is never persisted and is pruned on TTL. This suppresses duplicates but is not
+a cryptographic anti-replay or anti-flooding mechanism. There is no revocation
+or key-transparency protocol.
 
 ## Persistence
 
 `crates/store/schema.sql` defines the production schema and is executed
 idempotently on every open; `SqliteStore` also applies additive `ALTER TABLE`
-migrations for older databases. The store uses bundled `rusqlite` (plain SQLite,
-no SQLCipher or OpenSSL requirement):
+migrations for older databases. The store uses bundled SQLCipher (via the vendored
+`libsqlite3-sys` with LibTomCrypt, no OpenSSL or system SQLite required):
 
-- opens the app-private database `databases/mesh_relay.db`;
-- enables `journal_mode=WAL`, `synchronous=NORMAL`, and `foreign_keys=ON` for
-  every connection because these pragmas are connection-scoped, plus a 5-second
-  busy timeout;
+- opens the app-private database `databases/mesh_relay.db` with a caller-supplied
+  256-bit raw key (SQLCipher raw-key syntax `PRAGMA key = "x'...'"`);
+- the raw key is never persisted in the database; it is wrapped by an Android
+  Keystore AES-GCM key (StrongBox where API 28+ and available, TEE fallback
+  otherwise) and the encrypted blob is stored in app-private SharedPreferences;
+- identity private seeds (Ed25519 and X25519) are **never stored in the database**;
+  they are likewise wrapped by the Keystore key and stored in SharedPreferences;
+- enables `journal_mode=WAL`, `synchronous=NORMAL`, `temp_store=MEMORY`, and
+  `foreign_keys=ON` for every connection (these pragmas are connection-scoped),
+  plus a 5-second busy timeout;
 - keeps `relay_bundles` under a byte cap by evicting low-priority, older bundles;
 - prunes `seen_packets` using the same retention horizon as bundles; and
 - preserves recipient messages separately from transient relay custody where the
   schema requires it.
 
-**There is no SQLCipher and no Android Keystore/StrongBox wrapping.** Identity
-seeds, peers, messages, seen IDs, and queued bundles are stored as plaintext rows
-inside the app sandbox; `local_identity.keystore_alias` is legacy metadata and is
-written as `app-private`. At-rest protection relies on the Android sandbox,
-device lock, and platform file-based/full-disk encryption. The published APK is
-debug-signed/debuggable, so `run-as` is available on debuggable builds.
+**The entire database is encrypted at rest, including WAL and journal files.**
+Opening the database without the correct key fails with `StoreError::InvalidKey`.
+Legacy plaintext databases are migrated in-place on first open with the new key:
+the plaintext file is exported via SQLCipher's `sqlcipher_export()` into a fresh
+encrypted file, verified by `PRAGMA integrity_check`, then atomically swapped in.
+The plaintext file and its `-wal`/`-shm`/`-journal` siblings are deleted.
+Legacy `ed25519_seed`/`x25519_seed` columns are extracted once during migration,
+moved to Keystore-wrapped storage, and then cleared (`NULL`).
 
 ### Identity persistence, recovery, and crash behavior
 
-- On first run, `onebit_mesh_node_open` generates an Ed25519/X25519 pair and
-  persists the raw 32-byte seeds in the `local_identity` row. On later opens it
-  reloads those seeds. Legacy rows with public keys but NULL seed columns are
-  treated as “no seeds yet” and receive a newly generated identity.
-- `onebit_mesh_node_open_with_seeds(ed_seed, x_seed, ...)` is the FFI path used
-  by Android **Restore keys**. It constructs the identity from the supplied
-  32-byte seeds, writes them into the freshly opened database, and then opens
-  the normal node; malformed lengths are rejected. The Kotlin wrapper parses
-  `lattice-key:v1:<64-hex-ed>:<64-hex-x>` (whitespace ignored, all-zero seeds
-  rejected) before invoking it.
+- On first run Android generates an Ed25519/X25519 pair in `KeystoreHelper`,
+  wraps the raw seeds with the Keystore AES-GCM key, and passes them to
+  `onebit_mesh_node_open_with_seeds(ed_seed, x_seed, ...)`; the public keys are
+  written to `local_identity` and the seeds never enter the database. On later
+  opens Android unwraps the seeds from Keystore and passes them the same way;
+  the database stores only public keys. `onebit_mesh_node_load_identity` exports
+  the node's current seeds once for recovery-code display and Keystore capture.
+- A pre-encryption database is opened via `onebit_mesh_node_open_with_key`:
+  Rust migrates the plaintext file, uses any legacy seeds found in the old
+  schema, and Android immediately wraps those seeds before calling
+  `onebit_mesh_node_clear_legacy_identity` to NULL the legacy columns. The same
+  keyed open also supports first-run generation for non-Android callers/tests;
+  Android itself supplies seeds on first run.
+- If a database already has a `local_identity` row but no protected seeds exist
+  in Keystore, open fails (null native handle) and the service refuses to
+  silently mint a replacement identity. Recovery requires **Restore keys** or
+  an explicit **Reset identity**.
 - Android reset/restore tears down BLE/GATT state, stops the node, deletes
-  `mesh_relay.db` plus its `-wal` and `-shm` files, clears in-memory UI and queue
-  state, and rebuilds the node (with restored seeds for recovery, or without for
-  reset). Because the delete and rebuild are separate steps, a crash or rebuild
-  failure in between can leave the app without the old database; a later normal
-  open then generates a fresh identity. Recovery from that point requires the
-  saved recovery code. SharedPreferences (profile, groups, chat metadata) and
-  media files are not deleted by this identity wipe.
+  `mesh_relay.db` plus its `-wal`, `-shm` and journal siblings, **clears all
+  wrapped Keystore blobs and deletes the wrapping-key alias**, clears in-memory
+  UI and queue state, and rebuilds the node (with restored seeds for recovery,
+  or fresh seeds generated and wrapped before opening for reset). The database
+  key is generated/wrapped on the next open. Recovery from a crash mid-rebuild
+  requires the saved recovery code. SharedPreferences (profile, groups, chat
+  metadata) and media files are not deleted by this identity wipe.
 - Normal process crashes rely on SQLite WAL recovery. Multi-store operations
   spanning SQLite, SharedPreferences, and media files are not atomic.
 
@@ -384,11 +401,12 @@ architectural improvement for reducing storage and airtime as the network grows.
   the full member list inside the payload, and derives delivery progress only
   from acknowledgements observed by the sender. There is no post-creation
   membership UI; group reactions stay local because device message IDs differ.
-- **Identity and storage:** identity seeds and history are plaintext in
-  app-private SQLite without SQLCipher or Keystore wrapping; recovery codes are
-  raw seeds copied to the clipboard; restore/reset wipes only the database and
-  in-memory node state (not SharedPreferences/media); there is no forward
-  secrecy, key rotation protocol, revocation broadcast, or key transparency.
+- **Identity and storage:** the database is encrypted at rest with SQLCipher; identity
+  private seeds are wrapped by Android Keystore (StrongBox where available) and
+  never touch the database. Recovery codes are still raw seeds copied to the
+  clipboard; restore/reset clears Keystore blobs, wipes the database and in-memory
+  state (not SharedPreferences/media). There is no forward secrecy, key rotation
+  protocol, revocation broadcast, or key transparency.
 - **BLE background reliability:** opportunistic BLE delivery depends on the
   foreground service and vendor/OS power policy; Doze, permission revocation, or
   process death pauses discovery/forwarding and there is no server wake-up or

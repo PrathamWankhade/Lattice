@@ -1,14 +1,26 @@
-//! SQLite-backed store. Compiled with bundled SQLite (no OpenSSL required).
+//! SQLCipher-backed store. Compiled with bundled SQLCipher + LibTomCrypt (no
+//! OpenSSL or system SQLite required).
+//!
+//! Every database is opened with a caller-supplied 256-bit raw key. SQLCipher
+//! encrypts all pages, including WAL/journal frames, so the database file and
+//! its `-wal`/`-shm`/`-journal` siblings never contain plaintext rows. The key
+//! itself is never persisted here; the Android layer wraps it with a
+//! non-exportable Android Keystore AES-GCM key and passes it in at open time.
+//!
+//! Identity private seeds are also not stored in the database. They live in
+//! Android Keystore-wrapped storage and are only passed into the native node in
+//! memory. The legacy `ed25519_seed`/`x25519_seed` columns are kept for schema
+//! compatibility with pre-encryption databases, migrated out once, and then
+//! cleared.
 //!
 //! `PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON` are
 //! reapplied on every open (they are per-connection, not persistent).
-//!
-//! There is no SQLCipher or application-level encryption: identity seeds and
-//! message history are stored in plaintext inside the app-private database,
-//! protected only by the Android app sandbox and device storage encryption.
 
-use std::path::Path;
-use std::time::Duration;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -19,26 +31,79 @@ use crate::model::{BundleStore, NeighborRecord, StoreError, StoredBundle, Transm
 
 const SCHEMA: &str = include_str!("../schema.sql");
 
+/// Size of the raw SQLCipher key in bytes (AES-256).
+pub const DB_KEY_LEN: usize = 32;
+/// Fixed key for transient in-memory stores; never written to disk.
+const MEMORY_KEY: [u8; DB_KEY_LEN] = [0x5c; DB_KEY_LEN];
+/// Plaintext SQLite file header. A keyed Lattice database never starts with it.
+const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
 pub struct SqliteStore {
     conn: Connection,
 }
 
 impl SqliteStore {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+    /// Open (or create) an encrypted database at `path` with a raw 256-bit key.
+    ///
+    /// Fails with [`StoreError::InvalidKey`] when the file is a plaintext
+    /// SQLite database, was encrypted with a different key, or is corrupt.
+    pub fn open_with_key(
+        path: impl AsRef<Path>,
+        key: &[u8; DB_KEY_LEN],
+    ) -> Result<Self, StoreError> {
         let conn = Connection::open(path)?;
-        Self::configure(conn)
+        Self::configure(conn, key)
     }
 
+    /// Open an encrypted database, first migrating a legacy plaintext SQLite
+    /// database in place if the file still has a plaintext SQLite header.
+    ///
+    /// The plaintext database is exported into a fresh encrypted file with the
+    /// same schema and rows, verified, then atomically swapped in. The old
+    /// plaintext file and its WAL/SHM/journal siblings are deleted.
+    pub fn open_or_migrate(
+        path: impl AsRef<Path>,
+        key: &[u8; DB_KEY_LEN],
+    ) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        if is_plaintext_sqlite_file(path)? {
+            migrate_plaintext_database(path, key)?;
+        }
+        Self::open_with_key(path, key)
+    }
+
+    /// Transient in-memory database for tests. Still opened through SQLCipher
+    /// with a key so the production code path is exercised.
     pub fn open_in_memory() -> Result<Self, StoreError> {
         let conn = Connection::open_in_memory()?;
-        Self::configure(conn)
+        Self::configure(conn, &MEMORY_KEY)
     }
 
-    fn configure(conn: Connection) -> Result<Self, StoreError> {
+    fn configure(conn: Connection, key: &[u8; DB_KEY_LEN]) -> Result<Self, StoreError> {
+        apply_key(&conn, key)?;
+        verify_sqlcipher(&conn)?;
+        // Reading sqlite_master forces SQLCipher to decrypt page 1; a wrong
+        // key (or a plaintext file) fails here before any schema writes.
+        match conn.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+            row.get::<_, i64>(0)
+        }) {
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt
+                ) =>
+            {
+                return Err(StoreError::InvalidKey);
+            }
+            Err(e) => return Err(e.into()),
+        }
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
         conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+        // Avoid SQLite spilling unencrypted temp b-trees to disk for sorts.
+        conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
         Ok(Self { conn })
@@ -58,12 +123,16 @@ impl SqliteStore {
         Ok(removed)
     }
 
-    /// Load persisted identity seeds, if any. Returns (ed25519_seed, x25519_seed).
+    /// Read identity seeds left in a database by a pre-encryption build.
+    ///
+    /// Only used once during upgrade: the caller moves these seeds into
+    /// protected storage and immediately calls [`clear_legacy_identity_seeds`].
+    /// Returns `(ed25519_seed, x25519_seed)`.
     ///
     /// A legacy database may hold an identity row with public keys only and
     /// NULL seeds (the columns were added by migration). That is reported as
-    /// "no seeds yet", not as an error, so the caller generates and persists.
-    pub fn get_identity_seeds(&self) -> Result<Option<([u8; 32], [u8; 32])>, StoreError> {
+    /// "no seeds", not as an error.
+    pub fn legacy_identity_seeds(&self) -> Result<Option<([u8; 32], [u8; 32])>, StoreError> {
         let row: Result<(Option<Vec<u8>>, Option<Vec<u8>>), rusqlite::Error> = self.conn.query_row(
             "SELECT ed25519_seed, x25519_seed FROM local_identity WHERE id = 1",
             [],
@@ -85,13 +154,22 @@ impl SqliteStore {
         }
     }
 
-    /// Persist raw identity seeds in plaintext. The `keystore_alias` column is
-    /// legacy metadata and is written as `app-private` (no Keystore wrapping
-    /// exists in the current implementation).
-    pub fn save_identity_seeds(
+    /// Remove any legacy identity seeds from the database row. The seeds are
+    /// never written back; protected storage owns them after migration.
+    pub fn clear_legacy_identity_seeds(&mut self) -> Result<(), StoreError> {
+        self.conn.execute_batch(
+            "UPDATE local_identity
+                SET ed25519_seed = NULL,
+                    x25519_seed = NULL,
+                    keystore_alias = 'android-keystore';",
+        )?;
+        Ok(())
+    }
+
+    /// Insert or update the public half of the local identity, preserving the
+    /// existing display name. Private seeds are never stored here.
+    pub fn ensure_local_identity(
         &mut self,
-        ed_seed: &[u8; 32],
-        x_seed: &[u8; 32],
         ed_pub: &[u8; 32],
         x_pub: &[u8; 32],
     ) -> Result<(), StoreError> {
@@ -100,17 +178,17 @@ impl SqliteStore {
             .map_err(|e| StoreError::Other(e.to_string()))?
             .as_secs() as i64;
         self.conn.execute(
-            "INSERT INTO local_identity (id, ed25519_pub, x25519_pub, ed25519_seed, x25519_seed, keystore_alias, display_name, created_at)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO local_identity
+                (id, ed25519_pub, x25519_pub, ed25519_seed, x25519_seed,
+                 keystore_alias, display_name, created_at)
+             VALUES (1, ?1, ?2, NULL, NULL, 'android-keystore', 'mesh-device', ?3)
              ON CONFLICT(id) DO UPDATE SET
                 ed25519_pub = excluded.ed25519_pub,
                 x25519_pub = excluded.x25519_pub,
-                ed25519_seed = excluded.ed25519_seed,
-                x25519_seed = excluded.x25519_seed",
-            params![
-                &ed_pub[..], &x_pub[..], &ed_seed[..], &x_seed[..],
-                "app-private", "mesh-device", now,
-            ],
+                ed25519_seed = NULL,
+                x25519_seed = NULL,
+                keystore_alias = 'android-keystore'",
+            params![&ed_pub[..], &x_pub[..], now],
         )?;
         Ok(())
     }
@@ -155,7 +233,7 @@ impl SqliteStore {
             .as_secs() as i64;
         self.conn.execute(
             "INSERT INTO local_identity (id, ed25519_pub, x25519_pub, keystore_alias, display_name, created_at)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             VALUES (1, ?1, ?2, 'android-keystore', ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET
                 ed25519_pub = excluded.ed25519_pub,
                 x25519_pub = excluded.x25519_pub,
@@ -163,7 +241,6 @@ impl SqliteStore {
             params![
                 &ed_pub[..],
                 &x_pub[..],
-                "app-private",
                 nickname,
                 now,
             ],
@@ -955,6 +1032,206 @@ impl SqliteStore {
     }
 }
 
+/// Apply a raw 256-bit SQLCipher key. SQLCipher's raw-key syntax bypasses the
+/// passphrase KDF: the 32 bytes are used directly as the AES key. The key is
+/// formatted locally from bytes (never user input), so there is no injection
+/// surface.
+fn apply_key(conn: &Connection, key: &[u8; DB_KEY_LEN]) -> Result<(), StoreError> {
+    conn.execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex(key)))?;
+    Ok(())
+}
+
+/// Refuse to run on a plaintext SQLite build. This is a release-configuration
+/// guard: if the native library was linked without SQLCipher, every open would
+/// otherwise silently create an unencrypted database.
+fn verify_sqlcipher(conn: &Connection) -> Result<(), StoreError> {
+    let version: Option<String> = conn
+        .query_row("PRAGMA cipher_version", [], |row| row.get(0))
+        .optional()?;
+    match version {
+        Some(version) if !version.trim().is_empty() => Ok(()),
+        _ => Err(StoreError::Other(
+            "SQLCipher is not active in this build; refusing to open the database".into(),
+        )),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// True when `path` starts with the plaintext SQLite header. A missing file is
+/// reported as false (a fresh encrypted database will be created).
+fn is_plaintext_sqlite_file(path: &Path) -> Result<bool, StoreError> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    let mut header = [0u8; 16];
+    let mut filled = 0;
+    while filled < header.len() {
+        match file.read(&mut header[filled..]) {
+            Ok(0) => break,
+            Ok(read) => filled += read,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(filled == header.len() && &header == SQLITE_HEADER)
+}
+
+fn db_sibling(base: &Path, suffix: &str) -> PathBuf {
+    let mut name: OsString = base.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Remove `base-wal`, `base-shm` and `base-journal`, ignoring missing files.
+fn remove_db_siblings(base: &Path) -> Result<(), StoreError> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        match std::fs::remove_file(db_sibling(base, suffix)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Remove a database and all of its journal siblings.
+fn remove_db_files(base: &Path) -> Result<(), StoreError> {
+    remove_db_siblings(base)?;
+    match std::fs::remove_file(base) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Migrate a legacy plaintext SQLite database to a SQLCipher-encrypted file.
+///
+/// SQLCipher's `sqlcipher_export()` copies schema and rows into an attached
+/// encrypted database. The exported file is opened with the same raw key and
+/// integrity-checked before the swap, so a failed migration never replaces the
+/// original with a broken file. The swap renames the plaintext original aside,
+/// renames the encrypted copy into place, and then deletes the plaintext file
+/// and every WAL/SHM/journal sibling.
+fn migrate_plaintext_database(path: &Path, key: &[u8; DB_KEY_LEN]) -> Result<(), StoreError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| StoreError::Other("database path has no file name".into()))?
+        .to_string_lossy()
+        .into_owned();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let unique = format!("{}-{nonce}", std::process::id());
+    let encrypted_tmp = parent.join(format!(".{file_name}.encrypting-{unique}"));
+
+    let export = (|| -> Result<(), StoreError> {
+        let legacy = Connection::open(path)?;
+        legacy.busy_timeout(Duration::from_secs(5))?;
+        // Fold any committed WAL frames back into the main plaintext file so
+        // the export sees every row even if the previous process crashed.
+        let _ = legacy.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+        let tmp_str = encrypted_tmp
+            .to_str()
+            .ok_or_else(|| StoreError::Other("database path is not valid UTF-8".into()))?;
+        let escaped_path = tmp_str.replace('\'', "''");
+        legacy.execute_batch(&format!(
+            "ATTACH DATABASE '{escaped_path}' AS encrypted KEY \"x'{}'\";",
+            hex(key)
+        ))?;
+        let exported: Result<rusqlite::types::Value, rusqlite::Error> =
+            legacy.query_row("SELECT sqlcipher_export('encrypted')", [], |row| row.get(0));
+        let detached = legacy.execute_batch("DETACH DATABASE encrypted;");
+        exported?;
+        detached?;
+        drop(legacy);
+
+        // Verify the new file with the production open path. This also proves
+        // the raw key round-trips before the original is touched.
+        let verified = SqliteStore::open_with_key(&encrypted_tmp, key)?;
+        let integrity: String = verified
+            .conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if integrity != "ok" {
+            return Err(StoreError::Other(format!(
+                "migrated database failed integrity_check: {integrity}"
+            )));
+        }
+        drop(verified);
+        remove_db_siblings(&encrypted_tmp)?;
+        if let Ok(file) = File::open(&encrypted_tmp) {
+            let _ = file.sync_all();
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = export {
+        let _ = remove_db_files(&encrypted_tmp);
+        return Err(err);
+    }
+
+    // Android/Linux can atomically replace the plaintext file with the
+    // encrypted copy. Remove the old journal siblings first (the WAL was
+    // checkpointed above, so all committed rows are in the main file). If the
+    // process dies at any point the plaintext database still opens and the
+    // migration simply runs again; no plaintext backup is ever left behind.
+    #[cfg(unix)]
+    {
+        remove_db_siblings(path)?;
+        if let Err(err) = std::fs::rename(&encrypted_tmp, path) {
+            let _ = remove_db_files(&encrypted_tmp);
+            return Err(err.into());
+        }
+        remove_db_siblings(path)?;
+        if let Some(dir) = File::open(parent).ok() {
+            let _ = dir.sync_all();
+        }
+        return Ok(());
+    }
+
+    // Non-Unix fallback (host test runs on Windows): keep the original until
+    // the encrypted file is in place. Both paths live in the same directory,
+    // so the renames are atomic on one filesystem; clean up on failure.
+    #[cfg(not(unix))]
+    {
+        let plaintext_backup = parent.join(format!(".{file_name}.plaintext-{unique}"));
+        if let Err(err) = std::fs::rename(path, &plaintext_backup) {
+            let _ = remove_db_files(&encrypted_tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&encrypted_tmp, path) {
+            let _ = std::fs::rename(&plaintext_backup, path);
+            let _ = remove_db_files(&encrypted_tmp);
+            return Err(err.into());
+        }
+
+        // The live `-wal`/`-shm`/`-journal` files belong to the old plaintext
+        // database. Delete those and the plaintext backup itself. Attempt both
+        // cleanups so a failure on one does not leave the other behind.
+        let live_cleanup = remove_db_siblings(path);
+        let backup_cleanup = remove_db_files(&plaintext_backup);
+        live_cleanup?;
+        backup_cleanup?;
+        Ok(())
+    }
+}
+
 /// Additive, idempotent migrations for databases created by older builds.
 /// `CREATE TABLE IF NOT EXISTS` cannot add columns, so each column is probed
 /// first and added only when missing.
@@ -1304,17 +1581,61 @@ mod tests {
         );
     }
 
-    #[test]
-    fn legacy_database_migrates_on_open() {
-        let path = std::env::temp_dir().join(format!(
-            "onebit-store-legacy-{}-{}.db",
+    fn temp_db(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "onebit-store-{label}-{}-{}.db",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
-        let _ = std::fs::remove_file(&path);
+        ))
+    }
+
+    fn cleanup_db(path: &Path) {
+        let _ = remove_db_files(path);
+    }
+
+    fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window == needle)
+    }
+
+    /// Read the database and every journal sibling. Asserts none contains any
+    /// of the plaintext needles and that the main file is not a plaintext
+    /// SQLite database.
+    fn assert_no_plaintext_at_rest(path: &Path, needles: &[&[u8]]) {
+        let main = std::fs::read(path).expect("database file must exist");
+        assert!(
+            !main.starts_with(SQLITE_HEADER),
+            "database file must not have a plaintext SQLite header"
+        );
+        let mut files = vec![(path.to_path_buf(), main)];
+        for suffix in ["-wal", "-shm", "-journal"] {
+            if let Ok(bytes) = std::fs::read(db_sibling(path, suffix)) {
+                files.push((db_sibling(path, suffix), bytes));
+            }
+        }
+        // A WAL is written for committed rows while the connection is open;
+        // make sure this assertion is actually exercising it when available.
+        for (file, bytes) in files {
+            for needle in needles {
+                assert!(
+                    !contains_bytes(&bytes, needle),
+                    "plaintext leaked in {}",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_database_migrates_on_open() {
+        let path = temp_db("legacy-schema");
+        let key = [0x3Au8; DB_KEY_LEN];
+        let _ = remove_db_files(&path);
 
         // A database as written by an older build: no seed columns on
         // local_identity, no newer columns on relay_bundles/peers, and no
@@ -1353,16 +1674,11 @@ mod tests {
             .unwrap();
         }
 
-        let mut store = SqliteStore::open(&path).expect("legacy database must open");
-        // NULL seeds on the migrated row mean "generate", not an error.
-        assert!(matches!(store.get_identity_seeds(), Ok(None)));
-        store
-            .save_identity_seeds(&[1u8; 32], &[2u8; 32], &[3u8; 32], &[4u8; 32])
-            .unwrap();
-        assert_eq!(
-            store.get_identity_seeds().unwrap(),
-            Some(([1u8; 32], [2u8; 32]))
-        );
+        let mut store =
+            SqliteStore::open_or_migrate(&path, &key).expect("legacy database must migrate");
+        // NULL seeds on the migrated row mean "not stored", not an error.
+        assert!(matches!(store.legacy_identity_seeds(), Ok(None)));
+        store.ensure_local_identity(&[3u8; 32], &[4u8; 32]).unwrap();
 
         // The peers table of an older build lacks x25519_pub. The migration
         // must add it, otherwise every presence upsert fails silently and the
@@ -1381,16 +1697,312 @@ mod tests {
         assert!(store.transmission_logs(10).is_empty());
         drop(store);
 
-        // Reopening is idempotent: columns and indexes already exist.
-        let store = SqliteStore::open(&path).expect("reopen must succeed");
+        // Reopening with the same key is idempotent; another key fails.
+        let store = SqliteStore::open_with_key(&path, &key).expect("reopen must succeed");
+        assert!(matches!(store.legacy_identity_seeds(), Ok(None)));
+        drop(store);
+        assert!(matches!(
+            SqliteStore::open_with_key(&path, &[0x3Bu8; DB_KEY_LEN]),
+            Err(StoreError::InvalidKey)
+        ));
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn legacy_plaintext_data_and_seeds_are_encrypted_and_cleared_after_migration() {
+        let path = temp_db("legacy-encrypt");
+        let key = [0x7Cu8; DB_KEY_LEN];
+        let wrong_key = [0x7Du8; DB_KEY_LEN];
+        let _ = remove_db_files(&path);
+
+        let ed_seed: [u8; 32] = std::array::from_fn(|i| 0x10 + i as u8);
+        let x_seed: [u8; 32] = std::array::from_fn(|i| 0x80 + i as u8);
+        let ed_pub = [0xE1u8; 32];
+        let x_pub = [0xE2u8; 32];
+        let message_marker = b"PLAINTEXT-MESSAGE-MARKER-9f13";
+        let peer_marker = b"PLAINTEXT-CONTACT-MARKER-4b7a";
+        let bundle_marker = b"PLAINTEXT-BUNDLE-MARKER-c2d8";
+        let conv_id = [0x01u8; 16];
+        let msg_id = [0x02u8; 16];
+        let peer_id = [0x09u8; 32];
+        let hint = [0x07u8; 8];
+
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE local_identity (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     ed25519_pub BLOB NOT NULL,
+                     x25519_pub BLOB NOT NULL,
+                     ed25519_seed BLOB,
+                     x25519_seed BLOB,
+                     keystore_alias TEXT NOT NULL,
+                     display_name TEXT NOT NULL,
+                     created_at INTEGER NOT NULL);
+                 CREATE TABLE peers (
+                     peer_id BLOB PRIMARY KEY,
+                     dest_hint BLOB NOT NULL,
+                     x25519_pub BLOB NOT NULL DEFAULT x'0000000000000000000000000000000000000000000000000000000000000000',
+                     nickname TEXT NOT NULL,
+                     trust_level INTEGER NOT NULL DEFAULT 0,
+                     last_seen_at INTEGER NOT NULL);
+                 CREATE TABLE conversations (
+                     conv_id BLOB PRIMARY KEY,
+                     conv_type INTEGER NOT NULL,
+                     title TEXT,
+                     updated_at INTEGER NOT NULL);
+                 CREATE TABLE messages (
+                     msg_id BLOB PRIMARY KEY,
+                     conv_id BLOB NOT NULL,
+                     sender_id BLOB NOT NULL,
+                     body_text TEXT,
+                     status INTEGER NOT NULL DEFAULT 0,
+                     created_at INTEGER NOT NULL);
+                 CREATE TABLE relay_bundles (
+                     packet_id BLOB PRIMARY KEY,
+                     dest_hint BLOB NOT NULL,
+                     packet_type INTEGER NOT NULL,
+                     ttl INTEGER NOT NULL,
+                     hop_count INTEGER NOT NULL DEFAULT 0,
+                     priority INTEGER NOT NULL DEFAULT 50,
+                     raw_frame BLOB NOT NULL,
+                     expires_at INTEGER NOT NULL,
+                     created_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO local_identity
+                    (id, ed25519_pub, x25519_pub, ed25519_seed, x25519_seed,
+                     keystore_alias, display_name, created_at)
+                 VALUES (1, ?1, ?2, ?3, ?4, 'app-private', 'mesh-device', 1)",
+                params![&ed_pub[..], &x_pub[..], &ed_seed[..], &x_seed[..]],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO peers (peer_id, dest_hint, x25519_pub, nickname, last_seen_at)
+                 VALUES (?1, ?2, ?3, ?4, 100)",
+                params![
+                    &peer_id[..],
+                    &hint[..],
+                    &[0x33u8; 32][..],
+                    std::str::from_utf8(peer_marker).unwrap()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversations (conv_id, conv_type, updated_at)
+                 VALUES (?1, 1, 100)",
+                params![&conv_id[..]],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages (msg_id, conv_id, sender_id, body_text, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 0, 100)",
+                params![
+                    &msg_id[..],
+                    &conv_id[..],
+                    &peer_id[..],
+                    std::str::from_utf8(message_marker).unwrap()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO relay_bundles
+                    (packet_id, dest_hint, packet_type, ttl, hop_count, priority,
+                     raw_frame, expires_at, created_at)
+                 VALUES (?1, ?2, 3, 7, 0, 50, ?3, 100000, 100)",
+                params![&[0x44u8; 16][..], &[0x55u8; 8][..], &bundle_marker[..]],
+            )
+            .unwrap();
+        }
+
+        // Proof the legacy file really was plaintext before migration.
+        let before = std::fs::read(&path).unwrap();
+        assert!(before.starts_with(SQLITE_HEADER));
+        assert!(contains_bytes(&before, message_marker));
+        assert!(contains_bytes(&before, &ed_seed));
+
+        let mut store = SqliteStore::open_or_migrate(&path, &key).expect("migration must succeed");
+
+        // Every legacy row survived.
         assert_eq!(
-            store.get_identity_seeds().unwrap(),
-            Some(([1u8; 32], [2u8; 32]))
+            store.legacy_identity_seeds().unwrap(),
+            Some((ed_seed, x_seed))
+        );
+        let identity = store.get_local_identity().unwrap().unwrap();
+        assert_eq!(identity.0, ed_pub);
+        assert_eq!(identity.1, x_pub);
+        let messages = store.get_messages(10);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].3.as_bytes(), message_marker);
+        let peers = store.get_all_peers();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].3.as_bytes(), peer_marker);
+        assert!(store.get(&PacketId([0x44u8; 16])).unwrap().raw_frame == bundle_marker);
+
+        // Clear the migrated seeds, as the FFI does after storing them with
+        // the Keystore wrapper.
+        store.clear_legacy_identity_seeds().unwrap();
+        assert!(store.legacy_identity_seeds().unwrap().is_none());
+
+        // While the connection is open the main file, WAL and SHM must be
+        // ciphertext, including the rows just inserted.
+        store
+            .upsert_peer(
+                &[0x66u8; 32],
+                &[0x67u8; 8],
+                &[0x68u8; 32],
+                "fresh-row",
+                1,
+                200,
+            )
+            .unwrap();
+        assert_no_plaintext_at_rest(
+            &path,
+            &[
+                SQLITE_HEADER,
+                message_marker,
+                peer_marker,
+                bundle_marker,
+                &ed_seed,
+                &x_seed,
+                b"fresh-row",
+            ],
         );
         drop(store);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+
+        // After close the main file must still hide everything, and no
+        // plaintext backup or temporary encryption file may be left behind.
+        assert_no_plaintext_at_rest(
+            &path,
+            &[
+                SQLITE_HEADER,
+                message_marker,
+                peer_marker,
+                bundle_marker,
+                &ed_seed,
+                &x_seed,
+                b"fresh-row",
+            ],
+        );
+        let parent = path.parent().unwrap();
+        let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
+        for entry in std::fs::read_dir(parent).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !(name.contains(&file_name)
+                    && (name.contains("encrypting") || name.contains("plaintext"))),
+                "migration left temporary file behind: {name}"
+            );
+        }
+
+        // The encrypted database rejects a wrong key, plaintext opens, and
+        // still opens with the right key.
+        assert!(matches!(
+            SqliteStore::open_with_key(&path, &wrong_key),
+            Err(StoreError::InvalidKey)
+        ));
+        let unkeyed = Connection::open(&path).unwrap();
+        assert!(unkeyed
+            .query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .is_err());
+        drop(unkeyed);
+        // A plaintext open attempt may have created an empty WAL sidecar;
+        // reopening with the correct key must still work and see the rows.
+        let reopened = SqliteStore::open_with_key(&path, &key).expect("right key reopens");
+        assert!(reopened.legacy_identity_seeds().unwrap().is_none());
+        assert_eq!(reopened.get_messages(10).len(), 1);
+        assert_eq!(reopened.get_all_peers().len(), 2);
+        drop(reopened);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn encrypted_database_hides_plaintext_in_db_and_wal() {
+        let path = temp_db("wal-encrypt");
+        let key = [0x42u8; DB_KEY_LEN];
+        let _ = remove_db_files(&path);
+        let message_marker = "SECRET-CHAT-BODY-5c31b7";
+        let peer_marker = "SECRET-CONTACT-NAME-a0e4";
+        let ed_pub = [0x91u8; 32];
+        let x_pub = [0x92u8; 32];
+        let peer_id = [0x93u8; 32];
+        let hint = [0x94u8; 8];
+
+        {
+            let mut store = SqliteStore::open_with_key(&path, &key).expect("create encrypted db");
+            let version: String = store
+                .conn
+                .query_row("PRAGMA cipher_version", [], |row| row.get(0))
+                .expect("SQLCipher must be active");
+            assert!(!version.trim().is_empty());
+            assert!(
+                matches!(
+                    store.conn.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0)),
+                    Ok(mode) if mode.eq_ignore_ascii_case("wal")
+                ),
+                "journal mode must be WAL"
+            );
+
+            store.ensure_local_identity(&ed_pub, &x_pub).unwrap();
+            store
+                .upsert_peer(&peer_id, &hint, &[0x95u8; 32], peer_marker, 1, 50)
+                .unwrap();
+            store
+                .insert_message(
+                    &[0x11u8; 16],
+                    &[0x12u8; 16],
+                    &[0x13u8; 32],
+                    &peer_id,
+                    message_marker,
+                    100,
+                )
+                .unwrap();
+            assert!(store
+                .insert(bundle(7, 50, 1_000_000))
+                .expect("bundle insert"));
+            // Inserted while the connection is open, so rows live in the WAL.
+            assert!(
+                db_sibling(&path, "-wal").exists(),
+                "WAL file should exist while rows are uncheckpointed"
+            );
+            assert_no_plaintext_at_rest(
+                &path,
+                &[
+                    SQLITE_HEADER,
+                    message_marker.as_bytes(),
+                    peer_marker.as_bytes(),
+                    &ed_pub,
+                ],
+            );
+            // Identity seeds are never written into the database at all.
+            assert!(store.legacy_identity_seeds().unwrap().is_none());
+        }
+
+        assert_no_plaintext_at_rest(
+            &path,
+            &[
+                SQLITE_HEADER,
+                message_marker.as_bytes(),
+                peer_marker.as_bytes(),
+                &ed_pub,
+            ],
+        );
+
+        // Correct key reads the rows; wrong key fails before any write.
+        let store = SqliteStore::open_with_key(&path, &key).expect("reopen with right key");
+        let messages = store.get_messages(10);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].3, message_marker);
+        assert_eq!(store.get_local_identity().unwrap().unwrap().0, ed_pub);
+        drop(store);
+        assert!(matches!(
+            SqliteStore::open_with_key(&path, &[0x43u8; DB_KEY_LEN]),
+            Err(StoreError::InvalidKey)
+        ));
+        cleanup_db(&path);
     }
 
     fn enrollment(seed: u8) -> Enrollment {
