@@ -50,8 +50,9 @@ independent cryptographic, protocol, or Android security review.
   `:app:compileDebugKotlin` / `:app:assembleDebug` succeeded.
 - Emulator validation: `Pixel_4` x86_64 API 37 only, covering legacy migration,
   at-rest ciphertext checks, force-stop/relaunch, fail-closed missing seeds,
-  wrong/corrupt DB key, fresh install, and log scans. Details are in
-  [Testing and validation](TESTING.md#emulator-validation-for-240).
+  wrong/corrupt DB key, fresh install, log scans, and the production in-app
+  update path from a fresh v2.3.0 install (updater rejection suite not re-run).
+  Details are in [Testing and validation](TESTING.md#emulator-validation-for-240).
 - Keystore on the emulator fell back to the standard Keystore key (StrongBox
   unavailable), so hardware StrongBox behavior was not exercised.
 - Physical-device BLE radio, vendor background management, battery, and
