@@ -156,10 +156,88 @@ impl Snapshot {
         Ok(())
     }
 
-    /// Encode this snapshot into the bounded binary format.
-    pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
+    /// Calculate the exact encoded size of this snapshot using checked arithmetic.
+    /// Returns an error if the size would exceed MAX_SNAPSHOT_BYTES or if arithmetic overflows.
+    pub fn calculate_encoded_size(&self) -> Result<usize, StoreError> {
         self.validate()?;
-        let mut out = Vec::new();
+        let mut size = 0usize;
+        // Magic + version
+        size = size.checked_add(4).ok_or_else(|| invalid("size overflow"))?; // MAGIC
+        size = size.checked_add(4).ok_or_else(|| invalid("size overflow"))?; // version
+
+        // Messages count + each message
+        size = size.checked_add(4).ok_or_else(|| invalid("size overflow"))?; // messages count
+        for message in &self.messages {
+            size = size.checked_add(16 + 16 + 32 + 32).ok_or_else(|| invalid("size overflow"))?; // fixed fields
+            size = size.checked_add(8 + 8).ok_or_else(|| invalid("size overflow"))?; // status + created_at
+            // body string: u32 len + bytes
+            size = size.checked_add(4).ok_or_else(|| invalid("size overflow"))?;
+            size = size.checked_add(message.body.len()).ok_or_else(|| invalid("size overflow"))?;
+            // attachment_path: optional string
+            if let Some(path) = &message.attachment_path {
+                size = size.checked_add(1 + 4 + path.len()).ok_or_else(|| invalid("size overflow"))?;
+            } else {
+                size = size.checked_add(1).ok_or_else(|| invalid("size overflow"))?;
+            }
+        }
+
+        // Conversations count + each conversation
+        size = size.checked_add(4).ok_or_else(|| invalid("size overflow"))?; // conversations count
+        for conv in &self.conversations {
+            size = size.checked_add(16).ok_or_else(|| invalid("size overflow"))?; // conv_id
+            size = size.checked_add(8 + 8).ok_or_else(|| invalid("size overflow"))?; // conv_type + updated_at
+            // title: optional string
+            if let Some(title) = &conv.title {
+                size = size.checked_add(1 + 4 + title.len()).ok_or_else(|| invalid("size overflow"))?;
+            } else {
+                size = size.checked_add(1).ok_or_else(|| invalid("size overflow"))?;
+            }
+            // mls_group_state: optional bytes
+            if let Some(mls) = &conv.mls_group_state {
+                size = size.checked_add(1 + 4 + mls.len()).ok_or_else(|| invalid("size overflow"))?;
+            } else {
+                size = size.checked_add(1).ok_or_else(|| invalid("size overflow"))?;
+            }
+        }
+
+        // Peers count + each peer
+        size = size.checked_add(4).ok_or_else(|| invalid("size overflow"))?; // peers count
+        for peer in &self.peers {
+            size = size.checked_add(32 + 8 + 32).ok_or_else(|| invalid("size overflow"))?; // peer_id + dest_hint + x25519_pub
+            // nickname string
+            size = size.checked_add(4 + peer.nickname.len()).ok_or_else(|| invalid("size overflow"))?;
+            size = size.checked_add(8 + 8).ok_or_else(|| invalid("size overflow"))?; // trust_level + last_seen_at
+            // last_rssi: optional i32 - 1 byte flag, plus 4 bytes if Some
+            size = size.checked_add(1).ok_or_else(|| invalid("size overflow"))?; // flag byte
+            if peer.last_rssi.is_some() {
+                size = size.checked_add(4).ok_or_else(|| invalid("size overflow"))?; // i32 value
+            }
+            size = size.checked_add(4 + 8).ok_or_else(|| invalid("size overflow"))?; // encounter_count + delivery_predictability
+        }
+
+        // Enrollment
+        size = size.checked_add(1).ok_or_else(|| invalid("size overflow"))?; // flag
+        if let Some(enrollment) = &self.enrollment {
+            size = size.checked_add(16 + 4 + 4 + 4 + 32 + 16 + 8 + 8 + 8).ok_or_else(|| invalid("size overflow"))?;
+        }
+
+        // Provisioned peers count + each
+        size = size.checked_add(4).ok_or_else(|| invalid("size overflow"))?; // count
+        for peer in &self.provisioned_peers {
+            size = size.checked_add(32 + 16 + 4 + 4 + 4 + 16 + 32 + 8 + 8).ok_or_else(|| invalid("size overflow"))?;
+        }
+
+        if size > MAX_SNAPSHOT_BYTES {
+            return Err(invalid("snapshot exceeds maximum size"));
+        }
+        Ok(size)
+    }
+
+    /// Encode this snapshot into the bounded binary format.
+    /// Pre-calculates the exact size before allocation to prevent excessive memory usage.
+    pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
+        let size = self.calculate_encoded_size()?;
+        let mut out = Vec::with_capacity(size);
         out.extend_from_slice(SNAPSHOT_MAGIC);
         put_u32(&mut out, SNAPSHOT_VERSION);
 
@@ -232,6 +310,7 @@ impl Snapshot {
             out.extend_from_slice(&peer.expires_at.to_le_bytes());
         }
 
+        debug_assert_eq!(out.len(), size, "encoded size must match calculated size");
         if out.len() > MAX_SNAPSHOT_BYTES {
             return Err(invalid("snapshot exceeds maximum size"));
         }

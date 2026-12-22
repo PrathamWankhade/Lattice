@@ -87,9 +87,12 @@ internal class PrefsRestoreProgressStorage(context: Context) : RestoreProgressSt
         .getSharedPreferences(RESTORE_PROGRESS_PREFS, Context.MODE_PRIVATE)
 
     override fun load(): JournalLoadResult<RestoreProgress> {
-        val raw = prefs.getString(KEY_PROGRESS, null)
-        if (raw.isNullOrBlank()) return JournalLoadResult.Absent()
         return runCatching {
+            val raw = prefs.getString(KEY_PROGRESS, null)
+            // Key genuinely missing -> absent
+            if (raw == null) return JournalLoadResult.Absent()
+            // Key present but blank/whitespace -> corrupt (not a valid journal)
+            if (raw.isBlank()) return JournalLoadResult.Corrupt("Restore progress journal is blank")
             val decoded = RestoreProgressCodec.decode(raw)
             if (decoded != null) JournalLoadResult.Valid(decoded)
             else JournalLoadResult.Corrupt("Malformed or unsupported restore progress journal")
@@ -241,9 +244,12 @@ internal class PrefsIdentityRestoreStorage(context: Context) : IdentityRestoreSt
         .getSharedPreferences(IDENTITY_RESTORE_PREFS, Context.MODE_PRIVATE)
 
     override fun load(): JournalLoadResult<IdentityRestoreProgress> {
-        val raw = prefs.getString(KEY_PROGRESS, null)
-        if (raw.isNullOrBlank()) return JournalLoadResult.Absent()
         return runCatching {
+            val raw = prefs.getString(KEY_PROGRESS, null)
+            // Key genuinely missing -> absent
+            if (raw == null) return JournalLoadResult.Absent()
+            // Key present but blank/whitespace -> corrupt (not a valid journal)
+            if (raw.isBlank()) return JournalLoadResult.Corrupt("Identity restore journal is blank")
             val decoded = IdentityRestoreCodec.decode(raw)
             if (decoded != null) JournalLoadResult.Valid(decoded)
             else JournalLoadResult.Corrupt("Malformed or unsupported identity restore journal")

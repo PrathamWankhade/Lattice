@@ -1,10 +1,13 @@
 package mesh.ui.lattice
 
+import android.os.Build
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 
 /**
@@ -199,8 +202,8 @@ internal object LatticeBackupInputReader {
             if (read == 0) {
                 consecutiveZeroReads++
                 if (consecutiveZeroReads >= MAX_ZERO_READS) {
-                    // Stream is not making progress; treat as EOF.
-                    break
+                    // Stream is not making progress; this is not a valid EOF condition.
+                    throw BackupReadException(LatticeBackupErrors.DAMAGED)
                 }
                 continue
             }
@@ -239,18 +242,21 @@ internal object LatticeBackupInputReader {
             val read = try {
                 input.read(buffer, offset + total, length - total)
             } catch (_: Exception) {
-                break
+                throw BackupReadException(LatticeBackupErrors.DAMAGED)
             }
             if (read < 0) break
             if (read == 0) {
                 consecutiveZeroReads++
                 if (consecutiveZeroReads >= MAX_ZERO_READS) {
-                    break
+                    throw BackupReadException(LatticeBackupErrors.DAMAGED)
                 }
                 continue
             }
             consecutiveZeroReads = 0
             total += read
+        }
+        if (total < length) {
+            throw BackupReadException(LatticeBackupErrors.DAMAGED)
         }
         return total
     }
@@ -309,14 +315,18 @@ internal object LatticeBackupFiles {
     }
 
     /**
-     * Atomically replace [name] inside [dir].
+     * Atomically replace [name] inside [dir] on the same filesystem.
      *
      * Strategy:
      * 1. Write to a temporary file in the same directory.
-     * 2. Attempt atomic rename (POSIX guarantees atomic replacement on same filesystem).
-     * 3. If rename fails because destination exists, fall back to delete-then-rename,
-     *    but ONLY if the temporary file was fully written and synced.
-     * 4. Never delete the existing destination before the replacement is guaranteed.
+     * 2. Sync the temporary file to ensure data is on disk.
+     * 3. On API 26+ (Android 8.0+), use Files.move with ATOMIC_MOVE | REPLACE_EXISTING
+     *    for guaranteed atomic replacement.
+     * 4. On older APIs, use File.renameTo() which is atomic on POSIX filesystems
+     *    when source and destination are on the same filesystem.
+     * 5. If rename fails because the destination exists, DO NOT delete the destination.
+     *    Instead, fail with a clear error - the original file remains intact.
+     * 6. Clean up temporary file on any failure without touching the original target.
      */
     fun writeFileAtomically(
         dir: File,
@@ -339,31 +349,45 @@ internal object LatticeBackupFiles {
                 // Sync to ensure data is on disk before rename.
                 output.fd.sync()
             }
-            // Attempt atomic rename. On POSIX this replaces the destination atomically.
-            if (!tmp.renameTo(target)) {
-                // Rename failed. If target exists, we must be on a filesystem where
-                // rename-to-existing is not supported (e.g., Windows). Fall back to
-                // delete-then-rename, but only after confirming temp file is valid.
-                if (target.exists()) {
-                    // Verify temp file is readable before deleting target.
-                    if (tmp.length() != bytes.size.toLong()) {
-                        throw IllegalStateException("Temp file size mismatch; aborting replace")
-                    }
-                    if (!target.delete()) {
-                        throw IllegalStateException("Could not delete existing file for replace")
-                    }
-                    if (!tmp.renameTo(target)) {
-                        // If this fails, target is gone but temp remains. Clean up temp.
-                        tmp.delete()
-                        throw IllegalStateException("Could not replace restored file")
-                    }
-                } else {
-                    // Target didn't exist, rename should have worked. Something else is wrong.
-                    throw IllegalStateException("Could not write restored file")
+            // Attempt atomic replacement.
+            val success = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                // API 26+: Files.move with ATOMIC_MOVE guarantees atomic replacement
+                // on the same filesystem. REPLACE_EXISTING allows overwriting.
+                try {
+                    Files.move(
+                        tmp.toPath(),
+                        target.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                    true
+                } catch (e: java.nio.file.AtomicMoveNotSupportedException) {
+                    // Filesystem doesn't support atomic move. Fall back to renameTo
+                    // but do NOT delete the target on failure.
+                    tmp.renameTo(target)
+                } catch (_: Exception) {
+                    false
                 }
+            } else {
+                // API 24-25: File.renameTo() is atomic on Android's POSIX filesystems
+                // when source and destination are on the same filesystem.
+                // If destination exists, renameTo returns false on some filesystems.
+                // We do NOT delete the destination - we fail and preserve the original.
+                tmp.renameTo(target)
+            }
+            if (!success) {
+                // Rename failed. On API 26+, this could be cross-filesystem or permission issue.
+                // On older APIs, this commonly means destination exists and filesystem
+                // doesn't support atomic replace. We MUST NOT delete the existing target.
+                throw IllegalStateException(
+                    "Atomic file replacement failed; original file preserved. " +
+                    "Ensure target is on the same filesystem and destination does not exist " +
+                    "or use API 26+ for atomic replacement."
+                )
             }
         } finally {
             // Clean up temp file on any failure path.
+            // IMPORTANT: Only delete the temp file, never the original target.
             if (tmp.exists()) tmp.delete()
         }
         return target
