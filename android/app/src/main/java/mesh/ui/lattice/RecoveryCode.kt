@@ -2,7 +2,6 @@ package mesh.ui.lattice
 
 import java.security.SecureRandom
 import javax.crypto.Cipher
-import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
@@ -171,28 +170,8 @@ object RecoveryCode {
      * directly over `Mac` because PBKDF2WithHmacSHA256 is API 26+ while this
      * app supports API 24.
      */
-    private fun deriveKey(passphrase: String, salt: ByteArray, iterations: Int): ByteArray {
-        val password = passphrase.toByteArray(Charsets.UTF_8)
-        try {
-            val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(password, "HmacSHA256"))
-            val block = ByteArray(salt.size + 4)
-            System.arraycopy(salt, 0, block, 0, salt.size)
-            block[salt.size + 3] = 1
-            var u = mac.doFinal(block)
-            val result = u.copyOf()
-            for (round in 1 until iterations) {
-                u = mac.doFinal(u)
-                for (i in result.indices) {
-                    result[i] = (result[i].toInt() xor u[i].toInt()).toByte()
-                }
-            }
-            u.fill(0)
-            return result
-        } finally {
-            password.fill(0)
-        }
-    }
+    private fun deriveKey(passphrase: String, salt: ByteArray, iterations: Int): ByteArray =
+        Pbkdf2HmacSha256.derive(passphrase, salt, iterations)
 
     private fun normalize(code: String): String = code.filterNot { it.isWhitespace() }
 

@@ -4,6 +4,7 @@
 //! production backend, compiled with bundled SQLCipher + LibTomCrypt (no
 //! OpenSSL or system SQLite required).
 
+pub mod backup;
 pub mod memory;
 pub mod model;
 pub mod sqlite;

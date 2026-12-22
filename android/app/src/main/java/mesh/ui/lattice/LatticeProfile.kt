@@ -96,6 +96,52 @@ class LatticeProfileStore(context: Context) {
         )
     }
 
+    /**
+     * Restore a profile captured in a backup without allocating an unrelated
+     * revision unless the local content actually changed. Later edits still
+     * advance monotonically from the restored revision.
+     */
+    fun restore(
+        displayName: String,
+        about: String,
+        photoPath: String?,
+        revision: Long,
+        onboarded: Boolean
+    ): LatticeProfile {
+        val cleanName = displayName.trim().ifEmpty { "Lattice user" }
+        val cleanAbout = about.trim().ifEmpty { DEFAULT_ABOUT }
+        val existing = load()
+        val existingHasContent = existing.displayName.isNotBlank() || existing.about.isNotBlank() ||
+            existing.photoPath != null
+        val contentChanged = existingHasContent &&
+            (existing.displayName != cleanName || existing.about != cleanAbout ||
+                existing.photoPath != photoPath)
+        val safeRevision = revision.coerceAtLeast(0L)
+        var nextRevision = maxOf(safeRevision, existing.profileRevision)
+        if (contentChanged && nextRevision == existing.profileRevision) {
+            if (nextRevision != Long.MAX_VALUE) nextRevision += 1L
+        }
+        val existingPhoto = prefs.getString(KEY_PHOTO, null)
+        val committed = prefs.edit()
+            .putString(KEY_NAME, cleanName)
+            .putString(KEY_ABOUT, cleanAbout)
+            .putString(KEY_PHOTO, photoPath)
+            .putBoolean(KEY_ONBOARDED, onboarded)
+            .putLong(KEY_PROFILE_REVISION, nextRevision)
+            .commit()
+        if (!committed) error("Could not save restored profile")
+        if (!existingPhoto.isNullOrBlank() && existingPhoto != photoPath) {
+            runCatching { File(existingPhoto).delete() }
+        }
+        return LatticeProfile(
+            cleanName,
+            cleanAbout,
+            photoPath,
+            onboarded = onboarded,
+            profileRevision = nextRevision
+        )
+    }
+
     fun save(
         displayName: String,
         about: String,
@@ -218,6 +264,48 @@ class LatticePeerProfileStore(context: Context) {
                 null
             }
         }.getOrNull()
+    }
+
+    /** Snapshot every accepted peer-profile revision for an encrypted backup. */
+    fun snapshotAccepted(): Map<String, LatticePeerProfileRevision> {
+        val out = LinkedHashMap<String, LatticePeerProfileRevision>()
+        prefs.all.keys.filter { it.startsWith(KEY_ACCEPTED_PREFIX) }.forEach { prefKey ->
+            val safe = prefKey.removePrefix(KEY_ACCEPTED_PREFIX)
+            val revision = acceptedProfile(safe) ?: return@forEach
+            out[safe] = revision
+        }
+        return out
+    }
+
+    /**
+     * Merge restored peer-profile revisions without ever lowering the highest
+     * accepted revision for a peer (rollback protection survives a restore).
+     */
+    fun mergeAccepted(
+        entries: Map<String, LatticePeerProfileRevision>,
+        synchronous: Boolean = false
+    ): Boolean {
+        val editor = prefs.edit()
+        for ((senderHex, revision) in entries) {
+            val safe = safeKey(senderHex) ?: return false
+            if (revision.revision <= 0L || revision.signature.isBlank() ||
+                revision.contentDigest.isBlank()
+            ) return false
+            val current = acceptedProfile(safe)
+            if (current != null && current.revision >= revision.revision) continue
+            val raw = JSONObject().apply {
+                put("revision", revision.revision)
+                put("signature", revision.signature)
+                put("contentDigest", revision.contentDigest)
+            }.toString()
+            editor.putString(KEY_ACCEPTED_PREFIX + safe, raw)
+        }
+        return if (synchronous) {
+            editor.commit()
+        } else {
+            editor.apply()
+            true
+        }
     }
 
     /** Persist a verified, fresher signed profile revision before it is shown. */

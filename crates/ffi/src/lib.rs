@@ -41,6 +41,7 @@ use mesh_protocol::fragment::{fragment, FragmentRequest, Reassembler};
 use mesh_protocol::ids::{DestHint, PacketId, PeerId};
 use mesh_protocol::packet::{Flags, Frame, PacketType};
 use mesh_protocol::sync::SyncSummary;
+use mesh_store::backup::MAX_SNAPSHOT_BYTES;
 use mesh_store::model::{BundleStore, MessageRecord, StoreError};
 use mesh_store::sqlite::SqliteStore;
 
@@ -169,6 +170,16 @@ fn fail_out(out_len: *mut u32, code: i32) -> i32 {
     code
 }
 
+/// Map an invalid-input / identity-mismatch / database error into a stable
+/// negative FFI code without exposing database details to the caller.
+fn backup_error_code(err: &StoreError) -> i32 {
+    if err.to_string().contains("different identity") {
+        -3
+    } else {
+        -2
+    }
+}
+
 fn serialize_frames(frames: &[Vec<u8>]) -> Vec<u8> {
     let mut total = 4 + frames.len() * 4;
     for frame in frames {
@@ -244,8 +255,15 @@ const MAX_FFI_STRING_BYTES: usize = 64 * 1024;
 /// a non-null pointer, a size within [`MAX_FFI_INPUT_BYTES`], and an address
 /// range that cannot wrap `usize`.
 unsafe fn slice_from<'a>(ptr: *const u8, len: u32) -> Option<&'a [u8]> {
+    slice_from_max(ptr, len, MAX_FFI_INPUT_BYTES)
+}
+
+/// Borrow caller-owned bytes with an explicit upper bound. Backup imports use
+/// this with `MAX_SNAPSHOT_BYTES` so a full encrypted-store snapshot can cross
+/// the boundary without raising the limit for every other FFI call.
+unsafe fn slice_from_max<'a>(ptr: *const u8, len: u32, max: usize) -> Option<&'a [u8]> {
     let len = len as usize;
-    if len > MAX_FFI_INPUT_BYTES {
+    if len > max {
         return None;
     }
     if len == 0 {
@@ -1603,6 +1621,145 @@ pub extern "C" fn onebit_mesh_node_save_identity(node: *const MeshNode) -> i32 {
             Ok(()) => 0,
             Err(_) => -1,
         }
+    })
+}
+
+/// Export the full durable SQLCipher snapshot as bounded binary bytes.
+///
+/// Two-call buffer protocol over `out_buf`/`out_buf_len`. `out_message_count`
+/// (when non-null) receives the number of messages included in the snapshot.
+/// Returns 0 even when the caller must retry with the reported length; returns
+/// -1 when the node is unavailable or the snapshot cannot be encoded.
+#[no_mangle]
+pub extern "C" fn onebit_mesh_node_export_snapshot(
+    node: *const MeshNode,
+    out_buf: *mut u8,
+    out_buf_len: *mut u32,
+    out_message_count: *mut u32,
+) -> i32 {
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return fail_out(out_buf_len, -1);
+        }
+        let node = unsafe { &*node };
+        let inner = lock_or_fail!(node, fail_out(out_buf_len, -1));
+        let snapshot = match inner.store.export_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                if !out_message_count.is_null() {
+                    unsafe { *out_message_count = 0 };
+                }
+                return fail_out(out_buf_len, -1);
+            }
+        };
+        let message_count = match u32::try_from(snapshot.messages.len()) {
+            Ok(count) => count,
+            Err(_) => return fail_out(out_buf_len, -1),
+        };
+        let bytes = match snapshot.encode() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                if !out_message_count.is_null() {
+                    unsafe { *out_message_count = 0 };
+                }
+                return fail_out(out_buf_len, -1);
+            }
+        };
+        if !out_message_count.is_null() {
+            unsafe { *out_message_count = message_count };
+        }
+        unsafe {
+            write_out(&bytes, out_buf, out_buf_len);
+        }
+        0
+    })
+}
+
+/// Import a bounded snapshot into the SQLCipher store in one transaction.
+/// Returns the number of messages processed (>= 0), -1 for invalid arguments
+/// or oversized input, -2 for malformed data / failed transaction, or -3 when
+/// a legacy import belongs to a different identity.
+#[no_mangle]
+pub extern "C" fn onebit_mesh_node_import_snapshot(
+    node: *const MeshNode,
+    data: *const u8,
+    len: u32,
+) -> i32 {
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let bytes = match unsafe { slice_from_max(data, len, MAX_SNAPSHOT_BYTES) } {
+            Some(bytes) => bytes,
+            None => return -1,
+        };
+        let node = unsafe { &*node };
+        let mut inner = lock_or_fail!(node, -1);
+        match inner.store.import_snapshot_bytes(bytes) {
+            Ok(count) => i32::try_from(count).unwrap_or(i32::MAX),
+            Err(err) => backup_error_code(&err),
+        }
+    })
+}
+
+/// Import the legacy v2.4.0 plaintext-backup message list (encoded as bounded
+/// `LBL1` binary) into SQLCipher. Returns messages processed (>= 0), -1 for
+/// invalid arguments/oversize, -2 for malformed data/transaction failure, or
+/// -3 when the legacy backup belongs to a different identity.
+#[no_mangle]
+pub extern "C" fn onebit_mesh_node_import_legacy_messages(
+    node: *const MeshNode,
+    data: *const u8,
+    len: u32,
+) -> i32 {
+    ffi_guard(-1, || {
+        if node.is_null() {
+            return -1;
+        }
+        let bytes = match unsafe { slice_from_max(data, len, MAX_SNAPSHOT_BYTES) } {
+            Some(bytes) => bytes,
+            None => return -1,
+        };
+        let node = unsafe { &*node };
+        let mut inner = lock_or_fail!(node, -1);
+        let our_ed = inner.identity.public().ed25519;
+        match inner.store.import_legacy_messages(&our_ed, bytes) {
+            Ok(count) => i32::try_from(count).unwrap_or(i32::MAX),
+            Err(err) => backup_error_code(&err),
+        }
+    })
+}
+
+/// Derive the Ed25519 and X25519 public keys for a seed pair exactly like the
+/// native identity constructor. Used by Android to show and verify the
+/// restored identity fingerprint before any local state is wiped. Returns 0
+/// on success, -1 for null/oversized arguments.
+#[no_mangle]
+pub extern "C" fn onebit_mesh_derive_public_keys(
+    ed_seed: *const u8,
+    x_seed: *const u8,
+    out_ed: *mut u8,
+    out_x: *mut u8,
+) -> i32 {
+    ffi_guard(-1, || {
+        if out_ed.is_null() || out_x.is_null() {
+            return -1;
+        }
+        let ed = match unsafe { slice_from(ed_seed, 32) }.and_then(|s| <[u8; 32]>::try_from(s).ok())
+        {
+            Some(seed) => seed,
+            None => return -1,
+        };
+        let x = match unsafe { slice_from(x_seed, 32) }.and_then(|s| <[u8; 32]>::try_from(s).ok()) {
+            Some(seed) => seed,
+            None => return -1,
+        };
+        let public = Identity::from_seeds(ed, x).public();
+        unsafe {
+            std::ptr::copy_nonoverlapping(public.ed25519.as_ptr(), out_ed, 32);
+            std::ptr::copy_nonoverlapping(public.x25519.as_ptr(), out_x, 32);
+        }
+        0
     })
 }
 
@@ -4291,6 +4448,279 @@ mod tests {
             "an existing identity must not be silently replaced"
         );
 
+        cleanup(&path);
+    }
+
+    fn read_snapshot(
+        node: *const MeshNode,
+    ) -> (Vec<u8>, u32) {
+        let mut len = 0u32;
+        let mut count = 0u32;
+        assert_eq!(
+            onebit_mesh_node_export_snapshot(
+                node,
+                std::ptr::null_mut(),
+                &mut len,
+                &mut count,
+            ),
+            0
+        );
+        assert!(len > 0);
+        assert!(len as usize <= mesh_store::backup::MAX_SNAPSHOT_BYTES);
+        let mut buf = vec![0u8; len as usize];
+        let mut len2 = buf.len() as u32;
+        let mut count2 = 0u32;
+        assert_eq!(
+            onebit_mesh_node_export_snapshot(
+                node,
+                buf.as_mut_ptr(),
+                &mut len2,
+                &mut count2,
+            ),
+            0
+        );
+        assert_eq!(len2 as usize, buf.len());
+        assert_eq!(count2, count);
+        (buf, count)
+    }
+
+    #[test]
+    fn derive_public_keys_matches_native_identity() {
+        let ed = [9u8; 32];
+        let x = [10u8; 32];
+        let expected = Identity::from_seeds(ed, x).public();
+        let mut out_ed = [0u8; 32];
+        let mut out_x = [0u8; 32];
+        assert_eq!(
+            onebit_mesh_derive_public_keys(
+                ed.as_ptr(),
+                x.as_ptr(),
+                out_ed.as_mut_ptr(),
+                out_x.as_mut_ptr(),
+            ),
+            0
+        );
+        assert_eq!(out_ed, expected.ed25519);
+        assert_eq!(out_x, expected.x25519);
+
+        assert_eq!(
+            onebit_mesh_derive_public_keys(
+                std::ptr::null(),
+                x.as_ptr(),
+                out_ed.as_mut_ptr(),
+                out_x.as_mut_ptr(),
+            ),
+            -1
+        );
+        assert_eq!(
+            onebit_mesh_derive_public_keys(
+                ed.as_ptr(),
+                x.as_ptr(),
+                std::ptr::null_mut(),
+                out_x.as_mut_ptr(),
+            ),
+            -1
+        );
+    }
+
+    #[test]
+    fn snapshot_ffi_round_trip_is_bounded_and_idempotent() {
+        let (source, source_path) = file_node_seeded("snap-src", 61);
+        let (target, target_path) = file_node_seeded("snap-dst", 62);
+        let our_ed = lock(source).identity.public().ed25519;
+        let peer_ed = [77u8; 32];
+        let peer_x = [88u8; 32];
+        let conv_id = [5u8; 16];
+        {
+            let mut inner = lock(source);
+            for index in 0..3u8 {
+                inner
+                    .store
+                    .insert_message(
+                        &conv_id,
+                        &[index + 1; 16],
+                        &our_ed,
+                        &peer_ed,
+                        &format!("message {index}"),
+                        100 + index as u64,
+                    )
+                    .expect("insert message");
+            }
+            inner
+                .store
+                .upsert_peer(
+                    &peer_ed,
+                    &[7u8; 8],
+                    &peer_x,
+                    "Bob",
+                    2,
+                    1_000,
+                )
+                .expect("upsert peer");
+        }
+
+        let (bytes, count) = read_snapshot(source);
+        assert_eq!(count, 3);
+        assert_eq!(&bytes[0..4], b"LBSN");
+
+        assert_eq!(
+            onebit_mesh_node_import_snapshot(
+                target,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            ),
+            3
+        );
+        {
+            let inner = lock(target);
+            let messages = inner.store.get_messages(100).expect("messages");
+            assert_eq!(messages.len(), 3);
+            let peers = inner.store.get_all_peers().expect("peers");
+            assert_eq!(peers.len(), 1);
+            assert_eq!(peers[0].0, peer_ed.to_vec());
+            assert_eq!(peers[0].3, "Bob");
+            assert_eq!(peers[0].4, 2);
+        }
+
+        // Re-import is idempotent and snapshot output is deterministic.
+        assert_eq!(
+            onebit_mesh_node_import_snapshot(
+                target,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            ),
+            3
+        );
+        let (again, count_again) = read_snapshot(target);
+        assert_eq!(count_again, 3);
+        assert_eq!(again, bytes);
+
+        // Malformed and oversized inputs fail closed without touching the DB.
+        let garbage = [0u8; 12];
+        assert_eq!(
+            onebit_mesh_node_import_snapshot(target, garbage.as_ptr(), garbage.len() as u32),
+            -2
+        );
+        assert_eq!(
+            onebit_mesh_node_import_snapshot(
+                target,
+                std::ptr::null(),
+                (mesh_store::backup::MAX_SNAPSHOT_BYTES + 1) as u32,
+            ),
+            -1
+        );
+        assert_eq!(
+            onebit_mesh_node_import_snapshot(std::ptr::null(), bytes.as_ptr(), bytes.len() as u32),
+            -1
+        );
+
+        onebit_mesh_node_free(source);
+        onebit_mesh_node_free(target);
+        cleanup(&source_path);
+        cleanup(&target_path);
+    }
+
+    fn push_legacy_entry(
+        out: &mut Vec<u8>,
+        msg_id: [u8; 16],
+        sender: [u8; 32],
+        peer: [u8; 32],
+        outgoing: bool,
+        confirmed: bool,
+        timestamp_ms: i64,
+        body: &str,
+    ) {
+        out.extend_from_slice(&msg_id);
+        out.extend_from_slice(&sender);
+        out.extend_from_slice(&peer);
+        let mut flags = 0u8;
+        if outgoing {
+            flags |= 0x01;
+        }
+        if confirmed {
+            flags |= 0x02;
+        }
+        out.push(flags);
+        out.extend_from_slice(&timestamp_ms.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body.as_bytes());
+    }
+
+    #[test]
+    fn legacy_message_import_ffi_checks_identity_and_malformed_data() {
+        let (node, path) = file_node_seeded("legacy-import", 63);
+        let our_ed = lock(node).identity.public().ed25519;
+        let peer = [90u8; 32];
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"LBL1");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        push_legacy_entry(
+            &mut buf,
+            [4u8; 16],
+            our_ed,
+            peer,
+            true,
+            true,
+            1_234_000,
+            "hello migration",
+        );
+        assert_eq!(
+            onebit_mesh_node_import_legacy_messages(node, buf.as_ptr(), buf.len() as u32),
+            1
+        );
+        {
+            let inner = lock(node);
+            let messages = inner.store.get_messages(10).expect("messages");
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].0, vec![4u8; 16]);
+            assert_eq!(messages[0].1, our_ed.to_vec());
+            assert_eq!(messages[0].2, peer.to_vec());
+            assert_eq!(messages[0].3, "hello migration");
+            assert_eq!(messages[0].4, 1);
+            assert_eq!(messages[0].5, 1_234);
+        }
+
+        // A backup exported by another identity is rejected and rolls back.
+        let mut wrong = Vec::new();
+        wrong.extend_from_slice(b"LBL1");
+        wrong.extend_from_slice(&1u32.to_le_bytes());
+        push_legacy_entry(
+            &mut wrong,
+            [5u8; 16],
+            [91u8; 32],
+            peer,
+            true,
+            false,
+            2_000_000,
+            "other identity",
+        );
+        assert_eq!(
+            onebit_mesh_node_import_legacy_messages(node, wrong.as_ptr(), wrong.len() as u32),
+            -3
+        );
+        assert_eq!(lock(node).store.get_messages(10).expect("messages").len(), 1);
+
+        // Trailing bytes and oversized lengths fail with the malformed code.
+        let mut trailing = buf.clone();
+        trailing.push(0);
+        assert_eq!(
+            onebit_mesh_node_import_legacy_messages(
+                node,
+                trailing.as_ptr(),
+                trailing.len() as u32,
+            ),
+            -2
+        );
+        assert_eq!(
+            onebit_mesh_node_import_legacy_messages(
+                node,
+                std::ptr::null(),
+                (mesh_store::backup::MAX_SNAPSHOT_BYTES + 1) as u32,
+            ),
+            -1
+        );
+
+        onebit_mesh_node_free(node);
         cleanup(&path);
     }
 }

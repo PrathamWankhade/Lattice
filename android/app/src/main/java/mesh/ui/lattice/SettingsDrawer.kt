@@ -170,14 +170,14 @@ fun SettingsDrawer(
             SettingsAction(
                 glyph = LatticeGlyph.DOWNLOAD,
                 title = "Back up data",
-                subtitle = "Save profile, photos, chats and groups to a JSON file",
+                subtitle = "Save an encrypted backup of chats, peers, profile and media",
                 onClick = onBackup,
                 showChevron = true
             )
             SettingsAction(
                 glyph = LatticeGlyph.UPDATE,
                 title = "Restore backup",
-                subtitle = "Replace local Lattice data from a backup file",
+                subtitle = "Import an encrypted backup or a v2.4.0 JSON backup",
                 onClick = onRestore,
                 showChevron = true
             )

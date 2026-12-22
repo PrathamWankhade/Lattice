@@ -71,10 +71,21 @@ class LatticeChatMetaStore(context: Context) {
     fun localDeletedIds(threadKey: String): Set<String> =
         prefs.getStringSet("$KEY_LOCAL_DELETED:$threadKey", emptySet())?.toSet() ?: emptySet()
 
+    fun localDeletedSnapshot(): Map<String, Set<String>> {
+        val out = LinkedHashMap<String, Set<String>>()
+        prefs.all.keys.filter { it.startsWith("$KEY_LOCAL_DELETED:") }.forEach { prefKey ->
+            val key = prefKey.removePrefix("$KEY_LOCAL_DELETED:")
+            val ids = localDeletedIds(key)
+            if (ids.isNotEmpty()) out[key] = ids
+        }
+        return out
+    }
+
     fun replaceAll(
         threads: Map<String, LatticeThreadMeta>,
-        localDeleted: Map<String, Set<String>> = emptyMap()
-    ) {
+        localDeleted: Map<String, Set<String>> = emptyMap(),
+        synchronous: Boolean = false
+    ): Boolean {
         val editor = prefs.edit()
         prefs.all.keys.filter {
             it.startsWith("$KEY_THREAD:") || it.startsWith("$KEY_LOCAL_DELETED:")
@@ -83,9 +94,14 @@ class LatticeChatMetaStore(context: Context) {
             editor.putString("$KEY_THREAD:$key", metaToJson(meta).toString())
         }
         localDeleted.forEach { (key, ids) ->
-            editor.putStringSet("$KEY_LOCAL_DELETED:$key", ids)
+            if (ids.isNotEmpty()) editor.putStringSet("$KEY_LOCAL_DELETED:$key", ids)
         }
-        editor.apply()
+        return if (synchronous) {
+            editor.commit()
+        } else {
+            editor.apply()
+            true
+        }
     }
 
     private fun save(threadKey: String, meta: LatticeThreadMeta) {

@@ -48,6 +48,12 @@ data class StoredMessageInfo(
     val timestampMs: Long
 )
 
+/** Encoded SQLCipher snapshot plus its message count. */
+data class SnapshotExportInfo(
+    val bytes: ByteArray,
+    val messageCount: Int
+)
+
 /**
  * A factory-fresh node advertising the keys it generated on first boot.
  *
@@ -406,6 +412,32 @@ interface MeshLib : Library {
         outLen: IntArray
     ): Int
 
+    fun onebit_mesh_node_export_snapshot(
+        node: Pointer,
+        outBuf: ByteArray,
+        outLen: IntArray,
+        outMessageCount: IntArray
+    ): Int
+
+    fun onebit_mesh_node_import_snapshot(
+        node: Pointer,
+        data: ByteArray,
+        len: Int
+    ): Int
+
+    fun onebit_mesh_node_import_legacy_messages(
+        node: Pointer,
+        data: ByteArray,
+        len: Int
+    ): Int
+
+    fun onebit_mesh_derive_public_keys(
+        edSeed: ByteArray,
+        xSeed: ByteArray,
+        outEd: ByteArray,
+        outX: ByteArray
+    ): Int
+
     fun onebit_mesh_node_load_identity(
         node: Pointer,
         edSeedOut: ByteArray,
@@ -604,6 +636,8 @@ class MeshNodeWrapper private constructor(
     companion object {
         /** Output buffer for ABI calls that also mutate native state. */
         private const val MUTATING_BUFFER_BYTES = 256 * 1024
+        /** Mirrors `mesh_store::backup::MAX_SNAPSHOT_BYTES`. */
+        const val MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 
         @Volatile
         private var instance: MeshNodeWrapper? = null
@@ -666,6 +700,25 @@ class MeshNodeWrapper private constructor(
             ?: throw IllegalStateException("MeshNodeWrapper not initialized")
 
         fun isInitialized(): Boolean = instance != null
+
+        /**
+         * Derive the public Ed25519/X25519 keys for a seed pair using the same
+         * native identity constructor the node uses. Public keys only; callers
+         * remain responsible for zeroing the seeds. Returns null for bad
+         * arguments or an unavailable native library.
+         */
+        fun derivePublicKeys(edSeed: ByteArray, xSeed: ByteArray): Pair<ByteArray, ByteArray>? {
+            if (edSeed.size != 32 || xSeed.size != 32) return null
+            return runCatching {
+                val outEd = ByteArray(32)
+                val outX = ByteArray(32)
+                if (lib.onebit_mesh_derive_public_keys(edSeed, xSeed, outEd, outX) == 0) {
+                    outEd to outX
+                } else {
+                    null
+                }
+            }.getOrNull()
+        }
     }
 
     private var nodePtr: Pointer? = null
@@ -793,6 +846,63 @@ class MeshNodeWrapper private constructor(
         status = lib.onebit_mesh_node_get_messages(node(), limit, buf, len)
         if (status != 0) return emptyList()
         return parseStoredMessages(buf)
+    }
+
+    /**
+     * Export the full encrypted-store snapshot using the two-call ABI. The
+     * export is bounded by [MAX_SNAPSHOT_BYTES]; retries if the store changes
+     * between the size query and the copy so the returned buffer is exact.
+     */
+    fun exportSnapshot(): SnapshotExportInfo? {
+        if (nodePtr == null) return null
+        return runCatching {
+            repeat(3) {
+                val len = IntArray(1)
+                val count = IntArray(1)
+                val status = lib.onebit_mesh_node_export_snapshot(
+                    node(), ByteArray(0), len, count
+                )
+                if (status != 0) return null
+                val total = len[0]
+                if (total <= 0 || total > MAX_SNAPSHOT_BYTES) return null
+                val buf = ByteArray(total)
+                val len2 = intArrayOf(total)
+                val count2 = IntArray(1)
+                val status2 = lib.onebit_mesh_node_export_snapshot(
+                    node(), buf, len2, count2
+                )
+                if (status2 != 0) return null
+                val actual = len2[0]
+                if (actual in 1..total) {
+                    val bytes = if (actual == total) buf else buf.copyOf(actual)
+                    return SnapshotExportInfo(bytes, count2[0].coerceAtLeast(0))
+                }
+            }
+            null
+        }.getOrNull()
+    }
+
+    /**
+     * Import a snapshot into SQLCipher in one native transaction. Returns the
+     * number of messages processed (>= 0), -1 for invalid/oversized input, -2
+     * for malformed data or a failed transaction, or -3 for identity mismatch.
+     */
+    fun importSnapshot(bytes: ByteArray): Int {
+        if (bytes.isEmpty() || bytes.size > MAX_SNAPSHOT_BYTES) return -1
+        return runCatching {
+            lib.onebit_mesh_node_import_snapshot(node(), bytes, bytes.size)
+        }.getOrDefault(-2)
+    }
+
+    /**
+     * Import encoded legacy v2.4.0 messages into SQLCipher. Return codes match
+     * [importSnapshot]; -3 means the backup belongs to another identity.
+     */
+    fun importLegacyMessages(bytes: ByteArray): Int {
+        if (bytes.isEmpty() || bytes.size > MAX_SNAPSHOT_BYTES) return -1
+        return runCatching {
+            lib.onebit_mesh_node_import_legacy_messages(node(), bytes, bytes.size)
+        }.getOrDefault(-2)
     }
 
     /** Export the node's current identity seeds once so Android can wrap them

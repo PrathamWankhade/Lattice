@@ -58,6 +58,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import mesh.transport.KeystoreHelper
 import mesh.ui.MeshDiagnosticActivity
+import mesh.ui.lattice.IdentityRestoreStage
+import mesh.ui.lattice.IdentityRestoreTracker
+import mesh.ui.lattice.LatticeBackup
+import mesh.ui.lattice.PrefsIdentityRestoreStorage
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -154,6 +158,8 @@ class MeshForegroundService : Service() {
         private const val TAG = "OneBitMeshBLE"
         private const val CHANNEL_ID = "onebit_mesh_channel"
         private const val NOTIF_ID = 1001
+        /** Recent rows mirrored into UI state; the database keeps the full history. */
+        private const val MAX_UI_MESSAGES = 10_000
         private const val MESSAGE_CHANNEL_ID = "lattice_messages_v1"
         const val EXTRA_OPEN_PEER_HEX = "lattice_open_peer_hex"
         const val EXTRA_OPEN_GROUP_ID = "lattice_open_group_id"
@@ -288,6 +294,7 @@ class MeshForegroundService : Service() {
     @Volatile private var appliedDutyMode = -1
     private var lastDutyApplyMs = 0L
     private var scanGateJob: Job? = null
+    private var backgroundLoopsStarted = false
 
     private val movementListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
@@ -412,6 +419,25 @@ class MeshForegroundService : Service() {
             }
         }
 
+        // Any restore temp file present before this service process initializes
+        // is orphaned from a previous process that died mid-restore.
+        runCatching { LatticeBackup.cleanupRestoreTemps(this) }
+
+        // An interrupted identity restore must never silently generate a new
+        // replacement identity on startup. Stay bound for the recovery screen
+        // and wait for explicit recovery-code retry or a verified continue.
+        val interruptedIdentity = runCatching {
+            IdentityRestoreTracker(PrefsIdentityRestoreStorage(this)).current()
+        }.getOrNull()
+        if (interruptedIdentity != null) {
+            Log.w(
+                TAG,
+                "Interrupted identity restore (${interruptedIdentity.stage.wire}); " +
+                    "deferring node startup for explicit recovery"
+            )
+            return
+        }
+
         // Get or generate the database encryption key from Keystore.
         val keystore = KeystoreHelper.getInstance(this)
         val dbKey = keystore.unwrapDbKey() ?: keystore.generateAndWrapDbKey().also { Log.i(TAG, "Generated new database encryption key") }
@@ -429,12 +455,7 @@ class MeshForegroundService : Service() {
         setupGattServer()
         startAdvertising()
         startScanning()
-        startMovementDetection()
-        startMaintenanceLoop()
-        startPresenceBeaconLoop()
-        startSyncLoop()
-        startBleRestartLoop()
-        startDutyCycleLoop()
+        startBackgroundLoops()
 
         restoreMessages()
         refreshNodes()
@@ -456,10 +477,22 @@ class MeshForegroundService : Service() {
         } catch (t: Throwable) {
             Log.w(TAG, "Error while shutting down BLE", t)
         }
+        backgroundLoopsStarted = false
         serviceScope.cancel()
         releaseWakeLock()
         super.onDestroy()
         Log.d(TAG, "MeshForegroundService destroyed")
+    }
+
+    private fun startBackgroundLoops() {
+        if (backgroundLoopsStarted) return
+        backgroundLoopsStarted = true
+        startMovementDetection()
+        startMaintenanceLoop()
+        startPresenceBeaconLoop()
+        startSyncLoop()
+        startBleRestartLoop()
+        startDutyCycleLoop()
     }
 
     private fun hasBlePermissions(): Boolean {
@@ -1197,25 +1230,16 @@ class MeshForegroundService : Service() {
         return true
     }
 
-    private fun hexOrEmpty(value: String): ByteArray =
-        runCatching {
-            val clean = value.trim()
-            if (clean.length != 64) return ByteArray(0)
-            ByteArray(32) { i ->
-                clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-            }
-        }.getOrDefault(ByteArray(0))
-
     /**
-     * Rebuild the in-memory thread from the local database.
+     * Rebuild the in-memory thread from the local SQLCipher database.
      *
      * The relay queue only retains the sealed frame, which the sender cannot
      * decrypt, so outgoing text is mirrored into `messages` when composed and
-     * incoming text when delivered.
+     * incoming text when delivered. Restored backups are imported into the
+     * same database before this runs; no plaintext message overlay is kept.
      */
     private fun restoreMessages() {
-        val stored = meshNode?.getMessages(500) ?: return
-        if (stored.isEmpty()) return
+        val stored = meshNode?.getMessages(MAX_UI_MESSAGES) ?: return
 
         uiMessages.clear()
         for (message in stored) {
@@ -1230,29 +1254,6 @@ class MeshForegroundService : Service() {
                 )
             )
         }
-        // A restored JSON backup can pre-date the Rust database (for example on
-        // a fresh install). Merge any IDs the database does not already have.
-        val restored = mesh.ui.lattice.LatticeBackupMessageStore(this).load()
-        val existing = uiMessages.mapTo(mutableSetOf()) { it.id }
-        restored.filterNot { it.id in existing }.forEach { message ->
-            val sender = hexOrEmpty(message.senderHex)
-            val peer = hexOrEmpty(message.peerHex)
-            val senderEd = if (message.outgoing) {
-                peer.takeIf { it.size == 32 } ?: sender
-            } else {
-                sender.takeIf { it.size == 32 } ?: peer
-            }
-            uiMessages.add(
-                UiMessage(
-                    id = message.id,
-                    senderEd = senderEd,
-                    body = message.body,
-                    isOutgoing = message.outgoing,
-                    confirmed = message.confirmed,
-                    timestampMs = message.timestampMs
-                )
-            )
-        }
         uiMessages.sortBy { it.timestampMs }
         messagesState.value = uiMessages.toList()
         Log.i(TAG, "Restored ${stored.size} messages from the local store")
@@ -1260,6 +1261,42 @@ class MeshForegroundService : Service() {
 
     /** Rebuild threads after a local backup restore. */
     fun reloadMessages() = restoreMessages()
+
+    /** Snapshot the full SQLCipher store for an encrypted backup. */
+    fun exportBackupSnapshot(): SnapshotExportInfo? = meshNode?.exportSnapshot()
+
+    /**
+     * Restore snapshot rows into SQLCipher in one transaction, then refresh
+     * the UI-facing message, peer and provisioning state. Returns >= 0
+     * processed messages, -1 for invalid/oversized input, -2 for malformed
+     * data or a failed transaction.
+     */
+    fun importBackupSnapshot(snapshot: ByteArray): Int {
+        val node = meshNode ?: return -1
+        val result = node.importSnapshot(snapshot)
+        if (result >= 0) {
+            restoreMessages()
+            refreshNodes()
+            publishProvisioningState()
+        }
+        return result
+    }
+
+    /**
+     * Import legacy v2.4.0 messages into SQLCipher (deduplicated) and refresh
+     * UI state. Returns >= 0 processed messages, or -1/-2/-3 on failure
+     * (-3 means the legacy backup belongs to another identity).
+     */
+    fun importLegacyBackupMessages(encoded: ByteArray): Int {
+        val node = meshNode ?: return -1
+        val result = node.importLegacyMessages(encoded)
+        if (result >= 0) {
+            restoreMessages()
+            refreshNodes()
+            publishProvisioningState()
+        }
+        return result
+    }
 
     fun runGc() {
         Log.d(TAG, "GC evicted ${meshNode?.tickGc() ?: 0} expired bundles")
@@ -1839,7 +1876,8 @@ class MeshForegroundService : Service() {
      */
     private fun openNode(
         dbKey: ByteArray,
-        restoredSeeds: Pair<ByteArray, ByteArray>? = null
+        restoredSeeds: Pair<ByteArray, ByteArray>? = null,
+        allowGenerateFreshIdentity: Boolean = true
     ): MeshNodeWrapper {
         val keystore = KeystoreHelper.getInstance(this)
 
@@ -1875,6 +1913,11 @@ class MeshForegroundService : Service() {
 
         val dbFile = getDatabasePath("mesh_relay.db")
         if (!dbFile.exists() || dbFile.length() == 0L) {
+            if (!allowGenerateFreshIdentity) {
+                throw IllegalStateException(
+                    "Restored identity seeds are missing; refusing to generate a replacement identity"
+                )
+            }
             // Fresh install: generate before opening so the seeds are durable
             // in Keystore even if the process dies immediately afterwards.
             val generated = keystore.generateAndWrapIdentitySeeds()
@@ -1932,17 +1975,91 @@ class MeshForegroundService : Service() {
      * [resetIdentity]: tears the node down, wipes the local database so no
      * peers, trust state, or queued bundles from the replaced identity remain,
      * then opens a fresh node persisted with the supplied seeds.
+     *
+     * An existing identity is never replaced silently: callers must first
+     * verify the derived fingerprint with the user and pass
+     * [confirmedReplace] = true.
      */
-    fun restoreIdentity(edSeed: ByteArray, xSeed: ByteArray): Boolean {
+    fun restoreIdentity(
+        edSeed: ByteArray,
+        xSeed: ByteArray,
+        confirmedReplace: Boolean = false
+    ): Boolean {
+        if (!confirmedReplace) {
+            Log.w(TAG, "Identity restore refused: explicit overwrite confirmation required")
+            return false
+        }
         if (edSeed.size != 32 || xSeed.size != 32) return false
-        if (!teardownForIdentityChange()) return false
+        val tracker = IdentityRestoreTracker(PrefsIdentityRestoreStorage(this))
+        if (runCatching { tracker.markBeforeWipe() }.isFailure) {
+            Log.e(TAG, "Could not persist identity restore journal; refusing to wipe")
+            return false
+        }
+        if (!teardownForIdentityChange(tracker)) return false
         Log.w(TAG, "Restoring identity - wiping local database")
         val ok = startRebuiltNode(edSeed to xSeed)
-        if (ok) Log.i(TAG, "Identity restored from recovery code")
-        return ok
+        if (!ok) {
+            Log.e(
+                TAG,
+                "Identity restore rebuild failed; recovery state remains " +
+                    (runCatching { tracker.current()?.stage?.wire }.getOrNull() ?: "unknown")
+            )
+            return false
+        }
+        if (runCatching { tracker.markRestored() }.isFailure) {
+            Log.e(TAG, "Identity restored but durable completion state could not be updated")
+            return false
+        }
+        Log.i(TAG, "Identity restored from recovery code")
+        return true
     }
 
-    private fun teardownForIdentityChange(): Boolean {
+    /**
+     * Complete a process-death-interrupted identity restore whose journal is at
+     * RESTORED. Opens the already-wrapped restored identity without ever
+     * generating a fresh replacement identity. Returns false when the caller
+     * must instead retry with the recovery code.
+     */
+    fun finishInterruptedIdentityRestore(): Boolean {
+        val tracker = IdentityRestoreTracker(PrefsIdentityRestoreStorage(this))
+        val progress = runCatching { tracker.current() }.getOrNull() ?: return true
+        if (progress.stage != IdentityRestoreStage.RESTORED) {
+            Log.w(
+                TAG,
+                "Cannot auto-continue identity restore at stage ${progress.stage.wire}; " +
+                    "recovery code retry required"
+            )
+            return false
+        }
+        if (meshNode != null) return true
+        return try {
+            val keystore = KeystoreHelper.getInstance(this)
+            val dbKey = keystore.unwrapDbKey()
+                ?: throw IllegalStateException("Database key is missing after identity restore")
+            try {
+                meshNode = openNode(dbKey, allowGenerateFreshIdentity = false)
+            } finally {
+                dbKey.fill(0)
+            }
+            setupGattServer()
+            startAdvertising()
+            startScanning()
+            startBackgroundLoops()
+            restoreMessages()
+            refreshNodes()
+            publishProvisioningState()
+            true
+        } catch (t: Throwable) {
+            Log.e(TAG, "Could not resume restored identity without recovery code", t)
+            try { meshNode?.shutdown() } catch (_: Throwable) {}
+            meshNode = null
+            false
+        }
+    }
+
+    private fun teardownForIdentityChange(
+        tracker: IdentityRestoreTracker? = null
+    ): Boolean {
         val node = meshNode
 
         try { scanner?.stopScan(scanCallback) } catch (_: Throwable) {}
@@ -1974,11 +2091,22 @@ class MeshForegroundService : Service() {
         pendingGrants.clear()
         provisioningState.value = ProvisioningState()
 
+        if (tracker != null) {
+            if (runCatching { tracker.markWiping() }.isFailure) {
+                Log.e(TAG, "Could not persist wiping stage; prior journal state remains")
+            }
+        }
         val wiped = IdentityChangeWipe.wipe(this)
         if (!wiped) {
             Log.e(TAG, "Identity-change wipe left local files behind; refusing to continue")
+            return false
         }
-        return wiped
+        if (tracker != null) {
+            if (runCatching { tracker.markRebuilding() }.isFailure) {
+                Log.e(TAG, "Could not persist rebuilding stage; recovery will restart earlier")
+            }
+        }
+        return true
     }
 
     private fun startRebuiltNode(restoredSeeds: Pair<ByteArray, ByteArray>?): Boolean {
@@ -1995,6 +2123,7 @@ class MeshForegroundService : Service() {
             setupGattServer()
             startAdvertising()
             startScanning()
+            startBackgroundLoops()
             restoreMessages()
             refreshNodes()
             publishProvisioningState()

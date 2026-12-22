@@ -46,6 +46,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,8 +61,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import mesh.transport.EnrollmentInfo
 import mesh.transport.DutyPlanInfo
@@ -383,39 +386,185 @@ fun LatticeApp(
         }
     }
 
-    // First launch after install/update: explain Lattice and create the local
-    // identity before the conversation shell is shown.
-    if (!profile.onboarded) {
-        OnboardingScreen(
-            store = profileStore,
-            userId = userId,
-            onComplete = { saved ->
-                profile = saved
-                if (!demo) {
-                    service?.broadcastProfile(
-                        saved.displayName,
-                        saved.about,
-                        LatticeAvatarTransport.encode(saved.photoPath),
-                        saved.profileRevision
-                    )
+    // Stores are available before onboarding completes so the v2.4.0
+    // migration screen can restore identity and a data backup from first run.
+    val groupStore = remember { LatticeGroupStore(context) }
+    val chatMetaStore = remember { LatticeChatMetaStore(context) }
+    val reactionStore = remember { LatticeReactionStore(context) }
+    val peerProfileStore = remember { LatticePeerProfileStore(context) }
+    val identityRestoreTracker = remember(context) {
+        IdentityRestoreTracker(PrefsIdentityRestoreStorage(context))
+    }
+    val restoreProgressTracker = remember(context) {
+        RestoreProgressTracker(PrefsRestoreProgressStorage(context))
+    }
+    var identityRecovery by remember {
+        mutableStateOf(if (demo) null else identityRestoreTracker.current())
+    }
+    var restoreRecovery by remember {
+        mutableStateOf(if (demo) null else restoreProgressTracker.current())
+    }
+    // Resume the clean-break migration after process death: if identity restore
+    // already completed, reopen on the backup-restore step instead of ordinary
+    // onboarding.
+    var showMigration by rememberSaveable {
+        mutableStateOf(migrationIdentityRestored(context))
+    }
+
+    // Remove orphan restore temp files left by a process killed mid-restore.
+    LaunchedEffect(Unit) {
+        if (!demo) {
+            withContext(Dispatchers.IO) {
+                runCatching { LatticeBackup.cleanupRestoreTemps(context) }
+            }
+        }
+    }
+
+    fun bumpPeerAvatars() {
+        service?.let { svc -> svc.peerAvatarState.value = svc.peerAvatarState.value + 1 }
+    }
+
+    fun finishIdentityRestoreBookkeeping(): Boolean {
+        val onboarded = profileStore.load().onboarded
+        val completed = completeIdentityRestoreTracking(
+            tracker = identityRestoreTracker,
+            profileOnboarded = onboarded,
+            markMigrationIdentityRestored = { markMigrationIdentityRestored(context) }
+        )
+        identityRecovery = identityRestoreTracker.current()
+        profile = profileStore.load()
+        if (!onboarded && migrationIdentityRestored(context)) {
+            showMigration = true
+        }
+        return completed
+    }
+
+    fun finishOnboarding(saved: LatticeProfile) {
+        profile = saved
+        clearMigrationIdentityRestored(context)
+        restoreRecovery = restoreProgressTracker.current()
+        if (!demo) {
+            service?.broadcastProfile(
+                saved.displayName,
+                saved.about,
+                LatticeAvatarTransport.encode(saved.photoPath),
+                saved.profileRevision
+            )
+        }
+        haptics.softTap()
+    }
+
+    LaunchedEffect(profile.onboarded) {
+        if (profile.onboarded) clearMigrationIdentityRestored(context)
+    }
+
+    // Blocking recovery for an interrupted identity wipe/rebuild/bookkeeping.
+    // This runs before onboarding or the main shell can render, and never
+    // generates a replacement identity or wipes data by itself.
+    identityRecovery?.let { interrupted ->
+        IdentityRecoveryScreen(
+            progress = interrupted,
+            currentIdentityHex = selfKey.takeIf {
+                identityKey.size == 32 && identityKey.any { byte -> byte != 0.toByte() }
+            },
+            onRestoreIdentity = { edSeed, xSeed ->
+                val ok = service?.restoreIdentity(
+                    edSeed,
+                    xSeed,
+                    confirmedReplace = true
+                ) ?: false
+                if (service != null) {
+                    profile = profileStore.load()
+                    bumpPeerAvatars()
                 }
-                haptics.softTap()
+                if (ok) {
+                    finishIdentityRestoreBookkeeping()
+                } else {
+                    identityRecovery = identityRestoreTracker.current()
+                }
+                ok
+            },
+            onContinueRestored = {
+                val ok = service?.finishInterruptedIdentityRestore() ?: false
+                if (ok) {
+                    finishIdentityRestoreBookkeeping()
+                    bumpPeerAvatars()
+                } else {
+                    identityRecovery = identityRestoreTracker.current()
+                }
+                ok
             }
         )
         return
     }
 
-    val groupStore = remember { LatticeGroupStore(context) }
+    // First launch after install/update: explain Lattice and create the local
+    // identity before the conversation shell is shown. Existing v2.4.0 users
+    // can instead follow the explicit clean-break migration guide.
+    if (!profile.onboarded) {
+        if (showMigration) {
+            MigrationScreen(
+                profileStore = profileStore,
+                currentIdentityHex = selfKey.takeIf {
+                    identityKey.size == 32 && identityKey.any { byte -> byte != 0.toByte() }
+                },
+                onBack = { showMigration = false },
+                onRestoreIdentity = { edSeed, xSeed ->
+                    val ok = service?.restoreIdentity(
+                        edSeed,
+                        xSeed,
+                        confirmedReplace = true
+                    ) ?: false
+                    // Refresh even on failure: teardown may have wiped local
+                    // state before the rebuilt node failed to start.
+                    if (service != null) {
+                        profile = profileStore.load()
+                        bumpPeerAvatars()
+                    }
+                    ok
+                },
+                inspectBackup = { uri -> LatticeBackup.inspect(context, uri) },
+                restoreBackup = { uri, passphrase ->
+                    LatticeBackup.restore(
+                        context = context,
+                        uri = uri,
+                        passphrase = passphrase,
+                        service = service,
+                        profileStore = profileStore,
+                        groupStore = groupStore,
+                        metaStore = chatMetaStore,
+                        reactionStore = reactionStore,
+                        peerProfileStore = peerProfileStore
+                    )
+                },
+                onComplete = { saved ->
+                    finishOnboarding(saved)
+                    showMigration = false
+                }
+            )
+            return
+        }
+        OnboardingScreen(
+            store = profileStore,
+            userId = userId,
+            onOpenMigration = { showMigration = true },
+            onComplete = { saved -> finishOnboarding(saved) }
+        )
+        return
+    }
+
     var groups by remember { mutableStateOf(groupStore.loadGroups()) }
     var groupMessages by remember { mutableStateOf(groupStore.loadMessages()) }
-    val chatMetaStore = remember { LatticeChatMetaStore(context) }
     var threadMeta by remember { mutableStateOf(chatMetaStore.snapshot()) }
-    val reactionStore = remember { LatticeReactionStore(context) }
-    val peerProfileStore = remember { LatticePeerProfileStore(context) }
     // The service writes peer avatars; watch its counter so contact info and
     // chat headers refresh when a photo arrives (even from the background).
     val peerAvatarTick = service?.peerAvatarState?.value
     var notice by remember { mutableStateOf<String?>(null) }
+    var showBackupDialog by remember { mutableStateOf(false) }
+    var pendingBackupPassphrase by remember { mutableStateOf<String?>(null) }
+    var restorePlan by remember { mutableStateOf<LatticeRestorePlan?>(null) }
+    var restoreBusy by remember { mutableStateOf(false) }
+    var restoreError by remember { mutableStateOf<String?>(null) }
 
     // The service recreates member-side groups from incoming group-chat
     // envelopes; reload whenever it reports a change so they appear live.
@@ -432,63 +581,71 @@ fun LatticeApp(
     }
 
     val backupLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json")
+        ActivityResultContracts.CreateDocument(LatticeBackup.MIME_TYPE)
     ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        val passphrase = pendingBackupPassphrase
+        pendingBackupPassphrase = null
+        if (uri == null) {
+            if (passphrase != null) notice = "BACKUP CANCELLED"
+            return@rememberLauncherForActivityResult
+        }
+        if (passphrase == null) {
+            notice = "BACKUP FAILED • PASSPHRASE CLEARED, TRY AGAIN"
+            return@rememberLauncherForActivityResult
+        }
         scope.launch {
             notice = "BACKING UP…"
             val result = runCatching {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                withContext(Dispatchers.IO) {
                     LatticeBackup.export(
                         context = context,
                         uri = uri,
+                        passphrase = passphrase,
                         service = service,
                         profile = profile,
                         groupStore = groupStore,
-                        groups = groups,
-                        groupMessages = groupMessages,
                         metaStore = chatMetaStore,
-                        reactionStore = reactionStore
-                    )
+                        reactionStore = reactionStore,
+                        peerProfileStore = peerProfileStore
+                    ).getOrThrow()
                 }
             }
             notice = result.fold(
-                onSuccess = { "BACKUP SAVED • $it MESSAGES" },
-                onFailure = { "BACKUP FAILED • ${it.message.orEmpty()}" }
+                onSuccess = {
+                    "BACKUP SAVED • ${it.messageCount} MESSAGES • ${it.groupCount} GROUPS"
+                },
+                onFailure = {
+                    "BACKUP FAILED • ${it.message?.takeIf(String::isNotBlank) ?: "unknown error"}"
+                }
             )
         }
     }
     val restoreLauncher = rememberLauncherForActivityResult(
         // GetContent accepts every MIME type on OEM document providers that
-        // report Lattice's JSON backup as 0 bytes / octet-stream.
+        // report backup files as octet-stream or 0 bytes.
         ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            notice = "RESTORING…"
-            val result = runCatching {
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    LatticeBackup.restore(
-                        context = context,
-                        uri = uri,
-                        service = service,
-                        profileStore = profileStore,
-                        groupStore = groupStore,
-                        metaStore = chatMetaStore,
-                        reactionStore = reactionStore
-                    )
+            notice = "CHECKING BACKUP…"
+            val result = withContext(Dispatchers.IO) {
+                LatticeBackup.inspect(context, uri)
+            }
+            result.fold(
+                onSuccess = { kind ->
+                    if (kind == LatticeBackupFileKind.UNKNOWN) {
+                        notice = "NOT A LATTICE BACKUP"
+                    } else {
+                        notice = null
+                        restoreError = null
+                        restoreBusy = false
+                        restorePlan = LatticeRestorePlan(uri, kind)
+                    }
+                },
+                onFailure = { error ->
+                    restoreRecovery = restoreProgressTracker.current()
+                    notice = "RESTORE FAILED • ${error.message.orEmpty()}"
                 }
-            }
-            result.onSuccess {
-                profile = profileStore.load()
-                groups = groupStore.loadGroups()
-                groupMessages = groupStore.loadMessages()
-                refreshThreadMeta()
-                service?.reloadMessages()
-            }
-            notice = result.fold(
-                onSuccess = { "RESTORED • $it" },
-                onFailure = { "RESTORE FAILED • ${it.message.orEmpty()}" }
             )
         }
     }
@@ -1317,14 +1474,22 @@ fun LatticeApp(
                         push(LatticeDestination.Profile)
                     },
                     onBackup = {
-                        val stamp = java.text.SimpleDateFormat(
-                            "yyyyMMdd-HHmm",
-                            java.util.Locale.US
-                        ).format(java.util.Date())
-                        backupLauncher.launch("lattice-backup-$stamp.json")
+                        haptics.softTap()
+                        restorePlan = null
+                        restoreError = null
+                        if (demo) {
+                            notice = "BACKUP IS UNAVAILABLE IN DEMO MODE"
+                        } else {
+                            showBackupDialog = true
+                        }
                     },
                     onRestore = {
-                        restoreLauncher.launch("*/*")
+                        haptics.softTap()
+                        if (demo) {
+                            notice = "RESTORE IS UNAVAILABLE IN DEMO MODE"
+                        } else {
+                            restoreLauncher.launch("*/*")
+                        }
                     }
                 )
 
@@ -1372,6 +1537,7 @@ fun LatticeApp(
                             groups = groupStore.loadGroups()
                             groupMessages = groupStore.loadMessages()
                             refreshThreadMeta()
+                            bumpPeerAvatars()
                         }
                         ok
                     },
@@ -1387,22 +1553,26 @@ fun LatticeApp(
                             }
                         }
                     },
-                    onRestore = { code, passphrase ->
-                        val seeds = runCatching { RecoveryCode.parse(code, passphrase) }.getOrNull()
-                        if (seeds == null) {
-                            false
-                        } else {
-                            val ok = service?.restoreIdentity(seeds.first, seeds.second) ?: false
-                            seeds.first.fill(0)
-                            seeds.second.fill(0)
-                            if (ok) {
-                                profile = profileStore.load()
-                                groups = groupStore.loadGroups()
-                                groupMessages = groupStore.loadMessages()
-                                refreshThreadMeta()
-                            }
-                            ok
+                    onRestore = { edSeed, xSeed ->
+                        val ok = service?.restoreIdentity(
+                            edSeed,
+                            xSeed,
+                            confirmedReplace = true
+                        ) ?: false
+                        val completed = if (ok) finishIdentityRestoreBookkeeping() else false
+                        // Refresh even on failure: teardown may have wiped local
+                        // state before the rebuilt node failed to start.
+                        if (service != null) {
+                            profile = profileStore.load()
+                            groups = groupStore.loadGroups()
+                            groupMessages = groupStore.loadMessages()
+                            refreshThreadMeta()
+                            bumpPeerAvatars()
                         }
+                        ok && completed
+                    },
+                    onRestoreDataBackup = {
+                        restoreLauncher.launch("*/*")
                     },
                     onNotice = { notice = it }
                 )
@@ -1868,6 +2038,120 @@ fun LatticeApp(
                 )
             }
         }
+    }
+
+    if (showBackupDialog) {
+        BackupExportDialog(
+            onDismiss = { showBackupDialog = false },
+            onConfirm = { passphrase ->
+                showBackupDialog = false
+                val stamp = java.text.SimpleDateFormat(
+                    "yyyyMMdd-HHmm",
+                    java.util.Locale.US
+                ).format(java.util.Date())
+                pendingBackupPassphrase = passphrase
+                val launched = runCatching {
+                    backupLauncher.launch(
+                        "lattice-backup-$stamp.${LatticeBackup.FILE_EXTENSION}"
+                    )
+                }.isSuccess
+                if (!launched) {
+                    pendingBackupPassphrase = null
+                    notice = "NO FILE PICKER AVAILABLE"
+                }
+            }
+        )
+    }
+
+    restorePlan?.let { plan ->
+        BackupRestoreDialog(
+            plan = plan,
+            busy = restoreBusy,
+            error = restoreError,
+            onDismiss = {
+                if (!restoreBusy) {
+                    restorePlan = null
+                    restoreError = null
+                }
+            },
+            onConfirm = { passphrase ->
+                if (!restoreBusy) {
+                    restoreBusy = true
+                    restoreError = null
+                    scope.launch {
+                        val result = runCatching {
+                            withContext(Dispatchers.IO) {
+                                LatticeBackup.restore(
+                                    context = context,
+                                    uri = plan.uri,
+                                    passphrase = passphrase,
+                                    service = service,
+                                    profileStore = profileStore,
+                                    groupStore = groupStore,
+                                    metaStore = chatMetaStore,
+                                    reactionStore = reactionStore,
+                                    peerProfileStore = peerProfileStore
+                                ).getOrThrow()
+                            }
+                        }
+                        restoreBusy = false
+                        result.fold(
+                            onSuccess = { summary ->
+                                restorePlan = null
+                                restoreError = null
+                                restoreRecovery = null
+                                profile = profileStore.load()
+                                groups = groupStore.loadGroups()
+                                groupMessages = groupStore.loadMessages()
+                                refreshThreadMeta()
+                                service?.reloadMessages()
+                                bumpPeerAvatars()
+                                notice = buildString {
+                                    append("RESTORED • ")
+                                    append(summary.messageCount)
+                                    append(" MESSAGES • ")
+                                    append(summary.groups)
+                                    append(" GROUPS")
+                                }
+                            },
+                            onFailure = { error ->
+                                // Metadata application can fail after the SQL
+                                // snapshot import committed; reflect any partial
+                                // local change and let the user retry safely.
+                                profile = profileStore.load()
+                                groups = groupStore.loadGroups()
+                                groupMessages = groupStore.loadMessages()
+                                refreshThreadMeta()
+                                service?.reloadMessages()
+                                bumpPeerAvatars()
+                                restoreRecovery = restoreProgressTracker.current()
+                                restoreError = error.message
+                                    ?.takeIf(String::isNotBlank)
+                                    ?: "Restore failed"
+                                notice = "RESTORE FAILED"
+                            }
+                        )
+                    }
+                }
+            }
+        )
+    }
+
+    if (restorePlan == null && restoreRecovery != null) {
+        val interrupted = restoreRecovery!!
+        RestoreIncompleteDialog(
+            progress = interrupted,
+            onRetry = {
+                restoreRecovery = null
+                notice = null
+                restoreLauncher.launch("*/*")
+            },
+            onNotNow = {
+                // Keep the durable marker so the next launch offers recovery
+                // again; only dismiss the prompt for this session.
+                restoreRecovery = null
+            }
+        )
     }
 }
 

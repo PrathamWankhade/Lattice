@@ -1,6 +1,7 @@
 package mesh.transport
 
 import android.content.Context
+import mesh.ui.lattice.IDENTITY_RESTORE_PREFS
 import java.io.File
 
 /**
@@ -30,6 +31,13 @@ object IdentityChangeWipe {
         "lattice_backup_messages"
     )
 
+    /**
+     * The identity-restore journal must survive the wipe it is describing so
+     * startup can detect a crash during wipe/rebuild and offer recovery.
+     */
+    internal fun isPreservedPrefsName(name: String): Boolean =
+        name == IDENTITY_RESTORE_PREFS
+
     /** Perform the wipe and return true when all existing files were removed. */
     fun wipe(context: Context): Boolean {
         val app = context.applicationContext
@@ -56,6 +64,7 @@ object IdentityChangeWipe {
                     file.name.endsWith(".xml") -> file.name.removeSuffix(".xml")
                     else -> return@forEach
                 }
+                if (isPreservedPrefsName(base)) return@forEach
                 if (base.startsWith("lattice_") || base.startsWith("mesh_")) {
                     prefs += base
                 }

@@ -42,7 +42,7 @@ const MEMORY_KEY: [u8; DB_KEY_LEN] = [0x5c; DB_KEY_LEN];
 const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
 pub struct SqliteStore {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl SqliteStore {

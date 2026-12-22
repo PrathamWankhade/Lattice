@@ -89,7 +89,7 @@ class LatticeGroupStore(context: Context) {
         return seeded
     }
 
-    fun saveGroups(groups: List<LatticeGroup>) {
+    fun saveGroups(groups: List<LatticeGroup>, synchronous: Boolean = false): Boolean {
         val array = JSONArray()
         groups.forEach { group ->
             val obj = JSONObject()
@@ -99,7 +99,13 @@ class LatticeGroupStore(context: Context) {
             obj.put("createdAtMs", group.createdAtMs)
             array.put(obj)
         }
-        prefs.edit().putString(KEY_GROUPS, array.toString()).apply()
+        val editor = prefs.edit().putString(KEY_GROUPS, array.toString())
+        return if (synchronous) {
+            editor.commit()
+        } else {
+            editor.apply()
+            true
+        }
     }
 
     fun loadMessages(): List<LatticeGroupMessage> {
@@ -127,7 +133,7 @@ class LatticeGroupStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun saveMessages(messages: List<LatticeGroupMessage>) {
+    fun saveMessages(messages: List<LatticeGroupMessage>, synchronous: Boolean = false): Boolean {
         val trimmed = if (messages.size > MAX_STORED_MESSAGES) {
             messages.takeLast(MAX_STORED_MESSAGES)
         } else {
@@ -146,7 +152,13 @@ class LatticeGroupStore(context: Context) {
             if (message.senderName != null) obj.put("senderName", message.senderName)
             array.put(obj)
         }
-        prefs.edit().putString(KEY_MESSAGES, array.toString()).apply()
+        val editor = prefs.edit().putString(KEY_MESSAGES, array.toString())
+        return if (synchronous) {
+            editor.commit()
+        } else {
+            editor.apply()
+            true
+        }
     }
 
     companion object {

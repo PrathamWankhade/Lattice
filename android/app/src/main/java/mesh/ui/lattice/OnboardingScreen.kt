@@ -72,6 +72,7 @@ fun OnboardingScreen(
     store: LatticeProfileStore,
     userId: String = "",
     onComplete: (LatticeProfile) -> Unit,
+    onOpenMigration: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -216,7 +217,12 @@ fun OnboardingScreen(
             userScrollEnabled = page < 2
         ) { index ->
             when (index) {
-                0 -> OnboardingIntroPage()
+                0 -> OnboardingIntroPage(
+                    onOpenMigration = {
+                        haptics.softTap()
+                        onOpenMigration()
+                    }
+                )
                 1 -> OnboardingHowPage()
                 else -> OnboardingIdentityPage(
                     name = name,
@@ -299,7 +305,7 @@ fun OnboardingScreen(
 }
 
 @Composable
-private fun OnboardingIntroPage() {
+private fun OnboardingIntroPage(onOpenMigration: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -357,6 +363,30 @@ private fun OnboardingIntroPage() {
             OnboardingPill("No internet", LatticeGlyph.NETWORK)
             OnboardingPill("No account", LatticeGlyph.SHIELD)
             OnboardingPill("Sealed", LatticeGlyph.LOCK)
+        }
+        Spacer(modifier = Modifier.height(22.dp))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(LatticeShapes.CardSmall)
+                .background(LatticeColors.Panel)
+                .border(1.dp, LatticeColors.Border, LatticeShapes.CardSmall)
+                .clickable { onOpenMigration() }
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = "Upgrading from Lattice v2.4.0?",
+                style = LatticeType.ItemTitle.copy(fontSize = 14.sp),
+                color = LatticeColors.TextPrimary
+            )
+            Spacer(modifier = Modifier.height(3.dp))
+            Text(
+                text = "Read the clean-break steps, restore your identity and import your backup",
+                style = LatticeType.Caption,
+                color = LatticeColors.TextSecondary,
+                textAlign = TextAlign.Center
+            )
         }
     }
 }

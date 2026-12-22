@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.ContentCopy
@@ -47,14 +46,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -81,7 +78,8 @@ fun IdentityScreen(
     onRevoke: (PeerInfo) -> Unit,
     onReset: () -> Boolean,
     recoveryCode: (String) -> String?,
-    onRestore: (String, String) -> Boolean,
+    onRestore: (edSeed: ByteArray, xSeed: ByteArray) -> Boolean,
+    onRestoreDataBackup: () -> Unit = {},
     onNotice: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -93,8 +91,7 @@ fun IdentityScreen(
     var backupPassphrase by remember { mutableStateOf("") }
     var backupConfirm by remember { mutableStateOf("") }
     var showRestore by remember { mutableStateOf(false) }
-    var restoreCode by remember { mutableStateOf("") }
-    var restorePassphrase by remember { mutableStateOf("") }
+    var postRestorePrompt by remember { mutableStateOf(false) }
     var dragAccum by remember { mutableStateOf(0f) }
 
     val ourHex = remember(ourEd) { bytesToHex(ourEd) }
@@ -343,86 +340,54 @@ fun IdentityScreen(
     }
 
     if (showRestore) {
+        IdentityRestoreDialog(
+            currentFingerprintHex = ourHex.takeIf {
+                ourEd.size == 32 && ourEd.any { byte -> byte != 0.toByte() }
+            },
+            onDismiss = { showRestore = false },
+            onRestore = onRestore,
+            onRestored = {
+                showRestore = false
+                postRestorePrompt = true
+                onNotice("IDENTITY RESTORED • LOCAL DATA WIPED")
+            }
+        )
+    }
+
+    if (postRestorePrompt) {
         AlertDialog(
-            onDismissRequest = { showRestore = false },
+            onDismissRequest = {
+                postRestorePrompt = false
+                onNotice("RESTORE DATA FROM SETTINGS WHEN READY")
+            },
             containerColor = LatticeColors.SurfaceHigh,
             titleContentColor = LatticeColors.TextPrimary,
             textContentColor = LatticeColors.TextSecondary,
-            title = { Text("Restore identity?", style = LatticeType.Title) },
+            title = { Text("Identity restored", style = LatticeType.Title) },
             text = {
-                Column {
-                    Text(
-                        "Paste a recovery code copied from an earlier Backup keys action. " +
-                            "Codes from older builds may start with lattice-key:v1: and need no " +
-                            "passphrase; encrypted lattice-key:v2: codes need the passphrase used " +
-                            "when they were created. Restoring replaces the current identity and " +
-                            "wipes all local peers, verification state and queued bundles; " +
-                            "contacts must re-verify the restored key.",
-                        style = LatticeType.BodySecondary
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(LatticeShapes.CardSmall)
-                            .background(LatticeColors.SurfaceLow)
-                            .padding(horizontal = 10.dp, vertical = 8.dp)
-                    ) {
-                        BasicTextField(
-                            value = restoreCode,
-                            onValueChange = { restoreCode = it },
-                            singleLine = false,
-                            maxLines = 4,
-                            textStyle = LatticeType.MonoMetric.copy(
-                                color = LatticeColors.TextPrimary,
-                                fontFamily = FontFamily.Monospace
-                            ),
-                            cursorBrush = SolidColor(LatticeColors.Cyan),
-                            modifier = Modifier.fillMaxWidth(),
-                            decorationBox = { innerTextField ->
-                                if (restoreCode.isEmpty()) {
-                                    Text(
-                                        text = "lattice-key:v1:... or lattice-key:v2:...",
-                                        style = LatticeType.MonoMetric.copy(
-                                            color = LatticeColors.TextTertiary,
-                                            fontFamily = FontFamily.Monospace
-                                        )
-                                    )
-                                }
-                                innerTextField()
-                            }
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    SecretField(
-                        value = restorePassphrase,
-                        onValueChange = { restorePassphrase = it },
-                        placeholder = "Passphrase (encrypted v2 codes only)"
-                    )
-                }
+                Text(
+                    "All local data on this device was replaced with the restored identity. " +
+                        "Restore your data backup next so your messages, groups, profile, " +
+                        "media and peer trust come back. Old v2.4.0 JSON backups can be " +
+                        "imported too.",
+                    style = LatticeType.BodySecondary
+                )
             },
             confirmButton = {
                 TextButton(onClick = {
-                    haptics.doubleSoftTap()
-                    val ok = onRestore(restoreCode, restorePassphrase)
-                    if (ok) {
-                        showRestore = false
-                        restoreCode = ""
-                        restorePassphrase = ""
-                        onNotice("IDENTITY RESTORED — LOCAL DATA WIPED")
-                    } else {
-                        onNotice("INVALID CODE / PASSPHRASE OR RESTORE FAILED")
-                    }
+                    postRestorePrompt = false
+                    haptics.softTap()
+                    onRestoreDataBackup()
                 }) {
-                    Text("Restore", color = LatticeColors.Cyan)
+                    Text("Restore data backup", color = LatticeColors.Cyan)
                 }
             },
             dismissButton = {
                 TextButton(onClick = {
-                    showRestore = false
-                    restorePassphrase = ""
+                    postRestorePrompt = false
+                    onNotice("RESTORE DATA FROM SETTINGS WHEN READY")
                 }) {
-                    Text("Cancel", color = LatticeColors.TextSecondary)
+                    Text("Later", color = LatticeColors.TextSecondary)
                 }
             }
         )
@@ -432,47 +397,6 @@ fun IdentityScreen(
 // ---------------------------------------------------------------------------
 //  Self identity
 // ---------------------------------------------------------------------------
-
-/** Masked single-line field for backup/restore passphrases. */
-@Composable
-private fun SecretField(
-    value: String,
-    onValueChange: (String) -> Unit,
-    placeholder: String
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(LatticeShapes.CardSmall)
-            .background(LatticeColors.SurfaceLow)
-            .padding(horizontal = 10.dp, vertical = 8.dp)
-    ) {
-        BasicTextField(
-            value = value,
-            onValueChange = onValueChange,
-            singleLine = true,
-            textStyle = LatticeType.MonoMetric.copy(
-                color = LatticeColors.TextPrimary,
-                fontFamily = FontFamily.Monospace
-            ),
-            visualTransformation = PasswordVisualTransformation(),
-            cursorBrush = SolidColor(LatticeColors.Cyan),
-            modifier = Modifier.fillMaxWidth(),
-            decorationBox = { innerTextField ->
-                if (value.isEmpty()) {
-                    Text(
-                        text = placeholder,
-                        style = LatticeType.MonoMetric.copy(
-                            color = LatticeColors.TextTertiary,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    )
-                }
-                innerTextField()
-            }
-        )
-    }
-}
 
 /**
  * Copy a recovery code with the sensitive-content flag on Android 13+ so the

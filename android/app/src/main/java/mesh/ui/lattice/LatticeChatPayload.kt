@@ -497,14 +497,21 @@ class LatticeReactionStore(context: Context) {
         return current
     }
 
-    fun restore(map: Map<String, List<String>>) = save(map)
+    fun restore(map: Map<String, List<String>>, synchronous: Boolean = false): Boolean =
+        save(map, synchronous)
 
-    private fun save(map: Map<String, List<String>>) {
+    private fun save(map: Map<String, List<String>>, synchronous: Boolean = false): Boolean {
         val root = JSONObject()
         map.forEach { (messageId, emojis) ->
             root.put(messageId, org.json.JSONArray().apply { emojis.forEach { put(it) } })
         }
-        prefs.edit().putString(KEY, root.toString()).apply()
+        val editor = prefs.edit().putString(KEY, root.toString())
+        return if (synchronous) {
+            editor.commit()
+        } else {
+            editor.apply()
+            true
+        }
     }
 
     companion object {
