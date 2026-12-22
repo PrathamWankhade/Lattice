@@ -406,28 +406,67 @@ pub fn legacy_message_count(bytes: &[u8]) -> Result<usize, StoreError> {
 
 impl SqliteStore {
     /// Export the durable backup snapshot from this database.
+    ///
+    /// Enforces aggregate size limits while reading database rows to avoid
+    /// collecting unbounded data before checking limits. Returns an error if
+    /// the snapshot would exceed `MAX_SNAPSHOT_BYTES` when encoded.
     pub fn export_snapshot(&self) -> Result<Snapshot, StoreError> {
         let mut messages = Vec::new();
+        let mut encoded_size_estimate = Self::snapshot_header_overhead_bytes();
         {
             let mut stmt = self.conn.prepare(
                 "SELECT msg_id, conv_id, sender_id, peer_id, COALESCE(body_text, ''),
                         attachment_path, status, created_at
-                 FROM messages ORDER BY created_at ASC, rowid ASC",
+                     FROM messages ORDER BY created_at ASC, rowid ASC",
             )?;
             let rows = stmt.query_map([], |row| {
-                Ok(SnapshotMessage {
-                    msg_id: fixed_i(row.get::<_, Vec<u8>>(0)?, "msg_id")?,
-                    conv_id: fixed_i(row.get::<_, Vec<u8>>(1)?, "conv_id")?,
-                    sender_id: fixed_i(row.get::<_, Vec<u8>>(2)?, "sender_id")?,
-                    peer_id: fixed_i(row.get::<_, Vec<u8>>(3)?, "peer_id")?,
-                    body: row.get::<_, String>(4)?,
-                    attachment_path: row.get::<_, Option<String>>(5)?,
-                    status: row.get::<_, i64>(6)?,
-                    created_at: row.get::<_, i64>(7)?,
-                })
+                let body: String = row.get::<_, String>(4)?;
+                let attachment_path: Option<String> = row.get::<_, Option<String>>(5)?;
+                let msg_id: Vec<u8> = row.get::<_, Vec<u8>>(0)?;
+                let conv_id: Vec<u8> = row.get::<_, Vec<u8>>(1)?;
+                let sender_id: Vec<u8> = row.get::<_, Vec<u8>>(2)?;
+                let peer_id: Vec<u8> = row.get::<_, Vec<u8>>(3)?;
+                let status: i64 = row.get(6)?;
+                let created_at: i64 = row.get(7)?;
+                Ok((msg_id, conv_id, sender_id, peer_id, body, attachment_path, status, created_at))
             })?;
             for row in rows {
-                messages.push(row?);
+                let (msg_id, conv_id, sender_id, peer_id, body, attachment_path, status, created_at) = row?;
+                if messages.len() >= MAX_SNAPSHOT_MESSAGES {
+                    return Err(invalid("too many messages"));
+                }
+                let body_len = body.len();
+                if body_len > MAX_MESSAGE_BODY_BYTES {
+                    return Err(invalid("message body is too large"));
+                }
+                if let Some(ref path) = attachment_path {
+                    if path.len() > MAX_ATTACHMENT_PATH_BYTES {
+                        return Err(invalid("attachment path is too large"));
+                    }
+                }
+                // Estimate encoded size for this message:
+                // 16+16+32+32 + 8+8 + u32_len(body) + body_len + 1+u32_len(path)+path_len
+                let msg_overhead = 16 + 16 + 32 + 32 + 8 + 8;
+                let body_field = 4 + body_len;
+                let path_field = if attachment_path.is_some() { 1 + 4 + attachment_path.as_ref().unwrap().len() } else { 1 };
+                encoded_size_estimate = encoded_size_estimate
+                    .checked_add(msg_overhead)
+                    .and_then(|v| v.checked_add(body_field))
+                    .and_then(|v| v.checked_add(path_field))
+                    .ok_or_else(|| invalid("snapshot size estimate overflow"))?;
+                if encoded_size_estimate > MAX_SNAPSHOT_BYTES {
+                    return Err(invalid("snapshot exceeds maximum size"));
+                }
+                messages.push(SnapshotMessage {
+                    msg_id: fixed_i(msg_id, "msg_id")?,
+                    conv_id: fixed_i(conv_id, "conv_id")?,
+                    sender_id: fixed_i(sender_id, "sender_id")?,
+                    peer_id: fixed_i(peer_id, "peer_id")?,
+                    body,
+                    attachment_path,
+                    status,
+                    created_at,
+                });
             }
         }
 
@@ -438,16 +477,46 @@ impl SqliteStore {
                  FROM conversations ORDER BY updated_at ASC, conv_id ASC",
             )?;
             let rows = stmt.query_map([], |row| {
-                Ok(SnapshotConversation {
-                    conv_id: fixed_i(row.get::<_, Vec<u8>>(0)?, "conv_id")?,
-                    conv_type: row.get::<_, i64>(1)?,
-                    updated_at: row.get::<_, i64>(2)?,
-                    title: row.get::<_, Option<String>>(3)?,
-                    mls_group_state: row.get::<_, Option<Vec<u8>>>(4)?,
-                })
+                let title: Option<String> = row.get::<_, Option<String>>(3)?;
+                let mls_group_state: Option<Vec<u8>> = row.get::<_, Option<Vec<u8>>>(4)?;
+                let conv_id: Vec<u8> = row.get::<_, Vec<u8>>(0)?;
+                let conv_type: i64 = row.get(1)?;
+                let updated_at: i64 = row.get(2)?;
+                Ok((conv_id, conv_type, updated_at, title, mls_group_state))
             })?;
             for row in rows {
-                conversations.push(row?);
+                let (conv_id, conv_type, updated_at, title, mls_group_state) = row?;
+                if conversations.len() >= MAX_SNAPSHOT_CONVERSATIONS {
+                    return Err(invalid("too many conversations"));
+                }
+                if let Some(ref t) = title {
+                    if t.len() > MAX_CONVERSATION_TITLE_BYTES {
+                        return Err(invalid("conversation title is too large"));
+                    }
+                }
+                if let Some(ref mls) = mls_group_state {
+                    if mls.len() > MAX_MLS_STATE_BYTES {
+                        return Err(invalid("conversation MLS state is too large"));
+                    }
+                }
+                // Estimate: 16 + 8 + 8 + 1+u32_len(title)+title_len + 1+u32_len(mls)+mls_len
+                let title_field = title.as_ref().map(|t| 1 + 4 + t.len()).unwrap_or(1);
+                let mls_field = mls_group_state.as_ref().map(|m| 1 + 4 + m.len()).unwrap_or(1);
+                encoded_size_estimate = encoded_size_estimate
+                    .checked_add(16 + 8 + 8)
+                    .and_then(|v| v.checked_add(title_field))
+                    .and_then(|v| v.checked_add(mls_field))
+                    .ok_or_else(|| invalid("snapshot size estimate overflow"))?;
+                if encoded_size_estimate > MAX_SNAPSHOT_BYTES {
+                    return Err(invalid("snapshot exceeds maximum size"));
+                }
+                conversations.push(SnapshotConversation {
+                    conv_id: fixed_i(conv_id, "conv_id")?,
+                    conv_type,
+                    updated_at,
+                    title,
+                    mls_group_state,
+                });
             }
         }
 
@@ -459,25 +528,72 @@ impl SqliteStore {
                  FROM peers ORDER BY peer_id ASC",
             )?;
             let rows = stmt.query_map([], |row| {
-                Ok(SnapshotPeer {
-                    peer_id: fixed_i(row.get::<_, Vec<u8>>(0)?, "peer_id")?,
-                    dest_hint: fixed_i(row.get::<_, Vec<u8>>(1)?, "dest_hint")?,
-                    x25519_pub: fixed_i(row.get::<_, Vec<u8>>(2)?, "x25519_pub")?,
-                    nickname: row.get::<_, String>(3)?,
-                    trust_level: row.get::<_, i64>(4)?,
-                    last_seen_at: row.get::<_, i64>(5)?,
-                    last_rssi: row.get::<_, Option<i64>>(6)?.map(|v| v as i32),
-                    encounter_count: row.get::<_, i64>(7)? as u32,
-                    delivery_predictability: row.get::<_, f64>(8)?,
-                })
+                let nickname: String = row.get::<_, String>(3)?;
+                let peer_id: Vec<u8> = row.get::<_, Vec<u8>>(0)?;
+                let dest_hint: Vec<u8> = row.get::<_, Vec<u8>>(1)?;
+                let x25519_pub: Vec<u8> = row.get::<_, Vec<u8>>(2)?;
+                let trust_level: i64 = row.get(4)?;
+                let last_seen_at: i64 = row.get(5)?;
+                let last_rssi: Option<i64> = row.get(6)?;
+                let encounter_count: i64 = row.get(7)?;
+                let delivery_predictability: f64 = row.get(8)?;
+                Ok((peer_id, dest_hint, x25519_pub, nickname, trust_level, last_seen_at, last_rssi, encounter_count, delivery_predictability))
             })?;
             for row in rows {
-                peers.push(row?);
+                let (peer_id, dest_hint, x25519_pub, nickname, trust_level, last_seen_at, last_rssi, encounter_count, delivery_predictability) = row?;
+                if peers.len() >= MAX_SNAPSHOT_PEERS {
+                    return Err(invalid("too many peers"));
+                }
+                if nickname.len() > MAX_NICKNAME_BYTES {
+                    return Err(invalid("peer nickname is too large"));
+                }
+                if !delivery_predictability.is_finite() || !(0.0..=1.0).contains(&delivery_predictability) {
+                    return Err(invalid("peer delivery predictability is out of range"));
+                }
+                // Estimate: 32 + 8 + 32 + u32_len(nickname) + nickname_len + 8 + 8 + 1+4 + 8
+                let nickname_field = 4 + nickname.len();
+                encoded_size_estimate = encoded_size_estimate
+                    .checked_add(32 + 8 + 32)
+                    .and_then(|v| v.checked_add(nickname_field))
+                    .and_then(|v| v.checked_add(8 + 8 + 1 + 4 + 8))
+                    .ok_or_else(|| invalid("snapshot size estimate overflow"))?;
+                if encoded_size_estimate > MAX_SNAPSHOT_BYTES {
+                    return Err(invalid("snapshot exceeds maximum size"));
+                }
+                peers.push(SnapshotPeer {
+                    peer_id: fixed_i(peer_id, "peer_id")?,
+                    dest_hint: fixed_i(dest_hint, "dest_hint")?,
+                    x25519_pub: fixed_i(x25519_pub, "x25519_pub")?,
+                    nickname,
+                    trust_level,
+                    last_seen_at,
+                    last_rssi: last_rssi.map(|v| v as i32),
+                    encounter_count: encounter_count as u32,
+                    delivery_predictability,
+                });
             }
         }
 
         let enrollment = self.get_enrollment()?;
         let provisioned_peers = self.get_provisioned_peers()?;
+
+        // Estimate enrollment and provisioned peers overhead
+        if enrollment.is_some() {
+            encoded_size_estimate = encoded_size_estimate
+                .checked_add(1 + 16 + 4 + 4 + 4 + 32 + 16 + 8 + 8 + 8)
+                .ok_or_else(|| invalid("snapshot size estimate overflow"))?;
+        }
+        for peer in &provisioned_peers {
+            if provisioned_peers.len() >= MAX_SNAPSHOT_PROVISIONED {
+                return Err(invalid("too many provisioned peers"));
+            }
+            encoded_size_estimate = encoded_size_estimate
+                .checked_add(32 + 16 + 4 + 4 + 4 + 16 + 32 + 8 + 8)
+                .ok_or_else(|| invalid("snapshot size estimate overflow"))?;
+            if encoded_size_estimate > MAX_SNAPSHOT_BYTES {
+                return Err(invalid("snapshot exceeds maximum size"));
+            }
+        }
 
         let snapshot = Snapshot {
             messages,
@@ -488,6 +604,17 @@ impl SqliteStore {
         };
         snapshot.validate()?;
         Ok(snapshot)
+    }
+
+    /// Returns the fixed header overhead (magic + version + count fields) in bytes.
+    fn snapshot_header_overhead_bytes() -> usize {
+        4 + // magic
+        4 + // version
+        4 + // messages count
+        4 + // conversations count
+        4 + // peers count
+        1 + // enrollment flag
+        4 // provisioned peers count
     }
 
     /// Encode this database's snapshot bytes.
@@ -1130,6 +1257,44 @@ mod tests {
         // A buffer larger than the hard cap is rejected immediately.
         let oversized = vec![0u8; MAX_SNAPSHOT_BYTES + 1];
         assert!(Snapshot::decode(&oversized).is_err());
+    }
+
+    #[test]
+    fn snapshot_export_rejects_aggregate_oversize_before_allocation() {
+        let mut store = SqliteStore::open_in_memory().unwrap();
+        // Create a snapshot that would exceed MAX_SNAPSHOT_BYTES when encoded
+        // by inserting many messages with large bodies.
+        let large_body = "x".repeat(MAX_MESSAGE_BODY_BYTES);
+        let tx = store.conn.transaction().unwrap();
+        // First insert the conversation
+        tx.execute(
+            "INSERT INTO conversations (conv_id, conv_type, updated_at) VALUES (?1, 1, ?2)",
+            params![&[0x11u8; 16][..], 1000i64],
+        ).unwrap();
+        for i in 0..1000 {
+            let mut msg_id = [0u8; 16];
+            msg_id[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            msg_id[15] = 1;
+            tx.execute(
+                "INSERT INTO messages (msg_id, conv_id, sender_id, peer_id, body_text, attachment_path, status, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0, ?6)",
+                params![
+                    &msg_id[..],
+                    &[0x11u8; 16][..],
+                    &[0x22u8; 32][..],
+                    &[0x33u8; 32][..],
+                    &large_body,
+                    1000 + i as i64,
+                ],
+            ).unwrap();
+        }
+        tx.commit().unwrap();
+
+        // The export should fail with a size limit error, not OOM
+        let result = store.export_snapshot();
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("snapshot exceeds maximum size") || err.contains("too many messages"));
     }
 
     fn legacy_record(

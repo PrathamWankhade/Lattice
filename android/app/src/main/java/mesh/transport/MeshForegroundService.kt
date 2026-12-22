@@ -60,6 +60,7 @@ import mesh.transport.KeystoreHelper
 import mesh.ui.MeshDiagnosticActivity
 import mesh.ui.lattice.IdentityRestoreStage
 import mesh.ui.lattice.IdentityRestoreTracker
+import mesh.ui.lattice.JournalLoadResult
 import mesh.ui.lattice.LatticeBackup
 import mesh.ui.lattice.PrefsIdentityRestoreStorage
 import java.io.File
@@ -426,16 +427,29 @@ class MeshForegroundService : Service() {
         // An interrupted identity restore must never silently generate a new
         // replacement identity on startup. Stay bound for the recovery screen
         // and wait for explicit recovery-code retry or a verified continue.
-        val interruptedIdentity = runCatching {
-            IdentityRestoreTracker(PrefsIdentityRestoreStorage(this)).current()
-        }.getOrNull()
-        if (interruptedIdentity != null) {
-            Log.w(
-                TAG,
-                "Interrupted identity restore (${interruptedIdentity.stage.wire}); " +
-                    "deferring node startup for explicit recovery"
-            )
-            return
+        val identityLoadResult = IdentityRestoreTracker(PrefsIdentityRestoreStorage(this)).currentOrCorrupt()
+        when (identityLoadResult) {
+            is JournalLoadResult.Absent -> {
+                // No interrupted identity restore; proceed normally.
+            }
+            is JournalLoadResult.Valid -> {
+                val interruptedIdentity = identityLoadResult.value
+                Log.w(
+                    TAG,
+                    "Interrupted identity restore (${interruptedIdentity.stage.wire}); " +
+                        "deferring node startup for explicit recovery"
+                )
+                return
+            }
+            is JournalLoadResult.Corrupt -> {
+                Log.e(TAG, "Corrupted identity restore journal: ${identityLoadResult.reason}; refusing to start node")
+                stopSelf()
+                return
+            }
+            else -> {
+                // Exhaustiveness for sealed interface.
+                return
+            }
         }
 
         // Get or generate the database encryption key from Keystore.
@@ -2022,38 +2036,56 @@ class MeshForegroundService : Service() {
      */
     fun finishInterruptedIdentityRestore(): Boolean {
         val tracker = IdentityRestoreTracker(PrefsIdentityRestoreStorage(this))
-        val progress = runCatching { tracker.current() }.getOrNull() ?: return true
-        if (progress.stage != IdentityRestoreStage.RESTORED) {
-            Log.w(
-                TAG,
-                "Cannot auto-continue identity restore at stage ${progress.stage.wire}; " +
-                    "recovery code retry required"
-            )
-            return false
-        }
-        if (meshNode != null) return true
-        return try {
-            val keystore = KeystoreHelper.getInstance(this)
-            val dbKey = keystore.unwrapDbKey()
-                ?: throw IllegalStateException("Database key is missing after identity restore")
-            try {
-                meshNode = openNode(dbKey, allowGenerateFreshIdentity = false)
-            } finally {
-                dbKey.fill(0)
+        val loadResult = tracker.currentOrCorrupt()
+        return when (loadResult) {
+            is JournalLoadResult.Absent -> {
+                // No interrupted identity restore to resume.
+                true
             }
-            setupGattServer()
-            startAdvertising()
-            startScanning()
-            startBackgroundLoops()
-            restoreMessages()
-            refreshNodes()
-            publishProvisioningState()
-            true
-        } catch (t: Throwable) {
-            Log.e(TAG, "Could not resume restored identity without recovery code", t)
-            try { meshNode?.shutdown() } catch (_: Throwable) {}
-            meshNode = null
-            false
+            is JournalLoadResult.Corrupt -> {
+                Log.e(TAG, "Corrupted identity restore journal: ${loadResult.reason}; cannot auto-continue")
+                false
+            }
+            is JournalLoadResult.Valid -> {
+                val progress = loadResult.value
+                if (progress.stage != IdentityRestoreStage.RESTORED) {
+                    Log.w(
+                        TAG,
+                        "Cannot auto-continue identity restore at stage ${progress.stage.wire}; " +
+                            "recovery code retry required"
+                    )
+                    false
+                } else {
+                    if (meshNode != null) true
+                    else try {
+                        val keystore = KeystoreHelper.getInstance(this)
+                        val dbKey = keystore.unwrapDbKey()
+                            ?: throw IllegalStateException("Database key is missing after identity restore")
+                        try {
+                            meshNode = openNode(dbKey, allowGenerateFreshIdentity = false)
+                        } finally {
+                            dbKey.fill(0)
+                        }
+                        setupGattServer()
+                        startAdvertising()
+                        startScanning()
+                        startBackgroundLoops()
+                        restoreMessages()
+                        refreshNodes()
+                        publishProvisioningState()
+                        true
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Could not resume restored identity without recovery code", t)
+                        try { meshNode?.shutdown() } catch (_: Throwable) {}
+                        meshNode = null
+                        false
+                    }
+                }
+            }
+            else -> {
+                // Exhaustiveness for sealed interface.
+                false
+            }
         }
     }
 

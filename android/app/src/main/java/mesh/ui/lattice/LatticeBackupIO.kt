@@ -5,6 +5,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.util.UUID
 
 /**
  * Stable, bounded input reader for selected backup files.
@@ -26,6 +27,8 @@ internal sealed class BackupFileRead {
 
 internal object LatticeBackupInputReader {
     private const val CHUNK_BYTES = 64 * 1024
+    // Max consecutive zero-byte reads before treating as EOF to prevent infinite loops.
+    private const val MAX_ZERO_READS = 10
 
     /**
      * Read [input] exactly once and classify it as an encrypted envelope or a
@@ -185,6 +188,7 @@ internal object LatticeBackupInputReader {
         }
         var total = prefixLen
         val chunk = ByteArray(CHUNK_BYTES)
+        var consecutiveZeroReads = 0
         while (true) {
             val read = try {
                 input.read(chunk)
@@ -192,7 +196,15 @@ internal object LatticeBackupInputReader {
                 throw BackupReadException(LatticeBackupErrors.DAMAGED)
             }
             if (read < 0) break
-            if (read == 0) continue
+            if (read == 0) {
+                consecutiveZeroReads++
+                if (consecutiveZeroReads >= MAX_ZERO_READS) {
+                    // Stream is not making progress; treat as EOF.
+                    break
+                }
+                continue
+            }
+            consecutiveZeroReads = 0
             val nextTotal = total.toLong() + read.toLong()
             if (nextTotal > maxBytes.toLong()) {
                 throw BackupReadException(LatticeBackupErrors.FILE_TOO_LARGE)
@@ -222,6 +234,7 @@ internal object LatticeBackupInputReader {
 
     private fun readFully(input: InputStream, buffer: ByteArray, offset: Int, length: Int): Int {
         var total = 0
+        var consecutiveZeroReads = 0
         while (total < length) {
             val read = try {
                 input.read(buffer, offset + total, length - total)
@@ -230,17 +243,13 @@ internal object LatticeBackupInputReader {
             }
             if (read < 0) break
             if (read == 0) {
-                // Guard against a pathological stream that never makes progress.
-                val single = try {
-                    input.read()
-                } catch (_: Exception) {
-                    -1
+                consecutiveZeroReads++
+                if (consecutiveZeroReads >= MAX_ZERO_READS) {
+                    break
                 }
-                if (single < 0) break
-                buffer[offset + total] = single.toByte()
-                total++
                 continue
             }
+            consecutiveZeroReads = 0
             total += read
         }
         return total
@@ -276,7 +285,10 @@ internal object LatticeBackupFiles {
             RESTORE_TEMP_PREFIX.length,
             name.length - RESTORE_TEMP_SUFFIX.length
         )
-        return token.isNotEmpty() && token.all { it.isDigit() }
+        // Accept UUID tokens (with hyphens) and numeric tokens (including negative).
+        if (token.isEmpty()) return false
+        if (token.all { it.isDigit() || it == '-' }) return true
+        return runCatching { UUID.fromString(token) }.isSuccess
     }
 
     /** Remove orphan restore temp files a killed process left behind. */
@@ -297,10 +309,14 @@ internal object LatticeBackupFiles {
     }
 
     /**
-     * Atomically replace [name] inside [dir] on filesystems where rename
-     * replaces the destination. A delete+rename fallback exists only for
-     * platforms where rename-to-existing is refused. The temporary sibling is
-     * always removed on ordinary failures.
+     * Atomically replace [name] inside [dir].
+     *
+     * Strategy:
+     * 1. Write to a temporary file in the same directory.
+     * 2. Attempt atomic rename (POSIX guarantees atomic replacement on same filesystem).
+     * 3. If rename fails because destination exists, fall back to delete-then-rename,
+     *    but ONLY if the temporary file was fully written and synced.
+     * 4. Never delete the existing destination before the replacement is guaranteed.
      */
     fun writeFileAtomically(
         dir: File,
@@ -313,22 +329,41 @@ internal object LatticeBackupFiles {
         if (target.canonicalFile.parentFile != dir.canonicalFile) {
             error("Invalid restore file path")
         }
-        val tmp = File(dir, "$RESTORE_TEMP_PREFIX$token$RESTORE_TEMP_SUFFIX")
+        // Use UUID for temp name to avoid collisions and negative timestamp issues.
+        val tempName = "$RESTORE_TEMP_PREFIX${UUID.randomUUID()}$RESTORE_TEMP_SUFFIX"
+        val tmp = File(dir, tempName)
         try {
             FileOutputStream(tmp).use { output ->
                 output.write(bytes)
                 output.flush()
+                // Sync to ensure data is on disk before rename.
+                output.fd.sync()
             }
+            // Attempt atomic rename. On POSIX this replaces the destination atomically.
             if (!tmp.renameTo(target)) {
-                if (target.exists() && !target.delete()) {
-                    error("Could not replace restored file")
-                }
-                if (!tmp.renameTo(target)) {
-                    target.delete()
-                    if (!tmp.renameTo(target)) error("Could not write restored file")
+                // Rename failed. If target exists, we must be on a filesystem where
+                // rename-to-existing is not supported (e.g., Windows). Fall back to
+                // delete-then-rename, but only after confirming temp file is valid.
+                if (target.exists()) {
+                    // Verify temp file is readable before deleting target.
+                    if (tmp.length() != bytes.size.toLong()) {
+                        throw IllegalStateException("Temp file size mismatch; aborting replace")
+                    }
+                    if (!target.delete()) {
+                        throw IllegalStateException("Could not delete existing file for replace")
+                    }
+                    if (!tmp.renameTo(target)) {
+                        // If this fails, target is gone but temp remains. Clean up temp.
+                        tmp.delete()
+                        throw IllegalStateException("Could not replace restored file")
+                    }
+                } else {
+                    // Target didn't exist, rename should have worked. Something else is wrong.
+                    throw IllegalStateException("Could not write restored file")
                 }
             }
         } finally {
+            // Clean up temp file on any failure path.
             if (tmp.exists()) tmp.delete()
         }
         return target

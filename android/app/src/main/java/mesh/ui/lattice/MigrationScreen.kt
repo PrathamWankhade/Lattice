@@ -77,8 +77,13 @@ fun MigrationScreen(
     val restoreProgressTracker = remember(context) {
         RestoreProgressTracker(PrefsRestoreProgressStorage(context))
     }
+    // Load restore progress state: null for absent, throw for corrupt.
     var restoreProgress by remember {
-        mutableStateOf(restoreProgressTracker.current())
+        mutableStateOf(when (val result = restoreProgressTracker.currentOrCorrupt()) {
+            is JournalLoadResult.Absent -> null
+            is JournalLoadResult.Valid -> result.value
+            is JournalLoadResult.Corrupt -> throw IllegalStateException(result.reason)
+        })
     }
 
     fun markIdentityRestored(): Boolean {
@@ -525,7 +530,11 @@ fun MigrationScreen(
                                 haptics.doubleSoftTap()
                             },
                             onFailure = { error ->
-                                restoreProgress = restoreProgressTracker.current()
+                                restoreProgress = when (val result = restoreProgressTracker.currentOrCorrupt()) {
+                                    is JournalLoadResult.Absent -> null
+                                    is JournalLoadResult.Valid -> result.value
+                                    is JournalLoadResult.Corrupt -> throw IllegalStateException(result.reason)
+                                }
                                 backupError = error.message ?: "Restore failed"
                             }
                         )

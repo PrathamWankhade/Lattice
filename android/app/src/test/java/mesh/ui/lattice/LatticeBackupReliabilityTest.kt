@@ -479,9 +479,9 @@ class LatticeBackupReliabilityTest {
                 applyMetadata = {}
             )
         }
-        assertEquals(RestoreProgressStage.SNAPSHOT_PENDING, storage.progress?.stage)
+        assertEquals(RestoreProgressStage.SNAPSHOT_PENDING, storage.getProgressForTest()?.stage)
         assertEquals(RestoreProgressStage.SNAPSHOT_PENDING, RestoreProgressTracker(storage).current()?.stage)
-        assertFalse(storage.progress!!.legacy)
+        assertFalse(storage.getProgressForTest()!!.legacy)
 
         // Process death after snapshot import committed, before metadata stage.
         runCatching {
@@ -497,7 +497,7 @@ class LatticeBackupReliabilityTest {
                 applyMetadata = {}
             )
         }
-        assertEquals(RestoreProgressStage.SNAPSHOT_COMMITTED, storage.progress?.stage)
+        assertEquals(RestoreProgressStage.SNAPSHOT_COMMITTED, storage.getProgressForTest()?.stage)
         assertEquals(RestoreProgressStage.SNAPSHOT_COMMITTED, RestoreProgressTracker(storage).current()?.stage)
 
         // Process death while metadata is being applied.
@@ -514,7 +514,7 @@ class LatticeBackupReliabilityTest {
                 applyMetadata = { throw SimulatedProcessDeath() }
             )
         }
-        assertEquals(RestoreProgressStage.METADATA_APPLYING, storage.progress?.stage)
+        assertEquals(RestoreProgressStage.METADATA_APPLYING, storage.getProgressForTest()?.stage)
         assertEquals(RestoreProgressStage.METADATA_APPLYING, RestoreProgressTracker(storage).current()?.stage)
     }
 
@@ -526,7 +526,7 @@ class LatticeBackupReliabilityTest {
             RestoreProgressTracker(storage).begin(legacy = false)
         }.exceptionOrNull()
         assertEquals("Could not record restore progress", beginError?.message)
-        assertNull(storage.progress)
+        assertNull(storage.getProgressForTest())
 
         storage.failSave = false
         val state = SmallRestoreFixture(this)
@@ -545,7 +545,7 @@ class LatticeBackupReliabilityTest {
             )
         }.let { /* run with clear success first */ }
         assertTrue(metadataApplied)
-        assertNull(storage.progress)
+        assertNull(storage.getProgressForTest())
 
         // Re-run with a failing clear: metadata applied, but completion throws
         // and the durable marker remains so the UI never reports full completion.
@@ -622,7 +622,7 @@ class LatticeBackupReliabilityTest {
         assertEquals(2, importCalls)
         assertEquals(2, applyAttempts)
         assertEquals(1, importedSnapshots.size) // no duplicate snapshot rows
-        assertNull(storage.progress)
+        assertNull(storage.getProgressForTest())
         assertEquals(1, storage.clears)
     }
 
@@ -643,7 +643,11 @@ class LatticeBackupReliabilityTest {
 
     @Test
     fun tempFileCleanupRemovesOnlyOrphanRestoreTempsAndAtomicWriteReplacesFile() {
+        // Test isRestoreTempName with numeric tokens (legacy), UUID tokens, and negative numeric.
         assertTrue(LatticeBackupFiles.isRestoreTempName(".restore-123.tmp"))
+        assertTrue(LatticeBackupFiles.isRestoreTempName(".restore--456.tmp"))
+        // UUID format (what writeFileAtomically now generates)
+        assertTrue(LatticeBackupFiles.isRestoreTempName(".restore-550e8400-e29b-41d4-a716-446655440000.tmp"))
         assertFalse(LatticeBackupFiles.isRestoreTempName(".restore-abc.tmp"))
         assertFalse(LatticeBackupFiles.isRestoreTempName(".restore-123.tmp.bak"))
         assertFalse(LatticeBackupFiles.isRestoreTempName("restore-123.tmp"))
@@ -652,8 +656,10 @@ class LatticeBackupReliabilityTest {
         val media = java.io.File(root, "chat_media").apply { mkdirs() }
         val avatar = java.io.File(root, "peer_avatars").apply { mkdirs() }
         val normal = java.io.File(media, "keep.jpg").apply { writeBytes(byteArrayOf(1)) }
+        // Use numeric tokens for orphan files (legacy format that cleanup should recognize)
         val orphan1 = java.io.File(media, ".restore-123.tmp").apply { writeBytes(byteArrayOf(2)) }
         val orphan2 = java.io.File(avatar, ".restore-456.tmp").apply { writeBytes(byteArrayOf(3)) }
+        // Non-digit token should not be cleaned up
         val nonTemp = java.io.File(media, ".restore-notdigits.tmp").apply { writeBytes(byteArrayOf(4)) }
 
         val removed = LatticeBackupFiles.cleanupRestoreTemps(
@@ -667,14 +673,17 @@ class LatticeBackupReliabilityTest {
         assertFalse(orphan2.exists())
 
         // Atomic individual replacement is repeatable and leaves no temp file.
+        // The token parameter is now ignored (UUID is used internally).
         val bytes1 = byteArrayOf(1, 2, 3)
         val bytes2 = byteArrayOf(4, 5, 6, 7)
-        val written1 = LatticeBackupFiles.writeFileAtomically(media, "target.jpg", bytes1, token = 77L)
+        val written1 = LatticeBackupFiles.writeFileAtomically(media, "target.jpg", bytes1)
         assertArrayEquals(bytes1, written1.readBytes())
-        val written2 = LatticeBackupFiles.writeFileAtomically(media, "target.jpg", bytes2, token = 78L)
+        val written2 = LatticeBackupFiles.writeFileAtomically(media, "target.jpg", bytes2)
         assertArrayEquals(bytes2, written2.readBytes())
-        assertFalse(java.io.File(media, ".restore-77.tmp").exists())
-        assertFalse(java.io.File(media, ".restore-78.tmp").exists())
+        // No temp files should remain after atomic writes.
+        val mediaFiles = media.listFiles() ?: emptyArray()
+        val tempFiles = mediaFiles.filter { LatticeBackupFiles.isRestoreTempName(it.name) }
+        assertTrue("Temp files remain after atomic write: ${tempFiles.map { it.name }}", tempFiles.isEmpty())
 
         val traversal = runCatching {
             LatticeBackupFiles.writeFileAtomically(media, "../escape.jpg", bytes1)
@@ -717,7 +726,7 @@ class LatticeBackupReliabilityTest {
         assertTrue(runCatching {
             IdentityRestoreTracker(storage).markWiping()
         }.isFailure)
-        assertEquals(IdentityRestoreStage.RESTORED, storage.progress?.stage)
+        assertEquals(IdentityRestoreStage.RESTORED, storage.getProgressForTest()?.stage)
 
         assertTrue(IdentityRestoreTracker(storage).clear())
         assertNull(IdentityRestoreTracker(storage).current())
@@ -733,14 +742,14 @@ class LatticeBackupReliabilityTest {
             profileOnboarded = false,
             markMigrationIdentityRestored = {
                 markerWrites++
-                stageDuringMarker = storage.progress?.stage
+                stageDuringMarker = storage.getProgressForTest()?.stage
                 true
             }
         )
         assertTrue(completed)
         assertEquals(1, markerWrites)
         assertEquals(IdentityRestoreStage.RESTORED, stageDuringMarker)
-        assertNull(storage.progress)
+        assertNull(storage.getProgressForTest())
         assertEquals(1, storage.clears)
 
         // Marker persistence failure must leave the durable RESTORED marker.
@@ -811,7 +820,7 @@ class LatticeBackupReliabilityTest {
             )
         )
         assertTrue(markerPersisted)
-        assertNull(storage.progress)
+        assertNull(storage.getProgressForTest())
 
         // Crash after marker write but before journal clear: journal still
         // RESTORED and migration marker is already true; next completion is
@@ -872,7 +881,11 @@ class LatticeBackupReliabilityTest {
         var failSave = false
         var failClear = false
 
-        override fun load(): RestoreProgress? = progress
+        override fun load(): JournalLoadResult<RestoreProgress> {
+            val p = progress
+            return if (p != null) JournalLoadResult.Valid(p)
+            else JournalLoadResult.Absent()
+        }
 
         override fun save(progress: RestoreProgress): Boolean {
             saves++
@@ -887,6 +900,9 @@ class LatticeBackupReliabilityTest {
             progress = null
             return true
         }
+
+        // Test helper to get raw progress value
+        fun getProgressForTest(): RestoreProgress? = progress
     }
 
     private class FakeIdentityStorage(
@@ -896,7 +912,11 @@ class LatticeBackupReliabilityTest {
         var failSave = false
         var failClear = false
 
-        override fun load(): IdentityRestoreProgress? = progress
+        override fun load(): JournalLoadResult<IdentityRestoreProgress> {
+            val p = progress
+            return if (p != null) JournalLoadResult.Valid(p)
+            else JournalLoadResult.Absent()
+        }
 
         override fun save(progress: IdentityRestoreProgress): Boolean {
             if (failSave) return false
@@ -910,6 +930,9 @@ class LatticeBackupReliabilityTest {
             progress = null
             return true
         }
+
+        // Test helper to get raw progress value
+        fun getProgressForTest(): IdentityRestoreProgress? = progress
     }
 
     private class SimulatedProcessDeath : Error("simulated process death")
@@ -937,7 +960,7 @@ class LatticeBackupReliabilityTest {
     ) {
         assertEquals(0, storage.saves)
         assertEquals(0, storage.clears)
-        assertNull(storage.progress)
+        assertNull(storage.getProgressForTest())
         assertEquals(0, importCalls)
         assertEquals(0, applyCalls)
         assertEquals(0, cleanupCalls)

@@ -398,11 +398,12 @@ fun LatticeApp(
     val restoreProgressTracker = remember(context) {
         RestoreProgressTracker(PrefsRestoreProgressStorage(context))
     }
+    // Load recovery state, handling absent/valid/corrupt journals explicitly.
     var identityRecovery by remember {
-        mutableStateOf(if (demo) null else identityRestoreTracker.current())
+        mutableStateOf(if (demo) null else loadIdentityRestoreOrNull(context))
     }
     var restoreRecovery by remember {
-        mutableStateOf(if (demo) null else restoreProgressTracker.current())
+        mutableStateOf(if (demo) null else loadRestoreProgressOrNull(context))
     }
     // Resume the clean-break migration after process death: if identity restore
     // already completed, reopen on the backup-restore step instead of ordinary
@@ -431,7 +432,7 @@ fun LatticeApp(
             profileOnboarded = onboarded,
             markMigrationIdentityRestored = { markMigrationIdentityRestored(context) }
         )
-        identityRecovery = identityRestoreTracker.current()
+        identityRecovery = loadIdentityRestoreOrNull(context)
         profile = profileStore.load()
         if (!onboarded && migrationIdentityRestored(context)) {
             showMigration = true
@@ -442,7 +443,7 @@ fun LatticeApp(
     fun finishOnboarding(saved: LatticeProfile) {
         profile = saved
         clearMigrationIdentityRestored(context)
-        restoreRecovery = restoreProgressTracker.current()
+        restoreRecovery = loadRestoreProgressOrNull(context)
         if (!demo) {
             service?.broadcastProfile(
                 saved.displayName,
@@ -480,7 +481,7 @@ fun LatticeApp(
                 if (ok) {
                     finishIdentityRestoreBookkeeping()
                 } else {
-                    identityRecovery = identityRestoreTracker.current()
+                    identityRecovery = loadIdentityRestoreOrNull(context)
                 }
                 ok
             },
@@ -490,7 +491,7 @@ fun LatticeApp(
                     finishIdentityRestoreBookkeeping()
                     bumpPeerAvatars()
                 } else {
-                    identityRecovery = identityRestoreTracker.current()
+                    identityRecovery = loadIdentityRestoreOrNull(context)
                 }
                 ok
             }
@@ -643,7 +644,7 @@ fun LatticeApp(
                     }
                 },
                 onFailure = { error ->
-                    restoreRecovery = restoreProgressTracker.current()
+                    restoreRecovery = loadRestoreProgressOrNull(context)
                     notice = "RESTORE FAILED • ${error.message.orEmpty()}"
                 }
             )
@@ -2124,7 +2125,7 @@ fun LatticeApp(
                                 refreshThreadMeta()
                                 service?.reloadMessages()
                                 bumpPeerAvatars()
-                                restoreRecovery = restoreProgressTracker.current()
+                                restoreRecovery = loadRestoreProgressOrNull(context)
                                 restoreError = error.message
                                     ?.takeIf(String::isNotBlank)
                                     ?: "Restore failed"
