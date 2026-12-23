@@ -1111,7 +1111,7 @@ class LatticeBackupReliabilityTest {
         assertEquals(0, prefs.removes)
 
         assertEquals(
-            RecoveryStartupDecision.AWAIT_RECOVERY,
+            RecoveryStartupDecision.PROCEED,
             restoreProgressStartupDecision(
                 JournalLoadOutcome.Valid(
                     RestoreProgress(
@@ -1125,6 +1125,280 @@ class LatticeBackupReliabilityTest {
         assertEquals(
             RecoveryStartupDecision.PROCEED,
             restoreProgressStartupDecision(JournalLoadOutcome.Absent())
+        )
+    }
+
+    // ---------------------------------------------------------------------
+    // Final metadata recovery service gate
+    // ---------------------------------------------------------------------
+
+    @Test
+    fun corruptMetadataJournalBlocksServiceStartupWithoutSideEffectsOrMutation() {
+        val corruptMetadata = "{\"version\":1,\"stage\":\"unknown_stage\",\"updatedAtMs\":1}"
+        val metadataPrefs = FakeJournalPreferences(rawValue = corruptMetadata)
+        val identityPrefs = FakeJournalPreferences(present = false)
+        val recorder = StartupSideEffectRecorder()
+        val deps = recorder.deps(
+            loadIdentity = {
+                IdentityRestoreTracker(PrefsIdentityRestoreStorage(identityPrefs))
+                    .currentOrCorrupt()
+            },
+            loadRestore = {
+                loadRestoreProgress(PrefsRestoreProgressStorage(metadataPrefs))
+            }
+        )
+
+        repeat(3) {
+            assertEquals(
+                MeshServiceStartupOutcome.BLOCKED_CORRUPT_METADATA,
+                runMeshServiceStartup(deps)
+            )
+        }
+
+        assertEquals(3, recorder.stopped)
+        assertEquals(3, recorder.corruptMetadataReasons.size)
+        assertTrue(recorder.corruptMetadataReasons.all { it.isNotBlank() })
+        assertEquals(0, recorder.dbKeyInitializations)
+        assertEquals(0, recorder.openNodeCalls)
+        assertEquals(0, recorder.gattCalls)
+        assertEquals(0, recorder.advertiseCalls)
+        assertEquals(0, recorder.scanCalls)
+        assertEquals(0, recorder.backgroundLoopCalls)
+        assertEquals(0, recorder.restoreMessagesCalls)
+        assertEquals(0, recorder.refreshNodesCalls)
+        assertEquals(listOf("stop", "stop", "stop"), recorder.events)
+        assertEquals(0, identityPrefs.writes)
+        assertEquals(0, identityPrefs.removes)
+        assertEquals(0, metadataPrefs.writes)
+        assertEquals(0, metadataPrefs.removes)
+        assertEquals(corruptMetadata, metadataPrefs.rawValue)
+        assertTrue(metadataPrefs.present)
+    }
+
+    @Test
+    fun bothCorruptJournalsBlockStartupAndPreserveBoth() {
+        val corruptIdentity = "   "
+        val corruptMetadata = 42
+        val identityPrefs = FakeJournalPreferences(rawValue = corruptIdentity)
+        val metadataPrefs = FakeJournalPreferences(rawValue = corruptMetadata)
+        val recorder = StartupSideEffectRecorder()
+        val deps = recorder.deps(
+            loadIdentity = {
+                IdentityRestoreTracker(PrefsIdentityRestoreStorage(identityPrefs))
+                    .currentOrCorrupt()
+            },
+            loadRestore = {
+                loadRestoreProgress(PrefsRestoreProgressStorage(metadataPrefs))
+            }
+        )
+
+        repeat(2) {
+            assertEquals(
+                MeshServiceStartupOutcome.BLOCKED_CORRUPT_IDENTITY,
+                runMeshServiceStartup(deps)
+            )
+        }
+
+        assertEquals(2, recorder.stopped)
+        assertEquals(2, recorder.corruptIdentityReasons.size)
+        assertTrue(recorder.corruptIdentityReasons.all { it.isNotBlank() })
+        assertEquals(0, recorder.dbKeyInitializations)
+        assertEquals(0, recorder.openNodeCalls)
+        assertEquals(0, recorder.gattCalls)
+        assertEquals(0, recorder.advertiseCalls)
+        assertEquals(0, recorder.scanCalls)
+        assertEquals(0, recorder.backgroundLoopCalls)
+        assertEquals(0, identityPrefs.writes)
+        assertEquals(0, identityPrefs.removes)
+        assertEquals(0, metadataPrefs.writes)
+        assertEquals(0, metadataPrefs.removes)
+        assertEquals(corruptIdentity, identityPrefs.rawValue)
+        assertEquals(corruptMetadata, metadataPrefs.rawValue)
+    }
+
+    @Test
+    fun absentMetadataJournalAllowsNormalStartupWhenIdentityAbsent() {
+        val identityPrefs = FakeJournalPreferences(present = false)
+        val metadataPrefs = FakeJournalPreferences(present = false)
+        val recorder = StartupSideEffectRecorder()
+        val deps = recorder.deps(
+            loadIdentity = {
+                IdentityRestoreTracker(PrefsIdentityRestoreStorage(identityPrefs))
+                    .currentOrCorrupt()
+            },
+            loadRestore = {
+                loadRestoreProgress(PrefsRestoreProgressStorage(metadataPrefs))
+            }
+        )
+
+        assertEquals(MeshServiceStartupOutcome.STARTED, runMeshServiceStartup(deps))
+        assertEquals(0, recorder.stopped)
+        assertEquals(1, recorder.dbKeyInitializations)
+        assertEquals(1, recorder.openNodeCalls)
+        assertEquals(1, recorder.gattCalls)
+        assertEquals(1, recorder.advertiseCalls)
+        assertEquals(1, recorder.scanCalls)
+        assertEquals(1, recorder.backgroundLoopCalls)
+        assertEquals(1, recorder.restoreMessagesCalls)
+        assertEquals(1, recorder.refreshNodesCalls)
+        assertEquals(
+            listOf(
+                "dbKey",
+                "openNode",
+                "gatt",
+                "advertise",
+                "scan",
+                "loops",
+                "restore",
+                "refresh"
+            ),
+            recorder.events
+        )
+        assertTrue(recorder.dbKeys.single().all { it == 0.toByte() })
+        assertEquals(0, identityPrefs.writes + identityPrefs.removes)
+        assertEquals(0, metadataPrefs.writes + metadataPrefs.removes)
+    }
+
+    @Test
+    fun validIdentityJournalKeepsAwaitRecoveryBehavior() {
+        val identityProgress = IdentityRestoreProgress(
+            IdentityRestoreStage.WIPING,
+            updatedAtMs = 12L
+        )
+        val identityRaw = IdentityRestoreCodec.encode(identityProgress)
+        val identityPrefs = FakeJournalPreferences(rawValue = identityRaw)
+        val metadataPrefs = FakeJournalPreferences(present = false)
+        val recorder = StartupSideEffectRecorder()
+        val deps = recorder.deps(
+            loadIdentity = {
+                IdentityRestoreTracker(PrefsIdentityRestoreStorage(identityPrefs))
+                    .currentOrCorrupt()
+            },
+            loadRestore = {
+                loadRestoreProgress(PrefsRestoreProgressStorage(metadataPrefs))
+            }
+        )
+
+        assertEquals(
+            MeshServiceStartupOutcome.AWAITING_IDENTITY_RECOVERY,
+            runMeshServiceStartup(deps)
+        )
+        assertEquals(identityProgress, recorder.identityRecoveryProgress)
+        assertEquals(0, recorder.stopped)
+        assertEquals(0, recorder.dbKeyInitializations)
+        assertEquals(0, recorder.openNodeCalls)
+        assertEquals(0, recorder.gattCalls)
+        assertEquals(0, recorder.advertiseCalls)
+        assertEquals(0, recorder.scanCalls)
+        assertEquals(0, recorder.backgroundLoopCalls)
+        assertEquals(0, identityPrefs.writes + identityPrefs.removes)
+        assertEquals(0, metadataPrefs.writes + metadataPrefs.removes)
+        assertEquals(identityRaw, identityPrefs.rawValue)
+
+        // Valid identity recovery still takes precedence when metadata is
+        // corrupt: no node starts and neither journal is mutated.
+        val corruptMetadata = "not-json"
+        val corruptMetadataPrefs = FakeJournalPreferences(rawValue = corruptMetadata)
+        val secondRecorder = StartupSideEffectRecorder()
+        val secondDeps = secondRecorder.deps(
+            loadIdentity = {
+                IdentityRestoreTracker(PrefsIdentityRestoreStorage(identityPrefs))
+                    .currentOrCorrupt()
+            },
+            loadRestore = {
+                loadRestoreProgress(PrefsRestoreProgressStorage(corruptMetadataPrefs))
+            }
+        )
+        assertEquals(
+            MeshServiceStartupOutcome.AWAITING_IDENTITY_RECOVERY,
+            runMeshServiceStartup(secondDeps)
+        )
+        assertEquals(0, secondRecorder.stopped)
+        assertEquals(0, secondRecorder.dbKeyInitializations)
+        assertEquals(0, secondRecorder.openNodeCalls)
+        assertEquals(0, secondRecorder.gattCalls)
+        assertEquals(0, secondRecorder.advertiseCalls)
+        assertEquals(0, secondRecorder.scanCalls)
+        assertEquals(0, secondRecorder.backgroundLoopCalls)
+        assertEquals(0, corruptMetadataPrefs.writes + corruptMetadataPrefs.removes)
+        assertEquals(corruptMetadata, corruptMetadataPrefs.rawValue)
+    }
+
+    @Test
+    fun validMetadataJournalAllowsStartupForIncompleteRestoreRetry() {
+        val validProgress = RestoreProgress(
+            RestoreProgressStage.SNAPSHOT_COMMITTED,
+            legacy = false,
+            updatedAtMs = 5L
+        )
+        val metadataRaw = RestoreProgressCodec.encode(validProgress)
+        val identityPrefs = FakeJournalPreferences(present = false)
+        val metadataPrefs = FakeJournalPreferences(rawValue = metadataRaw)
+        val recorder = StartupSideEffectRecorder()
+        val deps = recorder.deps(
+            loadIdentity = {
+                IdentityRestoreTracker(PrefsIdentityRestoreStorage(identityPrefs))
+                    .currentOrCorrupt()
+            },
+            loadRestore = {
+                loadRestoreProgress(PrefsRestoreProgressStorage(metadataPrefs))
+            }
+        )
+
+        assertEquals(MeshServiceStartupOutcome.STARTED, runMeshServiceStartup(deps))
+        assertEquals(1, recorder.dbKeyInitializations)
+        assertEquals(1, recorder.openNodeCalls)
+        assertEquals(1, recorder.gattCalls)
+        assertEquals(1, recorder.backgroundLoopCalls)
+        assertEquals(0, recorder.stopped)
+        assertEquals(0, metadataPrefs.writes + metadataPrefs.removes)
+        assertEquals(metadataRaw, metadataPrefs.rawValue)
+    }
+
+    @Test
+    fun serviceStartupDecisionCoversAllJournalStatesAndPrecedence() {
+        val absentIdentity = JournalLoadResult.Absent<IdentityRestoreProgress>()
+        val validIdentity = JournalLoadResult.Valid(
+            IdentityRestoreProgress(IdentityRestoreStage.REBUILDING, 1L)
+        )
+        val corruptIdentity = JournalLoadResult.Corrupt("bad identity")
+        val absentMetadata = JournalLoadOutcome.Absent<RestoreProgress>()
+        val validMetadata = JournalLoadOutcome.Valid(
+            RestoreProgress(RestoreProgressStage.METADATA_APPLYING, true, 2L)
+        )
+        val corruptMetadata = JournalLoadOutcome.Corrupt("bad metadata")
+
+        assertEquals(
+            MeshServiceStartupDecision.BLOCK_CORRUPT_IDENTITY,
+            meshServiceStartupDecision(corruptIdentity, corruptMetadata)
+        )
+        assertEquals(
+            MeshServiceStartupDecision.BLOCK_CORRUPT_IDENTITY,
+            meshServiceStartupDecision(corruptIdentity, absentMetadata)
+        )
+        assertEquals(
+            MeshServiceStartupDecision.AWAIT_IDENTITY_RECOVERY,
+            meshServiceStartupDecision(validIdentity, corruptMetadata)
+        )
+        assertEquals(
+            MeshServiceStartupDecision.AWAIT_IDENTITY_RECOVERY,
+            meshServiceStartupDecision(validIdentity, validMetadata)
+        )
+        assertEquals(
+            MeshServiceStartupDecision.AWAIT_IDENTITY_RECOVERY,
+            meshServiceStartupDecision(validIdentity, absentMetadata)
+        )
+        assertEquals(
+            MeshServiceStartupDecision.BLOCK_CORRUPT_METADATA,
+            meshServiceStartupDecision(absentIdentity, corruptMetadata)
+        )
+        assertEquals(
+            MeshServiceStartupDecision.PROCEED,
+            meshServiceStartupDecision(absentIdentity, absentMetadata)
+        )
+        assertEquals(
+            MeshServiceStartupDecision.PROCEED,
+            meshServiceStartupDecision(absentIdentity, validMetadata)
         )
     }
 
@@ -1549,6 +1823,76 @@ class LatticeBackupReliabilityTest {
             present = false
             return true
         }
+    }
+
+    private class StartupSideEffectRecorder {
+        val events = mutableListOf<String>()
+        val dbKeys = mutableListOf<ByteArray>()
+        val corruptIdentityReasons = mutableListOf<String>()
+        val corruptMetadataReasons = mutableListOf<String>()
+        var stopped = 0
+        var dbKeyInitializations = 0
+        var openNodeCalls = 0
+        var gattCalls = 0
+        var advertiseCalls = 0
+        var scanCalls = 0
+        var backgroundLoopCalls = 0
+        var restoreMessagesCalls = 0
+        var refreshNodesCalls = 0
+        var identityRecoveryProgress: IdentityRestoreProgress? = null
+
+        fun deps(
+            loadIdentity: () -> JournalLoadResult<IdentityRestoreProgress>,
+            loadRestore: () -> JournalLoadOutcome<RestoreProgress>,
+            dbKey: ByteArray = byteArrayOf(1, 2, 3, 4)
+        ) = MeshServiceStartupDeps(
+            loadIdentityJournal = loadIdentity,
+            loadRestoreProgressJournal = loadRestore,
+            initializeDatabaseKey = {
+                dbKeyInitializations++
+                events += "dbKey"
+                dbKey
+            },
+            openNode = { key ->
+                openNodeCalls++
+                events += "openNode"
+                dbKeys += key
+            },
+            onIdentityRecoveryRequired = {
+                identityRecoveryProgress = it
+                events += "await"
+            },
+            onCorruptIdentityJournal = { corruptIdentityReasons += it },
+            onCorruptRestoreProgressJournal = { corruptMetadataReasons += it },
+            stopService = {
+                stopped++
+                events += "stop"
+            },
+            setupGattServer = {
+                gattCalls++
+                events += "gatt"
+            },
+            startAdvertising = {
+                advertiseCalls++
+                events += "advertise"
+            },
+            startScanning = {
+                scanCalls++
+                events += "scan"
+            },
+            startBackgroundLoops = {
+                backgroundLoopCalls++
+                events += "loops"
+            },
+            restoreMessages = {
+                restoreMessagesCalls++
+                events += "restore"
+            },
+            refreshNodes = {
+                refreshNodesCalls++
+                events += "refresh"
+            }
+        )
     }
 
     private class TestAtomicWriteOps(

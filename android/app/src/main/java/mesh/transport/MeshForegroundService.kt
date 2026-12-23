@@ -62,9 +62,12 @@ import mesh.ui.lattice.IdentityRestoreStage
 import mesh.ui.lattice.IdentityRestoreTracker
 import mesh.ui.lattice.JournalLoadResult
 import mesh.ui.lattice.LatticeBackup
+import mesh.ui.lattice.MeshServiceStartupDeps
+import mesh.ui.lattice.MeshServiceStartupOutcome
 import mesh.ui.lattice.PrefsIdentityRestoreStorage
-import mesh.ui.lattice.RecoveryStartupDecision
-import mesh.ui.lattice.identityRestoreStartupDecision
+import mesh.ui.lattice.PrefsRestoreProgressStorage
+import mesh.ui.lattice.loadRestoreProgress
+import mesh.ui.lattice.runMeshServiceStartup
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -429,49 +432,59 @@ class MeshForegroundService : Service() {
         // An interrupted identity restore must never silently generate a new
         // replacement identity on startup. Stay bound for the recovery screen
         // and wait for explicit recovery-code retry or a verified continue.
-        val identityLoadResult = IdentityRestoreTracker(PrefsIdentityRestoreStorage(this)).currentOrCorrupt()
-        when (identityRestoreStartupDecision(identityLoadResult)) {
-            RecoveryStartupDecision.PROCEED -> {
-                // No interrupted identity restore; proceed normally.
-            }
-            RecoveryStartupDecision.AWAIT_RECOVERY -> {
-                val interruptedIdentity = (identityLoadResult as JournalLoadResult.Valid).value
-                Log.w(
-                    TAG,
-                    "Interrupted identity restore (${interruptedIdentity.stage.wire}); " +
-                        "deferring node startup for explicit recovery"
-                )
-                return
-            }
-            RecoveryStartupDecision.BLOCK_CORRUPT -> {
-                val reason = (identityLoadResult as JournalLoadResult.Corrupt).reason
-                Log.e(TAG, "Corrupted identity restore journal: $reason; refusing to start node")
-                stopSelf()
-                return
-            }
-        }
-
-        // Get or generate the database encryption key from Keystore.
-        val keystore = KeystoreHelper.getInstance(this)
-        val dbKey = keystore.unwrapDbKey() ?: keystore.generateAndWrapDbKey().also { Log.i(TAG, "Generated new database encryption key") }
-
-        meshNode = try {
-            openNode(dbKey)
-        } catch (t: Throwable) {
-            Log.e(TAG, "Failed to initialize native MeshNode", t)
-            stopSelf()
-            return
-        } finally {
-            dbKey.fill(0)
-        }
-
-        setupGattServer()
-        startAdvertising()
-        startScanning()
-        startBackgroundLoops()
-
-        restoreMessages()
-        refreshNodes()
+        // A corrupt metadata restore-progress journal must likewise block
+        // before database-key initialization, node open, BLE setup, scanning,
+        // advertising, or background mesh loops.
+        val startupOutcome = runMeshServiceStartup(
+            MeshServiceStartupDeps(
+                loadIdentityJournal = {
+                    IdentityRestoreTracker(PrefsIdentityRestoreStorage(this))
+                        .currentOrCorrupt()
+                },
+                loadRestoreProgressJournal = {
+                    loadRestoreProgress(PrefsRestoreProgressStorage(this))
+                },
+                initializeDatabaseKey = {
+                    val keystore = KeystoreHelper.getInstance(this)
+                    keystore.unwrapDbKey() ?: keystore.generateAndWrapDbKey().also {
+                        Log.i(TAG, "Generated new database encryption key")
+                    }
+                },
+                openNode = { dbKey ->
+                    meshNode = this@MeshForegroundService.openNode(dbKey)
+                },
+                onIdentityRecoveryRequired = { interruptedIdentity ->
+                    Log.w(
+                        TAG,
+                        "Interrupted identity restore (${interruptedIdentity.stage.wire}); " +
+                            "deferring node startup for explicit recovery"
+                    )
+                },
+                onCorruptIdentityJournal = { reason ->
+                    Log.e(
+                        TAG,
+                        "Corrupted identity restore journal: $reason; refusing to start node"
+                    )
+                },
+                onCorruptRestoreProgressJournal = { reason ->
+                    Log.e(
+                        TAG,
+                        "Corrupted restore progress journal: $reason; refusing to start node"
+                    )
+                },
+                onOpenNodeFailed = { t ->
+                    Log.e(TAG, "Failed to initialize native MeshNode", t)
+                },
+                stopService = { stopSelf() },
+                setupGattServer = ::setupGattServer,
+                startAdvertising = ::startAdvertising,
+                startScanning = ::startScanning,
+                startBackgroundLoops = ::startBackgroundLoops,
+                restoreMessages = ::restoreMessages,
+                refreshNodes = ::refreshNodes
+            )
+        )
+        if (startupOutcome != MeshServiceStartupOutcome.STARTED) return
         Log.d(TAG, "MeshForegroundService created, nickname=$localNickname")
     }
 

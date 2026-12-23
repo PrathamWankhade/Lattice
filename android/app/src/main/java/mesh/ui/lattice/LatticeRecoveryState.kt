@@ -407,12 +407,17 @@ internal fun identityRestoreStartupDecision(
     is JournalLoadResult.Corrupt -> RecoveryStartupDecision.BLOCK_CORRUPT
 }
 
-/** Pure startup gate for an already-mapped restore-progress outcome. */
+/**
+ * Pure startup gate for the metadata restore-progress journal. A valid
+ * interrupted restore is allowed to proceed: the foreground node must stay
+ * available so the UI's retry flow can open the backup and finish applying
+ * metadata. Only a corrupt journal blocks startup.
+ */
 internal fun restoreProgressStartupDecision(
     outcome: JournalLoadOutcome<RestoreProgress>
 ): RecoveryStartupDecision = when (outcome) {
     is JournalLoadOutcome.Absent -> RecoveryStartupDecision.PROCEED
-    is JournalLoadOutcome.Valid -> RecoveryStartupDecision.AWAIT_RECOVERY
+    is JournalLoadOutcome.Valid -> RecoveryStartupDecision.PROCEED
     is JournalLoadOutcome.Corrupt -> RecoveryStartupDecision.BLOCK_CORRUPT
 }
 
@@ -443,3 +448,117 @@ internal fun loadIdentityRestore(context: Context): JournalLoadOutcome<IdentityR
 /** Loads restore progress, returning outcome for all three states. */
 internal fun loadRestoreProgress(context: Context): JournalLoadOutcome<RestoreProgress> =
     loadRestoreProgress(PrefsRestoreProgressStorage(context))
+
+/**
+ * Combined startup decision for [mesh.transport.MeshForegroundService].
+ *
+ * Precedence is deliberate:
+ * 1. A corrupt identity journal blocks before identity or node initialization.
+ * 2. A valid identity journal preserves the existing interrupted-identity
+ *    recovery flow, even when the metadata journal is also corrupt; both
+ *    states are left untouched and the node is not started here.
+ * 3. With no identity journal, a corrupt metadata journal blocks before the
+ *    database key, node, BLE setup, or background loops.
+ * 4. Absent/valid metadata journals proceed so incomplete-restore retry can
+ *    use the local node.
+ */
+internal enum class MeshServiceStartupDecision {
+    PROCEED,
+    AWAIT_IDENTITY_RECOVERY,
+    BLOCK_CORRUPT_IDENTITY,
+    BLOCK_CORRUPT_METADATA
+}
+
+internal fun meshServiceStartupDecision(
+    identity: JournalLoadResult<IdentityRestoreProgress>,
+    restoreProgress: JournalLoadOutcome<RestoreProgress>
+): MeshServiceStartupDecision = when (identity) {
+    is JournalLoadResult.Corrupt -> MeshServiceStartupDecision.BLOCK_CORRUPT_IDENTITY
+    is JournalLoadResult.Valid -> MeshServiceStartupDecision.AWAIT_IDENTITY_RECOVERY
+    is JournalLoadResult.Absent -> if (restoreProgress is JournalLoadOutcome.Corrupt) {
+        MeshServiceStartupDecision.BLOCK_CORRUPT_METADATA
+    } else {
+        MeshServiceStartupDecision.PROCEED
+    }
+}
+
+internal enum class MeshServiceStartupOutcome {
+    STARTED,
+    AWAITING_IDENTITY_RECOVERY,
+    BLOCKED_CORRUPT_IDENTITY,
+    BLOCKED_CORRUPT_METADATA,
+    FAILED_OPEN_NODE
+}
+
+/**
+ * Injectable dependencies for the foreground-service startup gate. Keeping
+ * journal loading and every post-gate side effect behind callbacks lets JVM
+ * tests prove blocked startups never reach key generation, node open, BLE
+ * setup/scanning/advertising, or background loops. Production wires each
+ * callback to the real Android service.
+ */
+internal class MeshServiceStartupDeps(
+    val loadIdentityJournal: () -> JournalLoadResult<IdentityRestoreProgress>,
+    val loadRestoreProgressJournal: () -> JournalLoadOutcome<RestoreProgress>,
+    val initializeDatabaseKey: () -> ByteArray,
+    val openNode: (ByteArray) -> Unit,
+    val onIdentityRecoveryRequired: (IdentityRestoreProgress) -> Unit = {},
+    val onCorruptIdentityJournal: (String) -> Unit = {},
+    val onCorruptRestoreProgressJournal: (String) -> Unit = {},
+    val onOpenNodeFailed: (Throwable) -> Unit = {},
+    val stopService: () -> Unit = {},
+    val setupGattServer: () -> Unit = {},
+    val startAdvertising: () -> Unit = {},
+    val startScanning: () -> Unit = {},
+    val startBackgroundLoops: () -> Unit = {},
+    val restoreMessages: () -> Unit = {},
+    val refreshNodes: () -> Unit = {}
+)
+
+/**
+ * Loads both durable journals, applies [meshServiceStartupDecision], and runs
+ * post-gate startup stages only for [MeshServiceStartupDecision.PROCEED].
+ * Journal loading is read-only; no branch writes, clears, or reinterprets a
+ * corrupt journal.
+ */
+internal fun runMeshServiceStartup(deps: MeshServiceStartupDeps): MeshServiceStartupOutcome {
+    val identity = deps.loadIdentityJournal()
+    val restoreProgress = deps.loadRestoreProgressJournal()
+    return when (meshServiceStartupDecision(identity, restoreProgress)) {
+        MeshServiceStartupDecision.AWAIT_IDENTITY_RECOVERY -> {
+            deps.onIdentityRecoveryRequired((identity as JournalLoadResult.Valid).value)
+            MeshServiceStartupOutcome.AWAITING_IDENTITY_RECOVERY
+        }
+        MeshServiceStartupDecision.BLOCK_CORRUPT_IDENTITY -> {
+            deps.onCorruptIdentityJournal((identity as JournalLoadResult.Corrupt).reason)
+            deps.stopService()
+            MeshServiceStartupOutcome.BLOCKED_CORRUPT_IDENTITY
+        }
+        MeshServiceStartupDecision.BLOCK_CORRUPT_METADATA -> {
+            deps.onCorruptRestoreProgressJournal(
+                (restoreProgress as JournalLoadOutcome.Corrupt).reason
+            )
+            deps.stopService()
+            MeshServiceStartupOutcome.BLOCKED_CORRUPT_METADATA
+        }
+        MeshServiceStartupDecision.PROCEED -> {
+            val dbKey = deps.initializeDatabaseKey()
+            try {
+                deps.openNode(dbKey)
+            } catch (t: Throwable) {
+                deps.onOpenNodeFailed(t)
+                deps.stopService()
+                return MeshServiceStartupOutcome.FAILED_OPEN_NODE
+            } finally {
+                dbKey.fill(0)
+            }
+            deps.setupGattServer()
+            deps.startAdvertising()
+            deps.startScanning()
+            deps.startBackgroundLoops()
+            deps.restoreMessages()
+            deps.refreshNodes()
+            MeshServiceStartupOutcome.STARTED
+        }
+    }
+}
