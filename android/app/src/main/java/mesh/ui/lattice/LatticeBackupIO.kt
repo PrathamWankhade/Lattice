@@ -318,78 +318,145 @@ internal object LatticeBackupFiles {
      * Atomically replace [name] inside [dir] on the same filesystem.
      *
      * Strategy:
-     * 1. Write to a temporary file in the same directory.
-     * 2. Sync the temporary file to ensure data is on disk.
-     * 3. On API 26+ (Android 8.0+), use Files.move with ATOMIC_MOVE | REPLACE_EXISTING
-     *    for guaranteed atomic replacement.
-     * 4. On older APIs, use File.renameTo() which is atomic on POSIX filesystems
-     *    when source and destination are on the same filesystem.
-     * 5. If rename fails because the destination exists, DO NOT delete the destination.
-     *    Instead, fail with a clear error - the original file remains intact.
-     * 6. Clean up temporary file on any failure without touching the original target.
+     * 1. Write the complete new content to a temporary file in [dir] (same
+     *    filesystem as [name]).
+     * 2. Sync the temporary file before replacement so its contents are durable.
+     * 3. On API 26+ (Android 8.0+), call Files.move with ATOMIC_MOVE |
+     *    REPLACE_EXISTING. If the provider reports AtomicMoveNotSupported,
+     *    fall back to same-directory File.renameTo, which maps to POSIX rename.
+     * 4. On API 24-25, use same-directory File.renameTo (POSIX rename).
+     * 5. Never delete or overwrite the existing destination to force a rename.
+     *    If replacement fails, throw while preserving the original target.
+     * 6. Always delete only the temporary file on success or failure.
+     *
+     * Guarantees and limits:
+     * - On same-filesystem Android app storage (ext4/f2fs), POSIX rename and
+     *   Files.move(ATOMIC_MOVE) replace the destination atomically: either the
+     *   old bytes or the complete new bytes are visible, never a partial file.
+     * - The temporary file is synced, but the parent directory entry is not
+     *   fsynced (no portable Android Java API for directory fsync); process
+     *   death is covered, while power-loss durability of the rename itself is
+     *   best-effort.
+     * - If the filesystem/provider does not support atomic replacement, the
+     *   operation fails closed and leaves the original destination intact.
      */
     fun writeFileAtomically(
         dir: File,
         name: String,
         bytes: ByteArray,
         token: Long = System.nanoTime()
+    ): File = writeFileAtomicallyWithOps(dir, name, bytes, DefaultAtomicFileWriteOps, token)
+
+    internal fun writeFileAtomicallyWithOps(
+        dir: File,
+        name: String,
+        bytes: ByteArray,
+        ops: AtomicFileWriteOps,
+        @Suppress("UNUSED_PARAMETER") token: Long = System.nanoTime()
     ): File {
         if (!dir.exists() && !dir.mkdirs()) error("Could not create restore directory")
         val target = File(dir, name)
         if (target.canonicalFile.parentFile != dir.canonicalFile) {
             error("Invalid restore file path")
         }
-        // Use UUID for temp name to avoid collisions and negative timestamp issues.
+        // UUID temp names avoid collisions and negative-timestamp issues. The
+        // temp file always lives in the same directory/filesystem as target.
         val tempName = "$RESTORE_TEMP_PREFIX${UUID.randomUUID()}$RESTORE_TEMP_SUFFIX"
         val tmp = File(dir, tempName)
         try {
-            FileOutputStream(tmp).use { output ->
-                output.write(bytes)
-                output.flush()
-                // Sync to ensure data is on disk before rename.
-                output.fd.sync()
-            }
-            // Attempt atomic replacement.
-            val success = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                // API 26+: Files.move with ATOMIC_MOVE guarantees atomic replacement
-                // on the same filesystem. REPLACE_EXISTING allows overwriting.
-                try {
-                    Files.move(
-                        tmp.toPath(),
-                        target.toPath(),
-                        StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING
-                    )
-                    true
-                } catch (e: java.nio.file.AtomicMoveNotSupportedException) {
-                    // Filesystem doesn't support atomic move. Fall back to renameTo
-                    // but do NOT delete the target on failure.
-                    tmp.renameTo(target)
-                } catch (_: Exception) {
-                    false
-                }
-            } else {
-                // API 24-25: File.renameTo() is atomic on Android's POSIX filesystems
-                // when source and destination are on the same filesystem.
-                // If destination exists, renameTo returns false on some filesystems.
-                // We do NOT delete the destination - we fail and preserve the original.
-                tmp.renameTo(target)
+            ops.writeAndSync(tmp, bytes)
+            val success = try {
+                ops.replace(tmp, target)
+            } catch (_: Exception) {
+                false
             }
             if (!success) {
-                // Rename failed. On API 26+, this could be cross-filesystem or permission issue.
-                // On older APIs, this commonly means destination exists and filesystem
-                // doesn't support atomic replace. We MUST NOT delete the existing target.
+                // Fail closed. The original destination was never deleted or
+                // truncated by this operation.
                 throw IllegalStateException(
                     "Atomic file replacement failed; original file preserved. " +
-                    "Ensure target is on the same filesystem and destination does not exist " +
-                    "or use API 26+ for atomic replacement."
+                        "The destination was not deleted and the temporary file was cleaned up."
                 )
             }
         } finally {
-            // Clean up temp file on any failure path.
-            // IMPORTANT: Only delete the temp file, never the original target.
+            // Clean up only the temporary file, never the original target.
             if (tmp.exists()) tmp.delete()
         }
         return target
     }
 }
+
+/** Testable boundary around the temp-file write/sync and atomic replacement steps. */
+internal interface AtomicFileWriteOps {
+    fun writeAndSync(tmp: File, bytes: ByteArray)
+    fun replace(tmp: File, target: File): Boolean
+}
+
+private object DefaultAtomicFileWriteOps : AtomicFileWriteOps {
+    override fun writeAndSync(tmp: File, bytes: ByteArray) {
+        FileOutputStream(tmp).use { output ->
+            output.write(bytes)
+            output.flush()
+            output.fd.sync()
+        }
+    }
+
+    override fun replace(tmp: File, target: File): Boolean =
+        replaceAtomicallyForApi(tmp, target, Build.VERSION.SDK_INT)
+}
+
+/**
+ * Testable boundary around the platform-specific atomic replacement calls.
+ * Production uses [DefaultAtomicReplaceOps]; JVM tests inject recorders and
+ * failures to verify API-level routing and fail-closed behavior.
+ */
+internal interface AtomicReplaceOps {
+    fun atomicMove(tmp: File, target: File)
+    fun rename(tmp: File, target: File): Boolean
+}
+
+private object DefaultAtomicReplaceOps : AtomicReplaceOps {
+    override fun atomicMove(tmp: File, target: File) {
+        Files.move(
+            tmp.toPath(),
+            target.toPath(),
+            StandardCopyOption.ATOMIC_MOVE,
+            StandardCopyOption.REPLACE_EXISTING
+        )
+    }
+
+    override fun rename(tmp: File, target: File): Boolean = tmp.renameTo(target)
+}
+
+/**
+ * Platform strategy used by [LatticeBackupFiles.writeFileAtomically].
+ *
+ * API 26+: Files.move(ATOMIC_MOVE, REPLACE_EXISTING), with a same-directory
+ * rename fallback only when the provider reports atomic move unsupported.
+ * API 24-25: same-directory File.renameTo. The target is never deleted to make
+ * a rename succeed; false means the caller must preserve the original target.
+ */
+internal fun replaceAtomicallyForApi(
+    tmp: File,
+    target: File,
+    apiLevel: Int
+): Boolean = replaceAtomicallyForApi(tmp, target, apiLevel, DefaultAtomicReplaceOps)
+
+internal fun replaceAtomicallyForApi(
+    tmp: File,
+    target: File,
+    apiLevel: Int,
+    ops: AtomicReplaceOps
+): Boolean =
+    if (apiLevel >= Build.VERSION_CODES.O) {
+        try {
+            ops.atomicMove(tmp, target)
+            true
+        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+            ops.rename(tmp, target)
+        } catch (_: Exception) {
+            false
+        }
+    } else {
+        ops.rename(tmp, target)
+    }

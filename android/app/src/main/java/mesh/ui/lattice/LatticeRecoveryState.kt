@@ -31,6 +31,38 @@ internal sealed interface JournalLoadResult<out T> {
     data class Corrupt(val reason: String) : JournalLoadResult<Nothing>
 }
 
+/**
+ * Minimal raw preference access used by the recovery-journal storages.
+ * Keeping this boundary small lets JVM tests exercise missing, wrong-type
+ * and read-exception behavior without Android framework classes.
+ */
+internal interface JournalPreferences {
+    fun contains(key: String): Boolean
+    fun read(key: String): Any?
+    fun putString(key: String, value: String): Boolean
+    fun remove(key: String): Boolean
+}
+
+private class SharedPrefsJournalPreferences(
+    context: Context,
+    prefsName: String
+) : JournalPreferences {
+    private val prefs = context.applicationContext
+        .getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+
+    override fun contains(key: String): Boolean = prefs.contains(key)
+
+    // Read through `all` so a non-string preference is observed as the wrong
+    // type instead of being silently coerced or misreported as absent.
+    override fun read(key: String): Any? = prefs.all[key]
+
+    override fun putString(key: String, value: String): Boolean =
+        prefs.edit().putString(key, value).commit()
+
+    override fun remove(key: String): Boolean =
+        prefs.edit().remove(key).commit()
+}
+
 /** Durable stages of a backup restore after input validation has succeeded. */
 internal enum class RestoreProgressStage(val wire: String) {
     /** Validated and authenticated; snapshot/message import has not committed yet. */
@@ -82,30 +114,41 @@ internal interface RestoreProgressStorage {
     fun clear(): Boolean
 }
 
-internal class PrefsRestoreProgressStorage(context: Context) : RestoreProgressStorage {
-    private val prefs = context.applicationContext
-        .getSharedPreferences(RESTORE_PROGRESS_PREFS, Context.MODE_PRIVATE)
+internal class PrefsRestoreProgressStorage internal constructor(
+    private val prefs: JournalPreferences
+) : RestoreProgressStorage {
+    constructor(context: Context) : this(
+        SharedPrefsJournalPreferences(context, RESTORE_PROGRESS_PREFS)
+    )
 
-    override fun load(): JournalLoadResult<RestoreProgress> {
-        return runCatching {
-            val raw = prefs.getString(KEY_PROGRESS, null)
-            // Key genuinely missing -> absent
-            if (raw == null) return JournalLoadResult.Absent()
-            // Key present but blank/whitespace -> corrupt (not a valid journal)
-            if (raw.isBlank()) return JournalLoadResult.Corrupt("Restore progress journal is blank")
-            val decoded = RestoreProgressCodec.decode(raw)
-            if (decoded != null) JournalLoadResult.Valid(decoded)
-            else JournalLoadResult.Corrupt("Malformed or unsupported restore progress journal")
-        }.getOrElse { ex ->
-            JournalLoadResult.Corrupt("Failed to read restore progress journal: ${ex.message}")
+    override fun load(): JournalLoadResult<RestoreProgress> = try {
+        if (!prefs.contains(KEY_PROGRESS)) {
+            // Key genuinely missing -> absent.
+            JournalLoadResult.Absent()
+        } else {
+            when (val raw = prefs.read(KEY_PROGRESS)) {
+                !is String -> JournalLoadResult.Corrupt(
+                    "Restore progress journal has an unexpected type"
+                )
+                else -> if (raw.isBlank()) {
+                    // Key present but blank/whitespace -> corrupt (not a valid journal).
+                    JournalLoadResult.Corrupt("Restore progress journal is blank")
+                } else {
+                    RestoreProgressCodec.decode(raw)?.let { JournalLoadResult.Valid(it) }
+                        ?: JournalLoadResult.Corrupt(
+                            "Malformed or unsupported restore progress journal"
+                        )
+                }
+            }
         }
+    } catch (ex: Exception) {
+        JournalLoadResult.Corrupt("Failed to read restore progress journal: ${ex.message}")
     }
 
     override fun save(progress: RestoreProgress): Boolean =
-        prefs.edit().putString(KEY_PROGRESS, RestoreProgressCodec.encode(progress)).commit()
+        prefs.putString(KEY_PROGRESS, RestoreProgressCodec.encode(progress))
 
-    override fun clear(): Boolean =
-        prefs.edit().remove(KEY_PROGRESS).commit()
+    override fun clear(): Boolean = prefs.remove(KEY_PROGRESS)
 
     private companion object {
         const val KEY_PROGRESS = "restore_progress_v1"
@@ -239,30 +282,41 @@ internal interface IdentityRestoreStorage {
     fun clear(): Boolean
 }
 
-internal class PrefsIdentityRestoreStorage(context: Context) : IdentityRestoreStorage {
-    private val prefs = context.applicationContext
-        .getSharedPreferences(IDENTITY_RESTORE_PREFS, Context.MODE_PRIVATE)
+internal class PrefsIdentityRestoreStorage internal constructor(
+    private val prefs: JournalPreferences
+) : IdentityRestoreStorage {
+    constructor(context: Context) : this(
+        SharedPrefsJournalPreferences(context, IDENTITY_RESTORE_PREFS)
+    )
 
-    override fun load(): JournalLoadResult<IdentityRestoreProgress> {
-        return runCatching {
-            val raw = prefs.getString(KEY_PROGRESS, null)
-            // Key genuinely missing -> absent
-            if (raw == null) return JournalLoadResult.Absent()
-            // Key present but blank/whitespace -> corrupt (not a valid journal)
-            if (raw.isBlank()) return JournalLoadResult.Corrupt("Identity restore journal is blank")
-            val decoded = IdentityRestoreCodec.decode(raw)
-            if (decoded != null) JournalLoadResult.Valid(decoded)
-            else JournalLoadResult.Corrupt("Malformed or unsupported identity restore journal")
-        }.getOrElse { ex ->
-            JournalLoadResult.Corrupt("Failed to read identity restore journal: ${ex.message}")
+    override fun load(): JournalLoadResult<IdentityRestoreProgress> = try {
+        if (!prefs.contains(KEY_PROGRESS)) {
+            // Key genuinely missing -> absent.
+            JournalLoadResult.Absent()
+        } else {
+            when (val raw = prefs.read(KEY_PROGRESS)) {
+                !is String -> JournalLoadResult.Corrupt(
+                    "Identity restore journal has an unexpected type"
+                )
+                else -> if (raw.isBlank()) {
+                    // Key present but blank/whitespace -> corrupt (not a valid journal).
+                    JournalLoadResult.Corrupt("Identity restore journal is blank")
+                } else {
+                    IdentityRestoreCodec.decode(raw)?.let { JournalLoadResult.Valid(it) }
+                        ?: JournalLoadResult.Corrupt(
+                            "Malformed or unsupported identity restore journal"
+                        )
+                }
+            }
         }
+    } catch (ex: Exception) {
+        JournalLoadResult.Corrupt("Failed to read identity restore journal: ${ex.message}")
     }
 
     override fun save(progress: IdentityRestoreProgress): Boolean =
-        prefs.edit().putString(KEY_PROGRESS, IdentityRestoreCodec.encode(progress)).commit()
+        prefs.putString(KEY_PROGRESS, IdentityRestoreCodec.encode(progress))
 
-    override fun clear(): Boolean =
-        prefs.edit().remove(KEY_PROGRESS).commit()
+    override fun clear(): Boolean = prefs.remove(KEY_PROGRESS)
 
     private companion object {
         const val KEY_PROGRESS = "identity_restore_v1"
@@ -320,18 +374,72 @@ internal fun completeIdentityRestoreTracking(
 internal fun clearIdentityRestoreJournal(context: Context): Boolean =
     IdentityRestoreTracker(PrefsIdentityRestoreStorage(context)).clear()
 
-/** Loads identity restore progress, returning null for absent journal, throwing for corrupt. */
-internal fun loadIdentityRestoreOrNull(context: Context): IdentityRestoreProgress? =
-    when (val result = IdentityRestoreTracker(PrefsIdentityRestoreStorage(context)).currentOrCorrupt()) {
-        is JournalLoadResult.Absent -> null
-        is JournalLoadResult.Valid -> result.value
-        is JournalLoadResult.Corrupt -> throw IllegalStateException(result.reason)
+/** Result of loading a recovery journal that may be absent, valid, or corrupt. */
+internal sealed interface JournalLoadOutcome<out T> {
+    /** No journal was found (first install or clean state). */
+    data class Absent<T>(val dummy: Unit = Unit) : JournalLoadOutcome<T>
+
+    /** A valid journal was loaded. */
+    data class Valid<T>(val value: T) : JournalLoadOutcome<T>
+
+    /** A journal exists but is corrupt/unreadable. Contains the reason. */
+    data class Corrupt(val reason: String) : JournalLoadOutcome<Nothing>
+}
+
+/** Startup decision derived from a loaded identity restore journal. */
+internal enum class RecoveryStartupDecision {
+    /** No journal exists; normal startup may continue. */
+    PROCEED,
+
+    /** A valid interrupted operation exists; defer startup for recovery UI. */
+    AWAIT_RECOVERY,
+
+    /** Journal exists but is unreadable; block startup without generating or wiping. */
+    BLOCK_CORRUPT
+}
+
+/** Pure startup gate used by the foreground service before identity initialization. */
+internal fun identityRestoreStartupDecision(
+    result: JournalLoadResult<IdentityRestoreProgress>
+): RecoveryStartupDecision = when (result) {
+    is JournalLoadResult.Absent -> RecoveryStartupDecision.PROCEED
+    is JournalLoadResult.Valid -> RecoveryStartupDecision.AWAIT_RECOVERY
+    is JournalLoadResult.Corrupt -> RecoveryStartupDecision.BLOCK_CORRUPT
+}
+
+/** Pure startup gate for an already-mapped restore-progress outcome. */
+internal fun restoreProgressStartupDecision(
+    outcome: JournalLoadOutcome<RestoreProgress>
+): RecoveryStartupDecision = when (outcome) {
+    is JournalLoadOutcome.Absent -> RecoveryStartupDecision.PROCEED
+    is JournalLoadOutcome.Valid -> RecoveryStartupDecision.AWAIT_RECOVERY
+    is JournalLoadOutcome.Corrupt -> RecoveryStartupDecision.BLOCK_CORRUPT
+}
+
+/** Loads identity restore progress from storage, returning all three states without throwing. */
+internal fun loadIdentityRestore(
+    storage: IdentityRestoreStorage
+): JournalLoadOutcome<IdentityRestoreProgress> =
+    when (val result = IdentityRestoreTracker(storage).currentOrCorrupt()) {
+        is JournalLoadResult.Absent -> JournalLoadOutcome.Absent()
+        is JournalLoadResult.Valid -> JournalLoadOutcome.Valid(result.value)
+        is JournalLoadResult.Corrupt -> JournalLoadOutcome.Corrupt(result.reason)
     }
 
-/** Loads restore progress, returning null for absent journal, throwing for corrupt. */
-internal fun loadRestoreProgressOrNull(context: Context): RestoreProgress? =
-    when (val result = RestoreProgressTracker(PrefsRestoreProgressStorage(context)).currentOrCorrupt()) {
-        is JournalLoadResult.Absent -> null
-        is JournalLoadResult.Valid -> result.value
-        is JournalLoadResult.Corrupt -> throw IllegalStateException(result.reason)
+/** Loads restore progress from storage, returning all three states without throwing. */
+internal fun loadRestoreProgress(
+    storage: RestoreProgressStorage
+): JournalLoadOutcome<RestoreProgress> =
+    when (val result = RestoreProgressTracker(storage).currentOrCorrupt()) {
+        is JournalLoadResult.Absent -> JournalLoadOutcome.Absent()
+        is JournalLoadResult.Valid -> JournalLoadOutcome.Valid(result.value)
+        is JournalLoadResult.Corrupt -> JournalLoadOutcome.Corrupt(result.reason)
     }
+
+/** Loads identity restore progress, returning outcome for all three states. */
+internal fun loadIdentityRestore(context: Context): JournalLoadOutcome<IdentityRestoreProgress> =
+    loadIdentityRestore(PrefsIdentityRestoreStorage(context))
+
+/** Loads restore progress, returning outcome for all three states. */
+internal fun loadRestoreProgress(context: Context): JournalLoadOutcome<RestoreProgress> =
+    loadRestoreProgress(PrefsRestoreProgressStorage(context))

@@ -2,10 +2,13 @@ package mesh.ui.lattice
 
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
@@ -884,6 +887,534 @@ class LatticeBackupReliabilityTest {
     }
 
     // ---------------------------------------------------------------------
+    // Final blocker pass: corrupt recovery journal states
+    // ---------------------------------------------------------------------
+
+    @Test
+    fun journalStoragesDistinguishAbsentFromBlankAndWhitespace() {
+        for (raw in listOf(null, "", "   \t\n")) {
+            val restorePrefs = FakeJournalPreferences(rawValue = raw, present = raw != null)
+            val identityPrefs = FakeJournalPreferences(rawValue = raw, present = raw != null)
+            val restoreResult = PrefsRestoreProgressStorage(restorePrefs).load()
+            val identityResult = PrefsIdentityRestoreStorage(identityPrefs).load()
+            if (raw == null) {
+                assertEquals(JournalLoadResult.Absent<RestoreProgress>(), restoreResult)
+                assertEquals(JournalLoadResult.Absent<IdentityRestoreProgress>(), identityResult)
+            } else {
+                assertTrue("blank restore journal must be corrupt", restoreResult is JournalLoadResult.Corrupt)
+                assertTrue("blank identity journal must be corrupt", identityResult is JournalLoadResult.Corrupt)
+            }
+            assertEquals(0, restorePrefs.writes)
+            assertEquals(0, restorePrefs.removes)
+            assertEquals(0, identityPrefs.writes)
+            assertEquals(0, identityPrefs.removes)
+        }
+
+        // A contained key with a null value is unreadable, not absent.
+        val containedNull = FakeJournalPreferences(rawValue = null, present = true)
+        assertTrue(PrefsRestoreProgressStorage(containedNull).load() is JournalLoadResult.Corrupt)
+        assertTrue(PrefsIdentityRestoreStorage(containedNull).load() is JournalLoadResult.Corrupt)
+        assertEquals(0, containedNull.removes)
+    }
+
+    @Test
+    fun journalStoragesTreatMalformedUnsupportedAndInvalidStageAsCorrupt() {
+        val badRawValues = listOf(
+            "{not-json",
+            "{\"version\":2,\"stage\":\"snapshot_pending\",\"updatedAtMs\":1}",
+            "{\"version\":1,\"stage\":\"unknown_stage\",\"updatedAtMs\":1}",
+            "{\"version\":1,\"stage\":\"snapshot_pending\",\"updatedAtMs\":-1}"
+        )
+        for (raw in badRawValues) {
+            val restorePrefs = FakeJournalPreferences(rawValue = raw)
+            val identityPrefs = FakeJournalPreferences(rawValue = raw)
+            val restoreResult = PrefsRestoreProgressStorage(restorePrefs).load()
+            val identityResult = PrefsIdentityRestoreStorage(identityPrefs).load()
+            assertTrue("restore should be corrupt for $raw", restoreResult is JournalLoadResult.Corrupt)
+            assertTrue("identity should be corrupt for $raw", identityResult is JournalLoadResult.Corrupt)
+            assertEquals(0, restorePrefs.writes)
+            assertEquals(0, restorePrefs.removes)
+            assertEquals(0, identityPrefs.writes)
+            assertEquals(0, identityPrefs.removes)
+        }
+    }
+
+    @Test
+    fun journalStoragesTreatWrongPreferenceTypeAndReadFailuresAsCorrupt() {
+        for (wrongValue in listOf<Any>(42, true, listOf("not", "a", "string"))) {
+            val restorePrefs = FakeJournalPreferences(rawValue = wrongValue)
+            val identityPrefs = FakeJournalPreferences(rawValue = wrongValue)
+            val restoreResult = PrefsRestoreProgressStorage(restorePrefs).load()
+            val identityResult = PrefsIdentityRestoreStorage(identityPrefs).load()
+            assertTrue("wrong-type restore journal must be corrupt", restoreResult is JournalLoadResult.Corrupt)
+            assertTrue("wrong-type identity journal must be corrupt", identityResult is JournalLoadResult.Corrupt)
+            assertEquals(0, restorePrefs.removes)
+            assertEquals(0, identityPrefs.removes)
+        }
+
+        for (failure in listOf<Throwable>(SecurityException("denied"), ClassCastException("wrong type"))) {
+            val readFailurePrefs = FakeJournalPreferences(
+                rawValue = "{\"version\":1}",
+                readFailure = failure
+            )
+            val restoreReadFailure =
+                PrefsRestoreProgressStorage(readFailurePrefs).load()
+            val identityReadFailure =
+                PrefsIdentityRestoreStorage(readFailurePrefs).load()
+            assertTrue(restoreReadFailure is JournalLoadResult.Corrupt)
+            assertTrue(identityReadFailure is JournalLoadResult.Corrupt)
+            assertEquals(0, readFailurePrefs.removes)
+
+            val containsFailurePrefs = FakeJournalPreferences(
+                rawValue = "{\"version\":1}",
+                containsFailure = failure
+            )
+            assertTrue(
+                PrefsRestoreProgressStorage(containsFailurePrefs).load() is JournalLoadResult.Corrupt
+            )
+            assertTrue(
+                PrefsIdentityRestoreStorage(containsFailurePrefs).load() is JournalLoadResult.Corrupt
+            )
+            assertEquals(0, containsFailurePrefs.removes)
+        }
+    }
+
+    @Test
+    fun journalStoragesRoundTripValidProgressAndClearExplicitly() {
+        val restorePrefs = FakeJournalPreferences(present = false)
+        val restoreStorage = PrefsRestoreProgressStorage(restorePrefs)
+        val restoreProgress = RestoreProgress(
+            RestoreProgressStage.METADATA_APPLYING,
+            legacy = true,
+            updatedAtMs = 77L
+        )
+        assertTrue(restoreStorage.save(restoreProgress))
+        val restoreLoaded = restoreStorage.load()
+        assertTrue(restoreLoaded is JournalLoadResult.Valid)
+        assertEquals(restoreProgress, (restoreLoaded as JournalLoadResult.Valid).value)
+        assertTrue(restoreStorage.clear())
+        assertEquals(JournalLoadResult.Absent<RestoreProgress>(), restoreStorage.load())
+
+        val identityPrefs = FakeJournalPreferences(present = false)
+        val identityStorage = PrefsIdentityRestoreStorage(identityPrefs)
+        val identityProgress = IdentityRestoreProgress(IdentityRestoreStage.REBUILDING, 88L)
+        assertTrue(identityStorage.save(identityProgress))
+        val identityLoaded = identityStorage.load()
+        assertTrue(identityLoaded is JournalLoadResult.Valid)
+        assertEquals(identityProgress, (identityLoaded as JournalLoadResult.Valid).value)
+        assertTrue(identityStorage.clear())
+        assertEquals(JournalLoadResult.Absent<IdentityRestoreProgress>(), identityStorage.load())
+    }
+
+    @Test
+    fun loadOutcomePreservesAbsentValidCorruptAndNeverClearsCorruptJournal() {
+        val absentRestorePrefs = FakeJournalPreferences(present = false)
+        assertTrue(
+            loadRestoreProgress(PrefsRestoreProgressStorage(absentRestorePrefs)) is
+                JournalLoadOutcome.Absent
+        )
+
+        val validRestore = RestoreProgress(
+            RestoreProgressStage.SNAPSHOT_COMMITTED,
+            legacy = false,
+            updatedAtMs = 5L
+        )
+        val validRestorePrefs = FakeJournalPreferences(
+            rawValue = RestoreProgressCodec.encode(validRestore)
+        )
+        val validRestoreOutcome =
+            loadRestoreProgress(PrefsRestoreProgressStorage(validRestorePrefs))
+        assertTrue(validRestoreOutcome is JournalLoadOutcome.Valid)
+        assertEquals(validRestore, (validRestoreOutcome as JournalLoadOutcome.Valid).value)
+
+        val corruptRestorePrefs = FakeJournalPreferences(rawValue = "   ")
+        val corruptRestoreOutcome =
+            loadRestoreProgress(PrefsRestoreProgressStorage(corruptRestorePrefs))
+        assertTrue(corruptRestoreOutcome is JournalLoadOutcome.Corrupt)
+        assertTrue((corruptRestoreOutcome as JournalLoadOutcome.Corrupt).reason.isNotBlank())
+        assertEquals(0, corruptRestorePrefs.writes)
+        assertEquals(0, corruptRestorePrefs.removes)
+
+        val absentIdentityPrefs = FakeJournalPreferences(present = false)
+        assertTrue(
+            loadIdentityRestore(PrefsIdentityRestoreStorage(absentIdentityPrefs)) is
+                JournalLoadOutcome.Absent
+        )
+
+        val validIdentity = IdentityRestoreProgress(IdentityRestoreStage.RESTORED, 6L)
+        val validIdentityPrefs = FakeJournalPreferences(
+            rawValue = IdentityRestoreCodec.encode(validIdentity)
+        )
+        val validIdentityOutcome =
+            loadIdentityRestore(PrefsIdentityRestoreStorage(validIdentityPrefs))
+        assertTrue(validIdentityOutcome is JournalLoadOutcome.Valid)
+        assertEquals(validIdentity, (validIdentityOutcome as JournalLoadOutcome.Valid).value)
+
+        val corruptIdentityPrefs = FakeJournalPreferences(rawValue = 42)
+        val corruptIdentityOutcome =
+            loadIdentityRestore(PrefsIdentityRestoreStorage(corruptIdentityPrefs))
+        assertTrue(corruptIdentityOutcome is JournalLoadOutcome.Corrupt)
+        assertTrue((corruptIdentityOutcome as JournalLoadOutcome.Corrupt).reason.isNotBlank())
+        assertEquals(0, corruptIdentityPrefs.writes)
+        assertEquals(0, corruptIdentityPrefs.removes)
+    }
+
+    @Test
+    fun corruptIdentityJournalOnColdStartupBlocksBeforeIdentityOrWipeAction() {
+        val prefs = FakeJournalPreferences(
+            rawValue = "{\"version\":1,\"stage\":\"unknown_stage\",\"updatedAtMs\":1}"
+        )
+        val result = PrefsIdentityRestoreStorage(prefs).load()
+        assertTrue(result is JournalLoadResult.Corrupt)
+        assertEquals(
+            RecoveryStartupDecision.BLOCK_CORRUPT,
+            identityRestoreStartupDecision(result)
+        )
+        // The corrupt state must never be treated as permission to proceed.
+        assertTrue(identityRestoreStartupDecision(result) != RecoveryStartupDecision.PROCEED)
+        // Loading/recovery gating performs no write, clear, or wipe.
+        assertEquals(0, prefs.writes)
+        assertEquals(0, prefs.removes)
+
+        // Only a genuinely absent journal allows normal startup; a valid
+        // journal still defers startup to the explicit recovery UI.
+        assertEquals(
+            RecoveryStartupDecision.PROCEED,
+            identityRestoreStartupDecision(JournalLoadResult.Absent())
+        )
+        assertEquals(
+            RecoveryStartupDecision.AWAIT_RECOVERY,
+            identityRestoreStartupDecision(
+                JournalLoadResult.Valid(
+                    IdentityRestoreProgress(IdentityRestoreStage.WIPING, 1L)
+                )
+            )
+        )
+    }
+
+    @Test
+    fun corruptMetadataJournalOnColdStartupBlocksWithoutClearingJournal() {
+        val prefs = FakeJournalPreferences(rawValue = mapOf("unexpected" to "type"))
+        val outcome = loadRestoreProgress(PrefsRestoreProgressStorage(prefs))
+        assertTrue(outcome is JournalLoadOutcome.Corrupt)
+        assertEquals(
+            RecoveryStartupDecision.BLOCK_CORRUPT,
+            restoreProgressStartupDecision(outcome)
+        )
+        assertEquals(0, prefs.writes)
+        assertEquals(0, prefs.removes)
+
+        // Reloading remains corrupt and does not throw or clear the journal.
+        val reloaded = loadRestoreProgress(PrefsRestoreProgressStorage(prefs))
+        assertTrue(reloaded is JournalLoadOutcome.Corrupt)
+        assertEquals(0, prefs.writes)
+        assertEquals(0, prefs.removes)
+
+        assertEquals(
+            RecoveryStartupDecision.AWAIT_RECOVERY,
+            restoreProgressStartupDecision(
+                JournalLoadOutcome.Valid(
+                    RestoreProgress(
+                        RestoreProgressStage.SNAPSHOT_PENDING,
+                        legacy = false,
+                        updatedAtMs = 1L
+                    )
+                )
+            )
+        )
+        assertEquals(
+            RecoveryStartupDecision.PROCEED,
+            restoreProgressStartupDecision(JournalLoadOutcome.Absent())
+        )
+    }
+
+    // ---------------------------------------------------------------------
+    // Final blocker pass: atomic replacement failure injection
+    // ---------------------------------------------------------------------
+
+    @Test
+    fun atomicWriteCreatesNewDestinationAndReplacesExistingWithCompleteContent() {
+        val root = Files.createTempDirectory("lattice-atomic-test").toFile()
+        try {
+            val bytes1 = ByteArray(4096) { 1 }
+            val bytes2 = ByteArray(8192) { 2 }
+
+            val firstOps = TestAtomicWriteOps()
+            val first = LatticeBackupFiles.writeFileAtomicallyWithOps(
+                root,
+                "target.bin",
+                bytes1,
+                firstOps
+            )
+            assertTrue(first.isFile)
+            assertArrayEquals(bytes1, first.readBytes())
+            val firstTemp = requireNotNull(firstOps.capturedTemp)
+            assertEquals(root.canonicalFile, requireNotNull(firstTemp.parentFile).canonicalFile)
+            assertTrue(LatticeBackupFiles.isRestoreTempName(firstTemp.name))
+            assertFalse(firstTemp.exists())
+            assertTrue(tempFilesIn(root).isEmpty())
+
+            val secondOps = TestAtomicWriteOps()
+            LatticeBackupFiles.writeFileAtomicallyWithOps(
+                root,
+                "target.bin",
+                bytes2,
+                secondOps
+            )
+            assertArrayEquals(bytes2, File(root, "target.bin").readBytes())
+            assertArrayEquals(bytes2, secondOps.capturedBytesAtReplace)
+            val secondTemp = requireNotNull(secondOps.capturedTemp)
+            assertEquals(root.canonicalFile, requireNotNull(secondTemp.parentFile).canonicalFile)
+            assertFalse(secondTemp.exists())
+            assertTrue(tempFilesIn(root).isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun atomicWriteFailedReplacementPreservesOriginalBytesAndCleansTemp() {
+        val root = Files.createTempDirectory("lattice-atomic-fail").toFile()
+        try {
+            val oldBytes = ByteArray(1024) { 3 }
+            val newBytes = ByteArray(2048) { 4 }
+            val target = File(root, "target.bin").apply { writeBytes(oldBytes) }
+
+            for (failureOps in listOf(
+                TestAtomicWriteOps(replaceAction = { _, _ -> false }),
+                TestAtomicWriteOps(
+                    replaceAction = { _, _ ->
+                        throw UnsupportedOperationException("atomic replacement unsupported")
+                    }
+                )
+            )) {
+                val result = runCatching {
+                    LatticeBackupFiles.writeFileAtomicallyWithOps(
+                        root,
+                        "target.bin",
+                        newBytes,
+                        failureOps
+                    )
+                }
+                assertTrue(result.exceptionOrNull() is IllegalStateException)
+                assertArrayEquals("original bytes must be preserved", oldBytes, target.readBytes())
+                val temp = requireNotNull(failureOps.capturedTemp)
+                assertEquals(root.canonicalFile, requireNotNull(temp.parentFile).canonicalFile)
+                assertArrayEquals(newBytes, failureOps.capturedBytesAtReplace)
+                assertFalse(temp.exists())
+                assertTrue(tempFilesIn(root).isEmpty())
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun atomicWriteInterruptedWritePreservesOriginalAndCleansTemp() {
+        val root = Files.createTempDirectory("lattice-atomic-interrupt").toFile()
+        try {
+            val oldBytes = ByteArray(512) { 5 }
+            val newBytes = ByteArray(1024) { 6 }
+            val target = File(root, "target.bin").apply { writeBytes(oldBytes) }
+            val interruptedOps = TestAtomicWriteOps(failWriteAfter = 4)
+
+            val existingResult = runCatching {
+                LatticeBackupFiles.writeFileAtomicallyWithOps(
+                    root,
+                    "target.bin",
+                    newBytes,
+                    interruptedOps
+                )
+            }
+            assertTrue(existingResult.exceptionOrNull() is IOException)
+            assertArrayEquals(oldBytes, target.readBytes())
+            assertFalse(interruptedOps.replaceCalled)
+            val temp = requireNotNull(interruptedOps.capturedTemp)
+            assertEquals(root.canonicalFile, requireNotNull(temp.parentFile).canonicalFile)
+            assertFalse(temp.exists())
+            assertTrue(tempFilesIn(root).isEmpty())
+
+            val newTargetOps = TestAtomicWriteOps(failWriteAfter = 2)
+            val newResult = runCatching {
+                LatticeBackupFiles.writeFileAtomicallyWithOps(
+                    root,
+                    "new.bin",
+                    newBytes,
+                    newTargetOps
+                )
+            }
+            assertTrue(newResult.exceptionOrNull() is IOException)
+            assertFalse(File(root, "new.bin").exists())
+            assertFalse(newTargetOps.replaceCalled)
+            assertTrue(tempFilesIn(root).isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun atomicReplacementStrategyPreservesOriginalWhenUnsupportedAndMatchesHostPlatform() {
+        val root = Files.createTempDirectory("lattice-atomic-api").toFile()
+        try {
+            val oldBytes = ByteArray(300) { 7 }
+            val newBytes = ByteArray(600) { 8 }
+            for (api in listOf(24, 25, 26)) {
+                // New destination: either complete new file or unchanged absence.
+                val newTarget = File(root, "new-$api.bin")
+                val newTmp = File(root, ".restore-100$api.tmp").apply { writeBytes(newBytes) }
+                val created = replaceAtomicallyForApi(newTmp, newTarget, api)
+                if (created) {
+                    assertArrayEquals(newBytes, newTarget.readBytes())
+                    assertFalse(newTmp.exists())
+                } else {
+                    assertFalse(newTarget.exists())
+                    assertTrue(newTmp.exists())
+                }
+                newTmp.delete()
+
+                // Existing destination: either complete new bytes or untouched
+                // old bytes; never partial content and never a deleted target.
+                val target = File(root, "existing-$api.bin").apply { writeBytes(oldBytes) }
+                val tmp = File(root, ".restore-200$api.tmp").apply { writeBytes(newBytes) }
+                val replaced = replaceAtomicallyForApi(tmp, target, api)
+                if (replaced) {
+                    assertArrayEquals(newBytes, target.readBytes())
+                    assertFalse(tmp.exists())
+                } else {
+                    assertArrayEquals(oldBytes, target.readBytes())
+                    assertTrue(tmp.exists())
+                    tmp.delete()
+                }
+                assertTrue(target.exists())
+                val current = target.readBytes()
+                assertTrue(
+                    "target must hold either complete old or complete new bytes",
+                    current.contentEquals(oldBytes) || current.contentEquals(newBytes)
+                )
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun atomicReplacementStrategyRoutesByApiLevelAndFailsClosedWhenUnsupported() {
+        val events = mutableListOf<String>()
+        val successPlatform = object : AtomicReplaceOps {
+            override fun atomicMove(tmp: File, target: File) {
+                events += "atomicMove"
+            }
+
+            override fun rename(tmp: File, target: File): Boolean {
+                events += "rename"
+                return true
+            }
+        }
+
+        // API 26+ must use atomic move and must not attempt a rename fallback
+        // when the atomic move succeeded.
+        assertTrue(replaceAtomicallyForApi(File("tmp"), File("target"), 26, successPlatform))
+        assertEquals(listOf("atomicMove"), events)
+        events.clear()
+
+        // API 24-25 use same-directory rename only.
+        for (api in listOf(24, 25)) {
+            assertTrue(replaceAtomicallyForApi(File("tmp"), File("target"), api, successPlatform))
+            assertEquals(listOf("rename"), events)
+            events.clear()
+        }
+
+        // API 26 provider reports ATOMIC_MOVE unsupported: try same-directory
+        // rename; when rename fails, return false so the caller preserves the
+        // original instead of deleting it.
+        val unsupportedEvents = mutableListOf<String>()
+        val unsupported = object : AtomicReplaceOps {
+            override fun atomicMove(tmp: File, target: File) {
+                unsupportedEvents += "atomicMove"
+                throw java.nio.file.AtomicMoveNotSupportedException(
+                    tmp.path,
+                    target.path,
+                    "simulated unsupported atomic move"
+                )
+            }
+
+            override fun rename(tmp: File, target: File): Boolean {
+                unsupportedEvents += "rename"
+                return false
+            }
+        }
+        assertFalse(replaceAtomicallyForApi(File("tmp"), File("target"), 26, unsupported))
+        assertEquals(listOf("atomicMove", "rename"), unsupportedEvents)
+
+        val fallbackSuccessEvents = mutableListOf<String>()
+        val fallbackSuccess = object : AtomicReplaceOps {
+            override fun atomicMove(tmp: File, target: File) {
+                fallbackSuccessEvents += "atomicMove"
+                throw java.nio.file.AtomicMoveNotSupportedException(
+                    tmp.path,
+                    target.path,
+                    "simulated unsupported atomic move"
+                )
+            }
+
+            override fun rename(tmp: File, target: File): Boolean {
+                fallbackSuccessEvents += "rename"
+                return true
+            }
+        }
+        assertTrue(replaceAtomicallyForApi(File("tmp"), File("target"), 26, fallbackSuccess))
+        assertEquals(listOf("atomicMove", "rename"), fallbackSuccessEvents)
+
+        // Any other API 26 replacement exception fails closed without a
+        // destructive delete or rename fallback.
+        val otherFailureEvents = mutableListOf<String>()
+        val otherFailure = object : AtomicReplaceOps {
+            override fun atomicMove(tmp: File, target: File) {
+                otherFailureEvents += "atomicMove"
+                throw IOException("simulated I/O failure")
+            }
+
+            override fun rename(tmp: File, target: File): Boolean {
+                otherFailureEvents += "rename"
+                return true
+            }
+        }
+        assertFalse(replaceAtomicallyForApi(File("tmp"), File("target"), 26, otherFailure))
+        assertEquals(listOf("atomicMove"), otherFailureEvents)
+
+        // End-to-end with real files: unsupported atomic replacement preserves
+        // the original bytes and removes only the same-directory temp file.
+        val root = Files.createTempDirectory("lattice-atomic-unsupported").toFile()
+        try {
+            val oldBytes = ByteArray(300) { 9 }
+            val newBytes = ByteArray(600) { 10 }
+            val target = File(root, "target.bin").apply { writeBytes(oldBytes) }
+            val writeOps = TestAtomicWriteOps(
+                replaceAction = { tmp, destination ->
+                    replaceAtomicallyForApi(tmp, destination, 26, unsupported)
+                }
+            )
+            val error = runCatching {
+                LatticeBackupFiles.writeFileAtomicallyWithOps(
+                    root,
+                    "target.bin",
+                    newBytes,
+                    writeOps
+                )
+            }.exceptionOrNull()
+            assertTrue(error is IllegalStateException)
+            assertTrue(target.exists())
+            assertArrayEquals(oldBytes, target.readBytes())
+            val temp = requireNotNull(writeOps.capturedTemp)
+            assertEquals(root.canonicalFile, requireNotNull(temp.parentFile).canonicalFile)
+            assertFalse(temp.exists())
+            assertTrue(tempFilesIn(root).isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    // ---------------------------------------------------------------------
     // Test helpers
     // ---------------------------------------------------------------------
 
@@ -985,6 +1516,78 @@ class LatticeBackupReliabilityTest {
         assertEquals(0, cleanupCalls)
         assertEquals(0, purgeCalls)
     }
+
+    private class FakeJournalPreferences(
+        var rawValue: Any? = null,
+        var present: Boolean = rawValue != null,
+        var containsFailure: Throwable? = null,
+        var readFailure: Throwable? = null
+    ) : JournalPreferences {
+        var writes = 0
+        var removes = 0
+
+        override fun contains(key: String): Boolean {
+            containsFailure?.let { throw it }
+            return present
+        }
+
+        override fun read(key: String): Any? {
+            readFailure?.let { throw it }
+            return rawValue
+        }
+
+        override fun putString(key: String, value: String): Boolean {
+            writes++
+            rawValue = value
+            present = true
+            return true
+        }
+
+        override fun remove(key: String): Boolean {
+            removes++
+            rawValue = null
+            present = false
+            return true
+        }
+    }
+
+    private class TestAtomicWriteOps(
+        var failWriteAfter: Int? = null,
+        var replaceAction: (File, File) -> Boolean = { tmp, target ->
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            true
+        }
+    ) : AtomicFileWriteOps {
+        var capturedTemp: File? = null
+        var capturedBytesAtReplace: ByteArray? = null
+        var replaceCalled = false
+
+        override fun writeAndSync(tmp: File, bytes: ByteArray) {
+            capturedTemp = tmp
+            val failAfter = failWriteAfter
+            if (failAfter != null) {
+                FileOutputStream(tmp).use { output ->
+                    output.write(bytes, 0, minOf(failAfter, bytes.size))
+                    output.flush()
+                }
+                throw IOException("simulated interrupted write")
+            }
+            FileOutputStream(tmp).use { output ->
+                output.write(bytes)
+                output.flush()
+                output.fd.sync()
+            }
+        }
+
+        override fun replace(tmp: File, target: File): Boolean {
+            replaceCalled = true
+            capturedBytesAtReplace = tmp.readBytes()
+            return replaceAction(tmp, target)
+        }
+    }
+
+    private fun tempFilesIn(dir: File): List<File> =
+        dir.listFiles().orEmpty().filter { LatticeBackupFiles.isRestoreTempName(it.name) }
 
     private fun encryptMetadata(metadataJson: String): ByteArray {
         val snapshot = "LBSNtest-snapshot".toByteArray(Charsets.UTF_8)

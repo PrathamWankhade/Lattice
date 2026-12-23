@@ -257,3 +257,114 @@ internal fun RestoreIncompleteDialog(
         }
     )
 }
+
+/**
+ * Blocking screen for a corrupt recovery journal.
+ *
+ * This screen is shown when the identity restore or metadata restore journal
+ * exists but cannot be read/decoded. It never generates a replacement identity,
+ * clears the journal, or wipes data automatically; the only action is to
+ * re-read the journal and remain blocked while it is still corrupt.
+ */
+@Composable
+internal fun CorruptJournalRecoveryScreen(
+    journalType: String,
+    reason: String,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val haptics = rememberLatticeHaptics()
+    val identityJournal = journalType == "identity"
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(LatticeColors.Canvas)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 18.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(LatticeShapes.CardSmall)
+                    .background(LatticeColors.SurfaceHigh),
+                contentAlignment = Alignment.Center
+            ) {
+                LatticeIcon(
+                    glyph = LatticeGlyph.ERROR,
+                    contentDescription = null,
+                    tint = LatticeColors.Danger,
+                    gradient = false,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column {
+                Text(
+                    text = "Recovery journal damaged",
+                    style = LatticeType.Display.copy(fontSize = 24.sp, lineHeight = 28.sp),
+                    color = LatticeColors.TextPrimary
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                MonoLabel("RECOVERY BLOCKED")
+            }
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        HairlineDivider()
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(LatticeShapes.Card)
+                .background(LatticeColors.Panel)
+                .border(1.dp, LatticeColors.Danger.copy(alpha = 0.45f), LatticeShapes.Card)
+                .padding(14.dp)
+        ) {
+            Text(
+                text = if (identityJournal) {
+                    "The identity recovery journal could not be read. Automatic " +
+                        "recovery is blocked so Lattice cannot generate a new identity " +
+                        "or wipe existing data while the journal state is unknown."
+                } else {
+                    "The backup restore progress journal could not be read. Automatic " +
+                        "recovery is blocked so Lattice cannot resume or overwrite data " +
+                        "from an uncertain restore state."
+                },
+                style = LatticeType.BodySecondary,
+                color = LatticeColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "Technical detail: $reason",
+                style = LatticeType.MonoLabel.copy(fontSize = 11.sp),
+                color = LatticeColors.TextTertiary
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            LatticePrimaryButton(
+                label = if (identityJournal) {
+                    "Retry identity recovery"
+                } else {
+                    "Retry restore recovery"
+                },
+                glyph = LatticeGlyph.REFRESH,
+                onClick = {
+                    haptics.softTap()
+                    onRetry()
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "Retry only re-reads the journal. Lattice will not clear the " +
+                    "journal, create a fresh identity, or wipe existing data automatically. " +
+                    "MESSAGING IS PAUSED UNTIL THE JOURNAL CAN BE READ.",
+                style = LatticeType.Caption,
+                color = LatticeColors.TextTertiary
+            )
+        }
+    }
+}

@@ -395,15 +395,31 @@ fun LatticeApp(
     val identityRestoreTracker = remember(context) {
         IdentityRestoreTracker(PrefsIdentityRestoreStorage(context))
     }
-    val restoreProgressTracker = remember(context) {
-        RestoreProgressTracker(PrefsRestoreProgressStorage(context))
-    }
     // Load recovery state, handling absent/valid/corrupt journals explicitly.
+    var identityRecoveryOutcome by remember {
+        mutableStateOf(if (demo) null else loadIdentityRestore(context))
+    }
+    var restoreRecoveryOutcome by remember {
+        mutableStateOf(if (demo) null else loadRestoreProgress(context))
+    }
+    // Derived states for backward compatibility with existing UI
     var identityRecovery by remember {
-        mutableStateOf(if (demo) null else loadIdentityRestoreOrNull(context))
+        mutableStateOf(if (demo) null else {
+            val o = identityRecoveryOutcome
+            when (o) {
+                is JournalLoadOutcome.Valid -> o.value
+                else -> null
+            }
+        })
     }
     var restoreRecovery by remember {
-        mutableStateOf(if (demo) null else loadRestoreProgressOrNull(context))
+        mutableStateOf(if (demo) null else {
+            val o = restoreRecoveryOutcome
+            when (o) {
+                is JournalLoadOutcome.Valid -> o.value
+                else -> null
+            }
+        })
     }
     // Resume the clean-break migration after process death: if identity restore
     // already completed, reopen on the backup-restore step instead of ordinary
@@ -432,7 +448,12 @@ fun LatticeApp(
             profileOnboarded = onboarded,
             markMigrationIdentityRestored = { markMigrationIdentityRestored(context) }
         )
-        identityRecovery = loadIdentityRestoreOrNull(context)
+        identityRecoveryOutcome = loadIdentityRestore(context)
+        val identityOutcome = identityRecoveryOutcome
+        identityRecovery = when (identityOutcome) {
+            is JournalLoadOutcome.Valid -> identityOutcome.value
+            else -> null
+        }
         profile = profileStore.load()
         if (!onboarded && migrationIdentityRestored(context)) {
             showMigration = true
@@ -443,7 +464,12 @@ fun LatticeApp(
     fun finishOnboarding(saved: LatticeProfile) {
         profile = saved
         clearMigrationIdentityRestored(context)
-        restoreRecovery = loadRestoreProgressOrNull(context)
+        restoreRecoveryOutcome = loadRestoreProgress(context)
+        val restoreOutcome = restoreRecoveryOutcome
+        restoreRecovery = when (restoreOutcome) {
+            is JournalLoadOutcome.Valid -> restoreOutcome.value
+            else -> null
+        }
         if (!demo) {
             service?.broadcastProfile(
                 saved.displayName,
@@ -459,44 +485,102 @@ fun LatticeApp(
         if (profile.onboarded) clearMigrationIdentityRestored(context)
     }
 
-    // Blocking recovery for an interrupted identity wipe/rebuild/bookkeeping.
-    // This runs before onboarding or the main shell can render, and never
-    // generates a replacement identity or wipes data by itself.
-    identityRecovery?.let { interrupted ->
-        IdentityRecoveryScreen(
-            progress = interrupted,
-            currentIdentityHex = selfKey.takeIf {
-                identityKey.size == 32 && identityKey.any { byte -> byte != 0.toByte() }
-            },
-            onRestoreIdentity = { edSeed, xSeed ->
-                val ok = service?.restoreIdentity(
-                    edSeed,
-                    xSeed,
-                    confirmedReplace = true
-                ) ?: false
-                if (service != null) {
-                    profile = profileStore.load()
-                    bumpPeerAvatars()
+    // Handle corrupt identity journal: show blocking recovery screen.
+    val identityOutcome = identityRecoveryOutcome
+    when (identityOutcome) {
+        is JournalLoadOutcome.Corrupt -> {
+            CorruptJournalRecoveryScreen(
+                journalType = "identity",
+                reason = identityOutcome.reason,
+                onRetry = {
+                    identityRecoveryOutcome = loadIdentityRestore(context)
+                    identityRecovery = when (val r = identityRecoveryOutcome) {
+                        is JournalLoadOutcome.Valid -> r.value
+                        else -> null
+                    }
                 }
-                if (ok) {
-                    finishIdentityRestoreBookkeeping()
-                } else {
-                    identityRecovery = loadIdentityRestoreOrNull(context)
+            )
+            return
+        }
+        is JournalLoadOutcome.Valid -> {
+            // Valid interrupted identity restore - show existing recovery screen
+            IdentityRecoveryScreen(
+                progress = identityOutcome.value,
+                currentIdentityHex = selfKey.takeIf {
+                    identityKey.size == 32 && identityKey.any { byte -> byte != 0.toByte() }
+                },
+                onRestoreIdentity = { edSeed, xSeed ->
+                    val ok = service?.restoreIdentity(
+                        edSeed,
+                        xSeed,
+                        confirmedReplace = true
+                    ) ?: false
+                    if (service != null) {
+                        profile = profileStore.load()
+                        bumpPeerAvatars()
+                    }
+                    if (ok) {
+                        finishIdentityRestoreBookkeeping()
+                    } else {
+                        identityRecoveryOutcome = loadIdentityRestore(context)
+                        identityRecovery = when (val r = identityRecoveryOutcome) {
+                            is JournalLoadOutcome.Valid -> r.value
+                            else -> null
+                        }
+                    }
+                    ok
+                },
+                onContinueRestored = {
+                    val ok = service?.finishInterruptedIdentityRestore() ?: false
+                    if (ok) {
+                        finishIdentityRestoreBookkeeping()
+                        bumpPeerAvatars()
+                    } else {
+                        identityRecoveryOutcome = loadIdentityRestore(context)
+                        identityRecovery = when (val r = identityRecoveryOutcome) {
+                            is JournalLoadOutcome.Valid -> r.value
+                            else -> null
+                        }
+                    }
+                    ok
                 }
-                ok
-            },
-            onContinueRestored = {
-                val ok = service?.finishInterruptedIdentityRestore() ?: false
-                if (ok) {
-                    finishIdentityRestoreBookkeeping()
-                    bumpPeerAvatars()
-                } else {
-                    identityRecovery = loadIdentityRestoreOrNull(context)
+            )
+            return
+        }
+        is JournalLoadOutcome.Absent -> {
+            // No interrupted identity restore, proceed normally
+        }
+        else -> {
+            // Exhaustiveness - should never reach here
+        }
+    }
+
+    // Handle corrupt metadata restore journal: show blocking recovery screen.
+    val restoreOutcome = restoreRecoveryOutcome
+    when (restoreOutcome) {
+        is JournalLoadOutcome.Corrupt -> {
+            CorruptJournalRecoveryScreen(
+                journalType = "metadata",
+                reason = restoreOutcome.reason,
+                onRetry = {
+                    restoreRecoveryOutcome = loadRestoreProgress(context)
+                    restoreRecovery = when (val r = restoreRecoveryOutcome) {
+                        is JournalLoadOutcome.Valid -> r.value
+                        else -> null
+                    }
                 }
-                ok
-            }
-        )
-        return
+            )
+            return
+        }
+        is JournalLoadOutcome.Valid -> {
+            // Valid interrupted metadata restore - will be handled later in the UI
+        }
+        is JournalLoadOutcome.Absent -> {
+            // No interrupted metadata restore
+        }
+        else -> {
+            // Exhaustiveness - should never reach here
+        }
     }
 
     // First launch after install/update: explain Lattice and create the local
@@ -644,7 +728,12 @@ fun LatticeApp(
                     }
                 },
                 onFailure = { error ->
-                    restoreRecovery = loadRestoreProgressOrNull(context)
+                    restoreRecoveryOutcome = loadRestoreProgress(context)
+                    val restoreOutcome = restoreRecoveryOutcome
+                    restoreRecovery = when (restoreOutcome) {
+                        is JournalLoadOutcome.Valid -> restoreOutcome.value
+                        else -> null
+                    }
                     notice = "RESTORE FAILED • ${error.message.orEmpty()}"
                 }
             )
@@ -2100,7 +2189,11 @@ fun LatticeApp(
                             onSuccess = { summary ->
                                 restorePlan = null
                                 restoreError = null
-                                restoreRecovery = null
+                                restoreRecoveryOutcome = loadRestoreProgress(context)
+                                restoreRecovery = when (val outcome = restoreRecoveryOutcome) {
+                                    is JournalLoadOutcome.Valid -> outcome.value
+                                    else -> null
+                                }
                                 profile = profileStore.load()
                                 groups = groupStore.loadGroups()
                                 groupMessages = groupStore.loadMessages()
@@ -2125,7 +2218,12 @@ fun LatticeApp(
                                 refreshThreadMeta()
                                 service?.reloadMessages()
                                 bumpPeerAvatars()
-                                restoreRecovery = loadRestoreProgressOrNull(context)
+                                restoreRecoveryOutcome = loadRestoreProgress(context)
+                                val restoreOutcome = restoreRecoveryOutcome
+                                restoreRecovery = when (restoreOutcome) {
+                                    is JournalLoadOutcome.Valid -> restoreOutcome.value
+                                    else -> null
+                                }
                                 restoreError = error.message
                                     ?.takeIf(String::isNotBlank)
                                     ?: "Restore failed"
@@ -2138,12 +2236,18 @@ fun LatticeApp(
         )
     }
 
+    // Handle interrupted metadata restore (valid journal) in normal shell.
     if (restorePlan == null && restoreRecovery != null) {
         val interrupted = restoreRecovery!!
         RestoreIncompleteDialog(
             progress = interrupted,
             onRetry = {
-                restoreRecovery = null
+                restoreRecoveryOutcome = loadRestoreProgress(context)
+                val restoreOutcome = restoreRecoveryOutcome
+                restoreRecovery = when (restoreOutcome) {
+                    is JournalLoadOutcome.Valid -> restoreOutcome.value
+                    else -> null
+                }
                 notice = null
                 restoreLauncher.launch("*/*")
             },
@@ -2154,6 +2258,9 @@ fun LatticeApp(
             }
         )
     }
+
+    // Corruption is blocked before the shell is composed above; valid
+    // interrupted restores keep the retry prompt in the normal shell.
 }
 
 /**

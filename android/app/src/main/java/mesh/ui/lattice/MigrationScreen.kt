@@ -74,16 +74,9 @@ fun MigrationScreen(
     var identityRestored by rememberSaveable {
         mutableStateOf(migrationIdentityRestored(context))
     }
-    val restoreProgressTracker = remember(context) {
-        RestoreProgressTracker(PrefsRestoreProgressStorage(context))
-    }
-    // Load restore progress state: null for absent, throw for corrupt.
-    var restoreProgress by remember {
-        mutableStateOf(when (val result = restoreProgressTracker.currentOrCorrupt()) {
-            is JournalLoadResult.Absent -> null
-            is JournalLoadResult.Valid -> result.value
-            is JournalLoadResult.Corrupt -> throw IllegalStateException(result.reason)
-        })
+    // Load restore progress state using the new three-state outcome.
+    var restoreProgressOutcome by remember {
+        mutableStateOf(loadRestoreProgress(context))
     }
 
     fun markIdentityRestored(): Boolean {
@@ -144,9 +137,22 @@ fun MigrationScreen(
     }
 
     BackHandler(
-        enabled = restoredSummary == null && !showIdentityDialog && backupPlan == null && !backupBusy
+        enabled = restoreProgressOutcome !is JournalLoadOutcome.Corrupt &&
+            restoredSummary == null && !showIdentityDialog && backupPlan == null && !backupBusy
     ) {
         onBack()
+    }
+
+    val corruptRestoreProgress = restoreProgressOutcome as? JournalLoadOutcome.Corrupt
+    if (corruptRestoreProgress != null) {
+        CorruptJournalRecoveryScreen(
+            journalType = "metadata",
+            reason = corruptRestoreProgress.reason,
+            onRetry = {
+                restoreProgressOutcome = loadRestoreProgress(context)
+            }
+        )
+        return
     }
 
     Column(
@@ -337,134 +343,101 @@ fun MigrationScreen(
                     )
                 }
             } else {
-                restoreProgress?.let { progress ->
-                    MigrationCard(borderTone = LatticeColors.Amber.copy(alpha = 0.45f)) {
-                        Text(
-                            text = "Previous restore incomplete",
-                            style = LatticeType.Title,
-                            color = LatticeColors.TextPrimary
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = when (progress.stage) {
-                                RestoreProgressStage.SNAPSHOT_PENDING ->
-                                    "The last backup restore stopped before message import " +
-                                        "finished. The database transaction was not completed."
-                                RestoreProgressStage.SNAPSHOT_COMMITTED ->
-                                    "Messages from the last backup were imported, but profile, " +
-                                        "groups, media or other metadata were not finished."
-                                RestoreProgressStage.METADATA_APPLYING ->
-                                    "Messages were imported, but restoring profile, groups, " +
-                                        "media or metadata stopped partway and may be partial."
-                            },
-                            style = LatticeType.BodySecondary,
-                            color = LatticeColors.TextSecondary
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "Choose the same backup file again to retry safely. " +
-                                "Message import is idempotent and will not create duplicates.",
-                            style = LatticeType.Caption,
-                            color = LatticeColors.TextTertiary
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        LatticePrimaryButton(
-                            label = "Retry with backup file",
-                            glyph = LatticeGlyph.REFRESH,
-                            enabled = identityRestored && !backupBusy,
-                            onClick = {
-                                haptics.softTap()
-                                statusMessage = null
-                                pickBackupLauncher.launch("*/*")
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                RestoreProgressContent(
+                    restoreProgressOutcome = restoreProgressOutcome,
+                    retryEnabled = identityRestored && !backupBusy,
+                    onRetry = {
+                        statusMessage = null
+                        pickBackupLauncher.launch("*/*")
+                    },
+                    onRetryCorrupt = {
+                        restoreProgressOutcome = loadRestoreProgress(context)
                     }
+                )
+            }
+
+            MigrationCard(borderTone = LatticeColors.Cyan.copy(alpha = 0.35f)) {
+                Text(
+                    text = "Restore now",
+                    style = LatticeType.Title,
+                    color = LatticeColors.TextPrimary
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+
+                StepActionCard(
+                    number = "1",
+                    title = "Restore identity",
+                    detail = if (identityRestored) {
+                        "Identity restored. Local data from the previous identity was " +
+                            "wiped as expected."
+                    } else {
+                        "Paste the recovery code from v2.4.0. You will see the restored " +
+                            "fingerprint and confirm before local state is replaced."
+                    },
+                    done = identityRestored,
+                    actionLabel = if (identityRestored) "Restored" else "Enter recovery code",
+                    enabled = !identityRestored && !backupBusy,
+                    onClick = {
+                        haptics.softTap()
+                        showIdentityDialog = true
+                    }
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                StepActionCard(
+                    number = "2",
+                    title = "Restore data backup",
+                    detail = if (!identityRestored) {
+                        "Restore your identity first. Data backups are tied to the " +
+                            "identity that created them."
+                    } else {
+                        "Choose your encrypted v2.4.1 backup or old v2.4.0 JSON file. " +
+                            "You will confirm what will be replaced before import begins."
+                    },
+                    done = false,
+                    actionLabel = "Choose backup file",
+                    enabled = identityRestored && !backupBusy,
+                    onClick = {
+                        haptics.softTap()
+                        statusMessage = null
+                        pickBackupLauncher.launch("*/*")
+                    }
+                )
+
+                statusMessage?.let { message ->
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = message,
+                        style = LatticeType.Caption,
+                        color = if (statusIsError) LatticeColors.Danger else LatticeColors.Amber
+                    )
                 }
 
-                MigrationCard(borderTone = LatticeColors.Cyan.copy(alpha = 0.35f)) {
+                if (identityRestored) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    LatticePrimaryButton(
+                        label = "Continue without backup",
+                        glyph = LatticeGlyph.CHEVRON,
+                        onClick = {
+                            haptics.softTap()
+                            clearMigrationMarker()
+                            val saved = profileStore.completeOnboarding(
+                                displayName = "",
+                                about = "",
+                                photoPath = null
+                            )
+                            onComplete(saved)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Restore now",
-                        style = LatticeType.Title,
-                        color = LatticeColors.TextPrimary
+                        text = "You can restore a backup later from Settings → " +
+                            "Restore backup.",
+                        style = LatticeType.Caption,
+                        color = LatticeColors.TextTertiary
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    StepActionCard(
-                        number = "1",
-                        title = "Restore identity",
-                        detail = if (identityRestored) {
-                            "Identity restored. Local data from the previous identity was " +
-                                "wiped as expected."
-                        } else {
-                            "Paste the recovery code from v2.4.0. You will see the restored " +
-                                "fingerprint and confirm before local state is replaced."
-                        },
-                        done = identityRestored,
-                        actionLabel = if (identityRestored) "Restored" else "Enter recovery code",
-                        enabled = !identityRestored && !backupBusy,
-                        onClick = {
-                            haptics.softTap()
-                            showIdentityDialog = true
-                        }
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    StepActionCard(
-                        number = "2",
-                        title = "Restore data backup",
-                        detail = if (!identityRestored) {
-                            "Restore your identity first. Data backups are tied to the " +
-                                "identity that created them."
-                        } else {
-                            "Choose your encrypted v2.4.1 backup or old v2.4.0 JSON file. " +
-                                "You will confirm what will be replaced before import begins."
-                        },
-                        done = false,
-                        actionLabel = "Choose backup file",
-                        enabled = identityRestored && !backupBusy,
-                        onClick = {
-                            haptics.softTap()
-                            statusMessage = null
-                            pickBackupLauncher.launch("*/*")
-                        }
-                    )
-
-                    statusMessage?.let { message ->
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = message,
-                            style = LatticeType.Caption,
-                            color = if (statusIsError) LatticeColors.Danger else LatticeColors.Amber
-                        )
-                    }
-
-                    if (identityRestored) {
-                        Spacer(modifier = Modifier.height(14.dp))
-                        LatticePrimaryButton(
-                            label = "Continue without backup",
-                            glyph = LatticeGlyph.CHEVRON,
-                            onClick = {
-                                haptics.softTap()
-                                clearMigrationMarker()
-                                val saved = profileStore.completeOnboarding(
-                                    displayName = "",
-                                    about = "",
-                                    photoPath = null
-                                )
-                                onComplete(saved)
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "You can restore a backup later from Settings → " +
-                                "Restore backup.",
-                            style = LatticeType.Caption,
-                            color = LatticeColors.TextTertiary
-                        )
-                    }
                 }
             }
         }
@@ -520,7 +493,7 @@ fun MigrationScreen(
                                 backupPlan = null
                                 backupError = null
                                 restoredSummary = summary
-                                restoreProgress = null
+                                restoreProgressOutcome = loadRestoreProgress(context)
                                 // Backup restore also sets onboarded_v2, so the
                                 // migration step is complete even if the process
                                 // dies before Open Lattice is pressed.
@@ -530,11 +503,7 @@ fun MigrationScreen(
                                 haptics.doubleSoftTap()
                             },
                             onFailure = { error ->
-                                restoreProgress = when (val result = restoreProgressTracker.currentOrCorrupt()) {
-                                    is JournalLoadResult.Absent -> null
-                                    is JournalLoadResult.Valid -> result.value
-                                    is JournalLoadResult.Corrupt -> throw IllegalStateException(result.reason)
-                                }
+                                restoreProgressOutcome = loadRestoreProgress(context)
                                 backupError = error.message ?: "Restore failed"
                             }
                         )
@@ -542,6 +511,68 @@ fun MigrationScreen(
                 }
             }
         )
+    }
+}
+
+@Composable
+internal fun RestoreProgressContent(
+    restoreProgressOutcome: JournalLoadOutcome<RestoreProgress>,
+    retryEnabled: Boolean,
+    onRetry: () -> Unit,
+    onRetryCorrupt: () -> Unit
+) {
+    when (val progressOutcome = restoreProgressOutcome) {
+        is JournalLoadOutcome.Valid -> {
+            val progress = progressOutcome.value
+            MigrationCard(borderTone = LatticeColors.Amber.copy(alpha = 0.45f)) {
+                Text(
+                    text = "Previous restore incomplete",
+                    style = LatticeType.Title,
+                    color = LatticeColors.TextPrimary
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = when (progress.stage) {
+                        RestoreProgressStage.SNAPSHOT_PENDING ->
+                            "The last backup restore stopped before message import " +
+                                "finished. The database transaction was not completed."
+                        RestoreProgressStage.SNAPSHOT_COMMITTED ->
+                            "Messages from the last backup were imported, but profile, " +
+                                "groups, media or other metadata were not finished."
+                        RestoreProgressStage.METADATA_APPLYING ->
+                            "Messages were imported, but restoring profile, groups, " +
+                                "media or metadata stopped partway and may be partial."
+                    },
+                    style = LatticeType.BodySecondary,
+                    color = LatticeColors.TextSecondary
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Choose the same backup file again to retry safely. " +
+                        "Message import is idempotent and will not create duplicates.",
+                    style = LatticeType.Caption,
+                    color = LatticeColors.TextTertiary
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                LatticePrimaryButton(
+                    label = "Retry with backup file",
+                    glyph = LatticeGlyph.REFRESH,
+                    enabled = retryEnabled,
+                    onClick = onRetry,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+        is JournalLoadOutcome.Corrupt -> {
+            CorruptJournalRecoveryScreen(
+                journalType = "metadata",
+                reason = progressOutcome.reason,
+                onRetry = onRetryCorrupt
+            )
+        }
+        is JournalLoadOutcome.Absent -> {
+            // No interrupted restore, nothing to show.
+        }
     }
 }
 

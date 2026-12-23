@@ -63,6 +63,8 @@ import mesh.ui.lattice.IdentityRestoreTracker
 import mesh.ui.lattice.JournalLoadResult
 import mesh.ui.lattice.LatticeBackup
 import mesh.ui.lattice.PrefsIdentityRestoreStorage
+import mesh.ui.lattice.RecoveryStartupDecision
+import mesh.ui.lattice.identityRestoreStartupDecision
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -428,12 +430,12 @@ class MeshForegroundService : Service() {
         // replacement identity on startup. Stay bound for the recovery screen
         // and wait for explicit recovery-code retry or a verified continue.
         val identityLoadResult = IdentityRestoreTracker(PrefsIdentityRestoreStorage(this)).currentOrCorrupt()
-        when (identityLoadResult) {
-            is JournalLoadResult.Absent -> {
+        when (identityRestoreStartupDecision(identityLoadResult)) {
+            RecoveryStartupDecision.PROCEED -> {
                 // No interrupted identity restore; proceed normally.
             }
-            is JournalLoadResult.Valid -> {
-                val interruptedIdentity = identityLoadResult.value
+            RecoveryStartupDecision.AWAIT_RECOVERY -> {
+                val interruptedIdentity = (identityLoadResult as JournalLoadResult.Valid).value
                 Log.w(
                     TAG,
                     "Interrupted identity restore (${interruptedIdentity.stage.wire}); " +
@@ -441,13 +443,10 @@ class MeshForegroundService : Service() {
                 )
                 return
             }
-            is JournalLoadResult.Corrupt -> {
-                Log.e(TAG, "Corrupted identity restore journal: ${identityLoadResult.reason}; refusing to start node")
+            RecoveryStartupDecision.BLOCK_CORRUPT -> {
+                val reason = (identityLoadResult as JournalLoadResult.Corrupt).reason
+                Log.e(TAG, "Corrupted identity restore journal: $reason; refusing to start node")
                 stopSelf()
-                return
-            }
-            else -> {
-                // Exhaustiveness for sealed interface.
                 return
             }
         }

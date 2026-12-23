@@ -1,213 +1,201 @@
-# Lattice v2.4.1 Reliability Fixes — Implementation Summary
+# Lattice v2.4.1 — Validation Summary
 
-**Branch:** `main` | **HEAD:** `07e855971cc624b553d71f095da6dfc4ed35a7df` | **Date:** 2026-12-22
+**Repository:** `D:\Lattice`
+**Branch:** `main`
+**Baseline HEAD:** `c37def02e7c0e54adc96684004cbf589824ffd60`
+**Validation date:** 2026-12-23
 
----
-
-## ✅ Verification Commands (All Pass)
-
-| Command | Result |
-|---------|--------|
-| `gradlew :app:testDebugUnitTest` | **BUILD SUCCESSFUL** — 27+ JVM tests pass (including 13 new reliability tests) |
-| `cargo test -p mesh-store -p mesh-ffi` | **All 60 tests pass** (24 FFI + 36 store, including backup snapshot/legacy idempotency tests) |
-| `:app:assembleDebug` | **BUILD SUCCESSFUL** — Debug APK assembled |
+This file supersedes the earlier v2.4.1 validation summary. Earlier counts and
+device claims are separated from commands actually executed in this session.
 
 ---
 
-## 📋 F1–F6 Status
+## Commands Executed (Fresh, After Final Edits)
 
-| Finding | Requirement | Status | Evidence |
-|---------|-------------|--------|----------|
-| **F1** | Enforce 11 MiB aggregate embedded-file limit during decode/restore for all backup formats; reject before allocation; add below/at/above boundary tests | ✅ **Done** | `LatticeBackupFormat.kt`: `preflightEmbeddedFiles()` + `EmbeddedFileBudget` runs before any Base64 decode; `decodeMetadataForRestore`/`decodeLegacyForRestore` distinguish aggregate-limit from malformed; unit tests cover below/at/above boundary for v2 & legacy |
-| **F2** | Validate input size & declared lengths before allocation; overflow-safe arithmetic; stable user-readable errors; no mutation on rejected input; test truncated/oversized/malformed/adversarial lengths | ✅ **Done** | `LatticeBackupIO.kt`: `LatticeBackupInputReader` bounds reads by `MAX_ENVELOPE_BYTES`/`MAX_LEGACY_JSON_BYTES`; preflight `ContentResolver` size; 44-byte header + u32-safe `Long` checks; `BackupReadException` with stable errors; tests confirm no allocation on oversized/truncated/malformed inputs |
-| **F3** | Identify all restore mutations; clean temp files after failure/interruption; atomic individual file replacement; idempotent retries; never report partial metadata as complete; durable restore-progress tracking; resume/safely retry after process death; no cross-store atomicity claim | ✅ **Done** | `LatticeRecoveryState.kt`: `RestoreProgressTracker`/`RestoreExecution` + `PrefsRestoreProgressStorage` (`lattice_restore_progress`); stages `snapshot_pending → snapshot_committed → metadata_applying`; marker written after validation/auth/identity; cleared only after full metadata success; `LatticeBackupFiles.cleanupRestoreTemps()` scans `.restore-<digits>.tmp` at app startup + after valid restore begin; `writeFileAtomically` uses rename fallback; metadata stores (`LatticeProfileStore`, `LatticeGroups`, `LatticeChatMetaStore`, `LatticeReactionStore`) now return/verify `commit()`; tests cover process death at each stage, metadata failure retains marker, retry doesn't duplicate snapshot |
-| **F6** | Persist explicit identity restoration states; handle process death during wipe/reconstruction/marker persistence; detect incomplete ops on startup + show actionable recovery; never silently generate replacement identity or wipe user data; preserve identity-before-backup order | ✅ **Done** | `LatticeRecoveryState.kt`: `IdentityRestoreTracker`/`PrefsIdentityRestoreStorage` (`lattice_identity_restore_journal`); phases `before_wipe → wiping → rebuilding → restored`; journal exempted from `IdentityChangeWipe.isPreservedPrefsName`; `MeshForegroundService.onCreate` checks journal before keygen/openNode, defers node startup if incomplete; `finishInterruptedIdentityRestore` only auto-continues `restored` with `allowGenerateFreshIdentity=false`; `completeIdentityRestoreTracking` writes migration marker first (when not onboarded), then clears journal; `IdentityRecoveryScreen` (blocking) + `RestoreIncompleteDialog` offer actionable retry; tests cover all phase transitions, wipe journal preservation, migration marker ordering, crash recovery |
+| Command | Working directory | Result |
+|---------|-------------------|--------|
+| `.\gradlew.bat :app:testDebugUnitTest --console=plain` | `D:\Lattice\android` | **BUILD SUCCESSFUL** — 59 tests, 0 failures/errors/skipped |
+| `.\gradlew.bat :app:assembleDebug --console=plain` | `D:\Lattice\android` | **BUILD SUCCESSFUL** — debug APK assembled |
+| `cargo test -p mesh-store -p mesh-ffi` | `D:\Lattice` | **exit 0** — 61 passed, 0 failed/ignored |
 
----
+### Exact JVM Test Counts (JUnit XML)
 
-## 📁 Changed Files — Explanations
+| Test class | Tests | Failures | Errors | Skipped |
+|------------|------:|---------:|-------:|--------:|
+| `mesh.ui.lattice.LatticeBackupFormatTest` | 12 | 0 | 0 | 0 |
+| `mesh.ui.lattice.LatticeBackupReliabilityTest` | 32 | 0 | 0 | 0 |
+| `mesh.ui.lattice.LatticeProfileFreshnessTest` | 5 | 0 | 0 | 0 |
+| `mesh.ui.lattice.LatticeProfileSigningTest` | 3 | 0 | 0 | 0 |
+| `mesh.ui.lattice.Pbkdf2Test` | 2 | 0 | 0 | 0 |
+| `mesh.ui.lattice.RecoveryCodeTest` | 5 | 0 | 0 | 0 |
+| **Total** | **59** | **0** | **0** | **0** |
 
-### New Files (Implementation)
+### Exact Rust Test Counts (Cargo Output)
 
-| File | Purpose |
-|------|---------|
-| `android/app/src/main/java/mesh/ui/lattice/LatticeBackupFormat.kt` | F1/F2 format layer: stable errors (`LatticeBackupErrors`), strict Base64 length pre-check, `LatticeBackupEnvelope.checkHeader` with u32-safe bounds, `EmbeddedFileBudget` preflight before decode, restore parsers `decodeMetadataForRestore`/`decodeLegacyForRestore` distinguishing aggregate-limit from malformed |
-| `android/app/src/main/java/mesh/ui/lattice/LatticeBackupIO.kt` | F2 bounded I/O: `LatticeBackupInputReader.readBackupFile`/`inspectKind`/`readPlainBounded` with preflight size + declared-length checks; legacy reader bounded; strict UTF-8 helper; `LatticeBackupFiles`: temp cleanup (`.restore-<digits>.tmp`), atomic `writeFileAtomically` with rename fallback + traversal guard |
-| `android/app/src/main/java/mesh/ui/lattice/LatticeRecoveryState.kt` | F3/F6 pure state models: `RestoreProgressStage/Progress/Codec/Storage/Tracker/Execution`; `IdentityRestoreStage/Progress/Codec/Storage/Tracker`; `completeIdentityRestoreTracking` (marker-first, then clear); `clearIdentityRestoreJournal` |
-| `android/app/src/main/java/mesh/ui/lattice/RecoveryScreens.kt` | F3/F6 UI: blocking `IdentityRecoveryScreen` (Continue/Enter recovery code); `RestoreIncompleteDialog` (Choose backup / Not now) |
-| `android/app/src/main/java/mesh/ui/lattice/LatticeRestoreFlow.kt` | Pure orchestration for encrypted/legacy restore after validation; uses `RestoreExecution` for durable progress |
-| `android/app/src/test/java/mesh/ui/lattice/LatticeBackupReliabilityTest.kt` | **13 new JVM tests** covering F1 (3), F2 (4), F3 (4), F6 (2) with pure helpers (no Robolectric) |
-| `android/app/src/test/java/mesh/ui/lattice/LatticeBackupFormatTest.kt` | Existing 12 format tests (unchanged, still pass) |
-| `android/app/src/test/java/mesh/ui/lattice/Pbkdf2Test.kt` | PBKDF2 test (pre-existing) |
+| Target | Tests | Result |
+|--------|------:|--------|
+| `mesh-ffi` unit tests | 24 | 24 passed, 0 failed, 0 ignored |
+| `mesh-store` unit tests | 37 | 37 passed, 0 failed, 0 ignored |
+| `mesh-store` doc-tests | 0 | 0 passed |
+| **Total** | **61** | **61 passed** |
 
-### Modified Files (Wiring / Hardening)
+Output notes:
 
-| File | Changes |
-|------|---------|
-| `LatticeBackup.kt` | `inspect` → `declaredFileSize` + `LatticeBackupInputReader.inspectKind`; `restore` → `readBackupFile`; removed old unbounded readers; `restoreEncrypted`/`restoreLegacy` now validate fully via `restoreEncryptedBackupFlow`/`restoreLegacyBackupFlow` before `tracker.begin`; metadata apply checks `commit()` results and throws on failure |
-| `LatticeApp.kt` | Startup: temp cleanup `LaunchedEffect`; `finishIdentityRestoreBookkeeping`; blocking `IdentityRecoveryScreen` before onboarding/shell; `RestoreIncompleteDialog` shown in normal shell when `restoreRecovery != null`; normal `IdentityScreen` `onRestore` callback completes identity journal via `finishIdentityRestoreBookkeeping`; returns success only when bookkeeping succeeds; `bumpPeerAvatars` moved before first use |
-| `MeshForegroundService.kt` | Startup: `LatticeBackup.cleanupRestoreTemps(this)` before identity journal check; `restoreIdentity` persists `before_wipe` → `wiping` → `rebuilding`; `startRebuiltNode` starts background loops; `openNode` refuses fresh identity when `allowGenerateFreshIdentity=false`; `backgroundLoopsStarted` guard |
-| `IdentityChangeWipe.kt` | `isPreservedPrefsName` adds `IDENTITY_RESTORE_PREFS` (`lattice_identity_restore_journal`) exemption so journal survives wipe |
-| `LatticeProfile.kt` | `restore`: checks `commit()` result; deletes old photo **after** successful commit |
-| `LatticeGroups.kt` | `saveGroups`/`saveMessages`: return `Boolean` commit result |
-| `LatticeChatMetaStore.kt` | `replaceAll`: return `Boolean` commit result |
-| `LatticeChatPayload.kt` | `LatticeReactionStore.restore`: return `Boolean` commit result |
-| `MigrationScreen.kt` | Completion via `completeIdentityRestoreTracking`; incomplete-restore card with retry button; restore failure refreshes tracker state; success clears progress; `markMigrationIdentityRestored` returns `Boolean` |
-| `IdentityScreen.kt` | Uses `IdentityRestoreDialog` and `onRestore` callback; journal completion handled from `LatticeApp` callback |
+- `cargo test` reported three pre-existing unused-variable warnings in
+  `crates/store/src/backup.rs` and SQLCipher `ERROR CORE` lines from negative
+  wrong-key tests; all tests passed and cargo exited `0`.
+- Debug APK artifact produced at
+  `android/app/build/outputs/apk/debug/app-debug.apk` by `:app:assembleDebug`.
 
 ---
 
-## 🧪 Test Results Summary
+## Release-Blocker Findings Validated This Pass
+
+| Finding | Result | Fresh Evidence |
+|---------|--------|----------------|
+| **A — Corrupt journals (blocking, no crash loop/bypass)** | **Implemented + JVM-verified at storage/decision level; UI compiles** | 7 new journal tests in `LatticeBackupReliabilityTest`; blocking screens wired in `LatticeApp`, `MigrationScreen`, `RecoveryScreens`; service startup gate updated |
+| **B — Atomic replacement (failure injection/API routing)** | **Verified via JVM failure injection + host platform tests** | 5 new atomic tests in `LatticeBackupReliabilityTest`; injectable `AtomicFileWriteOps` and `AtomicReplaceOps` |
+| **C — Test counts/reports reconciled** | **Verified + reports rewritten** | Fresh XML/Cargo parsing above; all four root reports consistent |
+
+---
+
+## Finding A Validation Details
+
+- Storage tests cover:
+  - genuinely missing key → `Absent`;
+  - blank (`""`), whitespace (`"   \t\n"`), malformed JSON (`"{not-json"`),
+    unsupported version (`2`), invalid stage, negative timestamp, contained
+    null, wrong types (`42`, `true`, list, map) → `Corrupt`;
+  - contains/read exceptions (`SecurityException`, `ClassCastException`) →
+    `Corrupt`;
+  - valid journals round-trip and reload as `Valid`;
+  - load/retry performs zero writes and zero removes on corrupt journals;
+  - startup decisions map absent → `PROCEED`, valid → `AWAIT_RECOVERY`,
+    corrupt → `BLOCK_CORRUPT` for identity and metadata.
+- Source behavior verified by inspection/compile:
+  - `MeshForegroundService.onCreate` gates before Keystore/dbKey/`openNode`;
+    corrupt stops without generating fresh identity or wiping.
+  - `LatticeApp` blocks corrupt identity/metadata before onboarding/shell;
+    retry only reloads.
+  - `MigrationScreen` blocks corrupt restore progress and disables BackHandler
+    bypass.
+  - `CorruptJournalRecoveryScreen` exposes retry only (no dismiss/bypass).
+  - Valid interrupted-restore recovery flow remains.
+- Not executed: Android service runtime test and Compose UI interaction test.
+
+---
+
+## Finding B Validation Details
+
+New tests cover:
+
+1. New destination creation and replacement of existing target with complete
+   current bytes.
+2. Failed replacement (`false` and thrown exception) preserves original bytes
+   and cleans temp.
+3. Interrupted write preserves existing original, leaves new target absent,
+   never calls replacement, cleans temp.
+4. Host platform behavior for API 24/25/26 branches on new and existing
+   targets; target is never partial or deleted.
+5. Deterministic API routing:
+   - API 26 calls atomic move only on success;
+   - API 24/25 call rename only;
+   - `AtomicMoveNotSupportedException` on API 26 falls back to rename;
+   - failed rename returns false preserving original (no delete fallback);
+   - other API 26 exception fails closed without fallback;
+   - end-to-end injected unsupported replacement preserves old bytes and
+     removes only same-directory temp.
+
+Guarantees/limits:
+
+- Temp is always written in the target directory (same filesystem), synced
+  before replacement, and cleaned in `finally`; original is never deleted to
+  force replacement.
+- No portable parent-directory fd fsync exists; power-loss durability of the
+  rename entry is best-effort (process death covered).
+- API 24–25 relies on POSIX `renameTo` semantics; unsupported/failed
+  replacement fails closed.
+- Real Android API 24–25 and API 26+ device tests were not executed.
+
+---
+
+## Verified vs Prior/Unverified Claims
+
+### Verified this session
+
+- Fresh JVM suite: **59 passed**.
+- Fresh Rust suite: **61 passed**.
+- Fresh debug assemble successful.
+- All 12 new Finding A/B tests compiled and passed in the fresh JVM run.
+- Existing tests for F1 snapshot limit, F2/F3 bounded input/zero-read guard,
+  F5 temp naming, profile freshness/signing, PBKDF2, and recovery codes passed
+  in the fresh JVM/Rust runs as applicable.
+
+### Prior-reported / not independently verified this session
+
+- Older reports listed conflicting JVM counts (27, 39, 47) and Rust counts
+  (60/61), and claimed `LatticeApp` crash behavior on corrupt journals; those
+  statements were stale/inconsistent and are superseded by this summary.
+  Baseline `c37def0` source contains 20 reliability tests (47 total JVM source
+  tests); this pass adds 12, giving 59 freshly executed tests.
+- Earlier device/emulator and physical BLE validation claims were not re-run.
+- `adb devices` returned no devices; no AVD was available; no `androidTest`
+  source set or dependencies exist in `android/app/build.gradle`.
+- Production-signed build/release APK validation was not performed.
+- Power-loss rename durability, real provider `AtomicMoveNotSupported`
+  behavior, and Android service/Compose runtime UI were not device-tested.
+
+---
+
+## State Machines (Implemented Behavior)
 
 ```
-JVM Unit Tests (gradlew :app:testDebugUnitTest)
-  • LatticeBackupFormatTest:           12 tests ✅
-  • LatticeBackupReliabilityTest:      13 tests ✅  [NEW]
-  • Pbkdf2Test:                         2 tests ✅
-  • Other app unit tests:               0 tests ✅
-  Total: 27 tests passed
+Recovery journal load outcome
+  missing key                         -> Absent
+  valid current codec                 -> Valid(data)
+  blank/whitespace                     -> Corrupt
+  malformed JSON                       -> Corrupt
+  unsupported version                  -> Corrupt
+  invalid stage / negative timestamp   -> Corrupt
+  wrong preference type / null value   -> Corrupt
+  contains/read exception              -> Corrupt
+  (loading never writes/removes/clears)
 
-Rust Tests (cargo test -p mesh-store -p mesh-ffi)
-  • mesh-ffi:  24 tests ✅
-  • mesh-store: 36 tests ✅  (includes backup snapshot/legacy idempotency, migration, encryption)
-  Total: 60 tests passed
-```
+Startup identity gate (MeshForegroundService.onCreate, before Keystore/dbKey/openNode)
+  Absent  -> PROCEED (normal startup)
+  Valid   -> AWAIT_RECOVERY (defer node for existing RecoveryScreen)
+  Corrupt -> BLOCK_CORRUPT (log, stopSelf, return; no fresh identity/wipe)
 
-**Key New Test Coverage:**
-- F1: `aggregateFileBudgetAcceptsBelowAndAtLimitAcrossPhotoMediaAndAvatars`, `aggregateFileBudgetRejectsAboveLimitForV2Metadata`, `aggregateFileBudgetRejectsBeforeDecodingBytesAndUsesStableErrors`, `legacyFormatEnforcesSameAggregateBudgetAtBoundary`, `oversizedAggregateBackupIsRejectedBeforeRestoreMutationForBothFormats`
-- F2: `inputReaderRejectsOversizedDeclaredEnvelopeWithoutReadingOrAllocatingBody`, `inputReaderRejectsOversizedEnvelopeHeaderBeforeReadingBody`, `inputReaderRejectsTruncatedMalformedAdversarialAndTrailingInputs`, `payloadRejectsAdversarialUnsignedLengthsWithoutOverflow`, `wrongPassphraseMalformedPayloadAndWrongIdentityLeaveNoTrackedMutation`, `malformedMetadataAndPayloadRejectedBeforeMutationWithStableErrors`
-- F3: `restoreProgressSurvivesProcessDeathAtEachDurableStage`, `restoreProgressFailsClosedWhenJournalWriteOrClearFails`, `metadataApplyFailureRetainsIncompleteMarkerAndRetryDoesNotDuplicateSnapshot`, `restoreProgressAcceptsOnlyCurrentCodecAndStages`, `tempFileCleanupRemovesOnlyOrphanRestoreTempsAndAtomicWriteReplacesFile`
-- F6: `identityRestoreJournalPersistsExplicitPhasesAcrossRestarts`, `identityCompletionWritesMigrationMarkerBeforeClearingJournal`, `migrationStateRecoveryResumesAfterDeathDuringMarkerOrJournalClear`, `identityWipeExplicitlyPreservesOnlyIdentityRestoreJournal`
+UI startup
+  corrupt identity journal  -> blocking CorruptJournalRecoveryScreen, return before onboarding/shell
+  corrupt metadata journal  -> blocking CorruptJournalRecoveryScreen, return before onboarding/shell
+  valid identity recovery   -> existing IdentityRecoveryScreen
+  valid metadata restore    -> existing RestoreIncompleteDialog/retry card
+  retry                     -> re-read journal only; never set Absent in memory
 
----
-
-## 🔄 Restore-State Transition Diagram (F3 + F6)
-
-```
-RESTORE PROGRESS (lattice_restore_progress)
-────────────────────────────────────────────────────────────
-                    ┌─────────────────────┐
-                    │   (no marker)       │
-                    └──────────┬──────────┘
-                               │ restore begins (validated)
-                               ▼
-                    ┌─────────────────────┐
-                    │  SNAPSHOT_PENDING   │  ◄── process death here:
-                    │  (legacy=false)     │      marker survives,
-                    └──────────┬──────────┘      UI offers retry
-                               │ snapshot import OK
-                               ▼
-                    ┌─────────────────────┐
-                    │ SNAPSHOT_COMMITTED  │  ◄── process death here:
-                    │  (legacy=false)     │      marker survives,
-                    └──────────┬──────────┘      UI offers retry
-                               │ purgeLegacyPlaintext
-                               ▼
-                    ┌─────────────────────┐
-                    │  METADATA_APPLYING  │  ◄── process death here:
-                    │  (legacy=false)     │      marker survives,
-                    └──────────┬──────────┘      UI offers retry
-                               │ all metadata commit() OK
-                               ▼
-                    ┌─────────────────────┐
-                    │   (marker cleared)  │  ◄── SUCCESS
-                    └─────────────────────┘
-
-FAILURE AT ANY STAGE → marker remains → RestoreIncompleteDialog on next launch
-                       → user chooses "Choose backup file" → retry (idempotent)
-                       → "Not now" dismisses prompt for session, marker persists
-
-
-IDENTITY RESTORE JOURNAL (lattice_identity_restore_journal)
-────────────────────────────────────────────────────────────
-                    ┌─────────────────────┐
-                    │   (no journal)      │
-                    └──────────┬──────────┘
-                               │ restoreIdentity() called
-                               ▼
-                    ┌─────────────────────┐
-                    │    BEFORE_WIPE      │  ◄── process death:
-                    └──────────┬──────────┘      RecoveryScreen shows
-                               │ wipe starts
-                               ▼
-                    ┌─────────────────────┐
-                    │      WIPING         │  ◄── process death:
-                    └──────────┬──────────┘      RecoveryScreen shows
-                               │ wipe done, node rebuilt
-                               ▼
-                    ┌─────────────────────┐
-                    │    REBUILDING       │  ◄── process death:
-                    └──────────┬──────────┘      RecoveryScreen shows
-                               │ node open, seeds verified
-                               ▼
-                    ┌─────────────────────┐
-                    │     RESTORED        │  ◄── process death:
-                    └──────────┬──────────┘      MigrationScreen auto-continues
-                               │ completeIdentityRestoreTracking()
-                               ▼
-              ┌─────────────────┴─────────────────┐
-              ▼                                   ▼
-     ┌─────────────────────┐            ┌─────────────────────┐
-     │  markMigration...() │            │  markMigration...() │
-     │    returns true     │            │    returns false    │
-     └──────────┬──────────┘            └──────────┬──────────┘
-                │                                  │
-                ▼                                  ▼
-     ┌─────────────────────┐            ┌─────────────────────┐
-     │   journal CLEARED   │            │  journal STAYS      │
-     │   (marker true)     │            │     RESTORED        │
-     └─────────────────────┘            └─────────────────────┘
-              │                                  │
-              ▼                                  ▼
-     ┌─────────────────────┐            ┌─────────────────────┐
-     │  Migration proceeds │            │  Next startup:      │
-     │  or onboarding done │            │  RecoveryScreen     │
-     └─────────────────────┘            │  shows again        │
-                                       └─────────────────────┘
-
-STARTUP BEHAVIOR:
-  • MeshForegroundService.onCreate → cleanup temps → check identity journal
-    → if BEFORE_WIPE/WIPING/REBUILDING: defer node, show IdentityRecoveryScreen
-    → if RESTORED: finishInterruptedIdentityRestore (allowGenerateFreshIdentity=false)
-  • LatticeApp → check restore progress → if marker & no plan: show RestoreIncompleteDialog
-  • MigrationScreen → check identity journal → show inline card if incomplete
+Atomic replacement
+  same-dir UUID temp -> write + flush + fd.sync -> replace:
+    API 26+ : Files.move(ATOMIC_MOVE, REPLACE_EXISTING)
+              AtomicMoveNotSupported -> same-dir renameTo
+              other exception        -> fail closed
+    API 24-25: same-dir renameTo
+  success -> target has complete bytes; temp cleaned
+  failure -> IllegalStateException; original bytes preserved; temp cleaned
 ```
 
 ---
 
-## ⚠️ Remaining Limitations & Migration Risks
+## Scope, Restricted Assets, and Delivery
 
-| Area | Limitation | Risk | Mitigation |
-|------|------------|------|------------|
-| **Cross-store atomicity** | No transaction spans SQLCipher + SharedPreferences + file system | Partial restore could leave DB committed but prefs incomplete | F3 journal: metadata stage only marked complete after **all** `commit()` succeed; failure retains `METADATA_APPLYING` marker; user must retry |
-| **URI grants not persistable** | `ActivityResultContracts.GetContent` grants don't survive process death | Restart after interrupted restore requires user to re-pick same backup file | `RestoreIncompleteDialog` explains and offers file picker; documented in UI copy |
-| **Legacy plaintext migration** | `purgeLegacyPlaintextStore` runs **after** snapshot commit (inside `RestoreExecution`) | If process dies after snapshot but before purge, legacy pref remains | Safe: legacy pref is inert; next restore attempt will purge again; no data loss |
-| **Profile photo cleanup** | Old photo deleted after commit succeeds | If delete fails, orphan file remains (harmless) | Non-fatal; storage reclaimed on next backup export or manual cleanup |
-| **Identity journal clear failure** | `completeIdentityRestoreTracking` returns `false` if journal clear fails after marker write | Next startup shows `IdentityRecoveryScreen` again (idempotent) | User taps "Continue" → re-attempts marker write + clear; no data loss |
-| **F9 group storage** | Not modified — only `saveGroups`/`saveMessages` now return commit `Boolean` | None — F9 untouched | Verified: no changes to group schema, encryption, or F9-specific logic |
-| **Production signing** | Not validated — restrictions prohibit using production keystore/release APK | Cannot claim production-signed validation | Debug-signed validation only; release signing deferred to separate process |
-| **API 24/28 emulator + physical BLE** | Not tested in this session | Platform-specific bugs possible | CI/CD pipeline should cover; physical devices `13785e23` / `PRDMRCEG6NBUGWC` excluded by restriction |
-
----
-
-## 🔒 Restricted Assets — Confirmed Untouched
-
-| Asset | Status |
-|-------|--------|
-| Production keystore `C:\Users\prath\.lattice\lattice-release.jks` (SHA-256 `a5c763e4fb759555dd2734d38ed93be637c0de5bc930a94199d8a62889ccfb6f`) | ✅ **Untouched** (outside repo) |
-| Frozen stale production-signed `app-release.apk` (SHA-256 `D07817C474DE82A41DF81281FF81CD2FB5DAA5EBC82BA5ABB4EC6B0BFF9B1B74`) | ✅ **Untouched** |
-| `android/gradle/wrapper/*` (gradle-wrapper.jar, gradle-wrapper.properties, gradlew, gradlew.bat) | ✅ **Pre-existing changes only** (not from this work) |
-| `note8-now.png`, `redmi-now.png` | ✅ **Untracked, unmodified** |
-| `mesh.app` package name | ✅ **Preserved** |
-| v3 signing lineage | ✅ **Not introduced** |
-| F9 group storage (`LatticeGroups` schema/encryption) | ✅ **Untouched** — only commit-result return added |
-
----
-
-## 📌 No Commits / Tags / Releases Created
-
-Per requirements: **implementation and verification complete; stopped for review before any release action.**
-
----
-
-*Report generated 2026-12-22. All verification commands executed successfully.*
+- Changed this pass: `LatticeRecoveryState.kt`, `MeshForegroundService.kt`,
+  `LatticeApp.kt`, `MigrationScreen.kt`, `RecoveryScreens.kt`,
+  `LatticeBackupIO.kt`, `LatticeBackupReliabilityTest.kt`, and four root
+  Markdown reports.
+- Not accessed/modified this pass: production keystore/signing credentials,
+  release APK artifacts, Gradle wrapper files, `KeystoreHelper.kt`,
+  screenshots. Previous wrapper/KeystoreHelper/screenshot changes belong to
+  existing committed history (`2d082bd`) and were not reverted.
+- No release build, no v3 signing lineage, no tags or GitHub releases.
+- `applicationId` remains `mesh.app`; F9 group storage
+  schema/encryption/architecture untouched.
+- Delivery: committed on `main` and pushed to `origin/main`.
